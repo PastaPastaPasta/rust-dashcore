@@ -1,0 +1,19 @@
+[Unit]
+Description=Mixed mode B over mixed-b.json, nightly (O12b-6 mixed-b-nightly.sh; box-local)
+
+[Service]
+# Not oneshot: RuntimeMaxSec does not apply to Type=oneshot. KillMode=mixed sends the SIGTERM to
+# the script, which forwards it to func-compat.py so that the run stops its test group.
+Type=exec
+Environment=TMPDIR=/work/tmp
+# A worktree kept for the nightly (never a live checkout), moved to the head to run before each
+# night: git -C ~/workspace/rust-dashcore worktree add --detach /work/scratch/mixed-b-nightly/harness <ref>
+Environment=MIXED_B_NIGHTLY_TREE=/work/scratch/mixed-b-nightly/harness
+Environment=MIXED_B_NIGHTLY_OUT=/work/scratch/mixed-b-nightly/latest
+ExecStart=/usr/bin/nice -n 19 /bin/bash ${MIXED_B_NIGHTLY_TREE}/contrib/node/func-compat/mixed-b-nightly.sh ${MIXED_B_NIGHTLY_OUT}
+SyslogIdentifier=mixed-b-nightly
+# A cold debug build (~20 min), mixed-b's wait for the G2 port lock (G2_LOCK_WAIT, 7200 s) and the
+# run of mixed-b.json's tests.
+RuntimeMaxSec=14400
+KillMode=mixed
+TimeoutStopSec=300

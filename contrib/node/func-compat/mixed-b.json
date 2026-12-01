@@ -1,0 +1,89 @@
+{
+ "caps": "mn,qdata,sig,lock,gbt",
+ "presets": {
+  "alt5": {
+   "rust_mixed_b_criteria.py": {
+    "criteria": {
+     "C1": {
+      "n_checked": 0,
+      "provenance": "rust",
+      "status": "vacuous"
+     },
+     "C2": {
+      "n_checked": 0,
+      "provenance": "rust",
+      "status": "vacuous"
+     },
+     "C3": {
+      "n_checked": 3,
+      "provenance": "rust",
+      "status": "pass"
+     },
+     "C4": {
+      "n_checked": 0,
+      "provenance": "rust",
+      "status": "vacuous"
+     },
+     "C5": {
+      "n_checked": 30,
+      "provenance": "rust",
+      "status": "pass"
+     },
+     "C6": {
+      "n_checked": 0,
+      "provenance": "rust",
+      "status": "not-run"
+     }
+    },
+    "probes": [
+     "chainlock",
+     "islock",
+     "recsig"
+    ],
+    "status": "pass"
+   }
+  },
+  "modeb5": {
+   "rust_mixed_b_criteria.py": {
+    "criteria": {
+     "C1": {
+      "n_checked": 0,
+      "provenance": "rust",
+      "status": "vacuous"
+     },
+     "C2": {
+      "n_checked": 0,
+      "provenance": "rust",
+      "status": "vacuous"
+     },
+     "C3": {
+      "n_checked": 3,
+      "provenance": "rust",
+      "status": "pass"
+     },
+     "C4": {
+      "n_checked": 0,
+      "provenance": "rust",
+      "status": "vacuous"
+     },
+     "C5": {
+      "n_checked": 30,
+      "provenance": "rust",
+      "status": "pass"
+     },
+     "C6": {
+      "n_checked": 0,
+      "provenance": "rust",
+      "status": "not-run"
+     }
+    },
+    "probes": [
+     "chainlock",
+     "islock",
+     "recsig"
+    ],
+    "status": "pass"
+   }
+  }
+ }
+}
