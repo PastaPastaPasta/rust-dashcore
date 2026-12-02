@@ -1,0 +1,247 @@
+//! The blocks manager as a chain subscriber (PLAN-r0 §2.5, PLAN-r1 §4.3), against a chain
+//! host on its store.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use dash_consensus::Header;
+use dashcore::Block;
+use key_wallet_manager::test_utils::{MockWallet, MOCK_WALLET_ID};
+use key_wallet_manager::FilterMatchKey;
+use tokio::sync::RwLock;
+
+use super::BlocksManager;
+use crate::bridge::headers::header_from_base;
+use crate::client::chain::tests::host::{core_hash, moved, resync, Host};
+use crate::client::chain::{ChainSub, ResyncWhy, SubItem, SubKind};
+use crate::network::{NetworkManager, RequestKey};
+use crate::storage::{
+    BlockStorage, PersistentBlockHeaderStorage, PersistentBlockStorage, StorageManager,
+};
+use crate::sync::{SyncEvent, SyncManager};
+use crate::test_utils::MockNetworkManager;
+use crate::types::HashedBlock;
+
+type Manager = BlocksManager<PersistentBlockHeaderStorage, PersistentBlockStorage, MockWallet>;
+
+/// A blocks manager on a host's store, following a subscriber of its chain.
+struct Run {
+    host: Host,
+    manager: Manager,
+    sub: ChainSub,
+    mock: Arc<MockNetworkManager>,
+}
+
+impl Run {
+    /// The manager has taken its first `Resync`.
+    async fn new() -> Run {
+        let host = Host::new().await;
+        let wallet = Arc::new(RwLock::new(MockWallet::new()));
+        let mut manager =
+            BlocksManager::new(wallet, host.storage.block_headers(), host.storage.blocks())
+                .await
+                .with_chain(Some(host.subscribe(SubKind::Blocks)));
+        let sub = manager.take_chain_sub().expect("the manager holds its subscriber");
+        let mut run = Run {
+            host,
+            manager,
+            sub,
+            mock: Arc::new(MockNetworkManager::new()),
+        };
+        let start = resync(&mut run.sub, ResyncWhy::Start).await;
+        run.handle(start).await;
+        run
+    }
+
+    async fn handle(&mut self, item: SubItem) {
+        let network: Arc<dyn NetworkManager> = self.mock.clone();
+        self.manager.handle_chain_item(item, &network).await.unwrap();
+    }
+
+    /// Filters matched the blocks of `headers`, the first one above the anchor.
+    async fn need(&mut self, headers: &[Header]) {
+        let anchor = Host::anchor_height();
+        let blocks = headers.iter().enumerate().map(|(i, h)| {
+            (
+                FilterMatchKey::new(anchor + i as u32 + 1, core_hash(h)),
+                BTreeSet::from([MOCK_WALLET_ID]),
+            )
+        });
+        let needed = SyncEvent::BlocksNeeded {
+            blocks: blocks.collect::<BTreeMap<_, _>>(),
+        };
+        let network: Arc<dyn NetworkManager> = self.mock.clone();
+        self.manager.handle_sync_event(&needed, &network).await.unwrap();
+    }
+
+    /// The blocks of `headers` arrive, and those ready are applied in height order.
+    async fn take_in(&mut self, headers: &[Header]) {
+        for h in headers {
+            assert!(self.manager.pipeline.receive_block(&block(h)), "a wanted block");
+        }
+        self.manager.process_buffered_blocks().await.unwrap();
+    }
+
+    /// The blocks released to the broker, sorted.
+    async fn released(&self) -> Vec<dashcore::BlockHash> {
+        let mut released: Vec<_> = self
+            .mock
+            .released_keys()
+            .await
+            .into_iter()
+            .map(|key| match key {
+                RequestKey::Block(hash) => hash,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        released.sort();
+        released
+    }
+
+    async fn quiet(&mut self) {
+        let next = tokio::time::timeout(Duration::from_millis(200), self.sub.next()).await;
+        assert!(next.is_err(), "{next:?}");
+    }
+}
+
+/// `h`'s block, with no transaction.
+fn block(h: &Header) -> HashedBlock {
+    HashedBlock::from(&Block {
+        header: header_from_base(h.raw()),
+        txdata: vec![],
+    })
+}
+
+fn sorted(headers: &[Header]) -> Vec<dashcore::BlockHash> {
+    let mut hashes: Vec<_> = headers.iter().map(core_hash).collect();
+    hashes.sort();
+    hashes
+}
+
+/// PLAN-r1 §4.3: a blocks subscriber whose feed is closed across a reorg gets one `Resync`;
+/// it drops what it holds above the fork, releases the requests in flight there, and ends
+/// where a straight run ends.
+#[tokio::test]
+async fn lagging_blocks_resyncs_once_and_matches_a_straight_run() {
+    let anchor = Host::anchor_height();
+    let mut runs = Vec::new();
+    for lag in [false, true] {
+        let mut run = Run::new().await;
+        let a = run.host.chain(10, 1).await;
+        let advanced = moved(&mut run.sub, &a[9], None).await;
+        run.handle(advanced).await;
+        run.need(&a).await;
+        run.take_in(&a[..8]).await;
+        assert_eq!(run.manager.progress.last_processed(), anchor + 8);
+        for height in [anchor + 2, anchor + 8] {
+            let block = HashedBlock::dummy(height, vec![]);
+            run.manager.block_storage.write().await.store_block(height, block).await.unwrap();
+        }
+
+        if lag {
+            run.host.lag(SubKind::Blocks);
+        }
+        let b = run.host.branch(&a, 4, 8, 2).await;
+        let next = match lag {
+            true => resync(&mut run.sub, ResyncWhy::Lag).await,
+            false => moved(&mut run.sub, &b[7], Some(anchor + 4)).await,
+        };
+        run.handle(next).await;
+        run.quiet().await;
+
+        let released = run.released().await;
+        assert_eq!(released, sorted(&a[8..]), "lagged: {lag}");
+        assert!(run.manager.pipeline.is_complete(), "lagged: {lag}");
+        assert_eq!(run.manager.progress.last_processed(), anchor + 4);
+        assert_eq!(run.manager.frontier, Some(core_hash(&a[3])));
+        let blocks = run.manager.block_storage.read().await;
+        let mut stored = Vec::new();
+        for height in anchor + 1..=anchor + 12 {
+            if blocks.load_block(height).await.unwrap().is_some() {
+                stored.push(height);
+            }
+        }
+        assert_eq!(stored, [anchor + 2], "lagged: {lag}");
+        drop(blocks);
+        runs.push((released, format!("{:?}", run.manager.pipeline), stored));
+    }
+    assert_eq!(runs[0], runs[1]);
+}
+
+/// F1 case A: a reorg above the last notice the manager handled arrives folded into
+/// `Advanced`; the block it applied past that notice, on the old branch, still drops what it
+/// holds above the fork.
+#[tokio::test]
+async fn blocks_rewind_on_a_reorg_folded_into_advanced() {
+    let anchor = Host::anchor_height();
+    let mut run = Run::new().await;
+    let a = run.host.chain(4, 1).await;
+    let advanced = moved(&mut run.sub, &a[3], None).await;
+    run.handle(advanced).await;
+    let more = run.host.branch(&a, 4, 6, 1).await;
+    let x = [&a[..], &more[..]].concat();
+    run.need(&x).await;
+    run.take_in(&x[..8]).await;
+    let b = run.host.branch(&x, 6, 8, 2).await;
+    let folded = moved(&mut run.sub, &b[7], None).await;
+    run.handle(folded).await;
+    assert_eq!(run.released().await, sorted(&x[8..]));
+    assert!(run.manager.pipeline.is_complete());
+    assert_eq!(run.manager.progress.last_processed(), anchor + 6);
+}
+
+/// A rewind keeps the blocks queued or downloaded at or below the fork: they are applied once
+/// the lower ones arrive. Those above it go, and their requests are released.
+#[tokio::test]
+async fn blocks_at_or_below_the_fork_stay() {
+    let anchor = Host::anchor_height();
+    let mut run = Run::new().await;
+    let a = run.host.chain(10, 1).await;
+    let advanced = moved(&mut run.sub, &a[9], None).await;
+    run.handle(advanced).await;
+    run.need(&a[..]).await;
+    run.take_in(&a[3..4]).await;
+    run.take_in(&a[6..7]).await;
+    assert_eq!(run.manager.progress.last_processed(), 0, "waiting for the lower blocks");
+
+    let b = run.host.branch(&a, 4, 8, 2).await;
+    let reorg = moved(&mut run.sub, &b[7], Some(anchor + 4)).await;
+    run.handle(reorg).await;
+    let mut above = a[4..].to_vec();
+    above.remove(2);
+    assert_eq!(run.released().await, sorted(&above), "the declared blocks above the fork");
+    assert!(!run.manager.pipeline.is_complete());
+
+    run.take_in(&a[..3]).await;
+    assert_eq!(run.manager.progress.last_processed(), anchor + 4);
+    assert!(run.manager.pipeline.is_complete());
+}
+
+/// G1: a reorg folded into `Advanced` while blocks of the old branch are queued or downloaded,
+/// none applied: the frontier covers them, so they are dropped, their requests released, and
+/// the frontier rewinds to the fork.
+#[tokio::test]
+async fn blocks_queued_on_the_old_branch_rewind_on_a_folded_reorg() {
+    let anchor = Host::anchor_height();
+    let mut run = Run::new().await;
+    let a = run.host.chain(4, 1).await;
+    let advanced = moved(&mut run.sub, &a[3], None).await;
+    run.handle(advanced).await;
+    let more = run.host.branch(&a, 4, 4, 1).await;
+    let x = [&a[..], &more[..]].concat();
+    run.need(&x).await;
+    run.take_in(&a).await;
+    run.take_in(&x[5..6]).await;
+    assert_eq!(run.manager.progress.last_processed(), anchor + 4, "x[4] is still queued");
+
+    let y = run.host.branch(&a, 4, 6, 2).await;
+    let folded = moved(&mut run.sub, &y[5], None).await;
+    run.handle(folded).await;
+    let mut declared = more.clone();
+    declared.remove(1);
+    assert_eq!(run.released().await, sorted(&declared));
+    assert!(run.manager.pipeline.is_complete());
+    assert_eq!(run.manager.progress.last_processed(), anchor + 4);
+    assert_eq!(run.manager.frontier, Some(core_hash(&a[3])));
+}

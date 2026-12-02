@@ -1,0 +1,479 @@
+//! The commands over the node's indexes (IX1 f): `rpc/rawtransaction.cpp`'s
+//! `getrawtransaction`, which looks up a transaction in the mempool, the txindex or a given
+//! block, and `getrawtransactionmulti`, its batch form, `rpc/node.cpp`'s `getindexinfo`, and
+//! `rpc/blockchain.cpp`'s `getblockfilter`. There is no spent index: Core's `spent_index` is
+//! null without `-spentindex`, which rdashd does not serve.
+
+use std::sync::Arc;
+
+use dash_consensus::coins::TxUndo;
+use dash_consensus::{CoreSerialize as _, Tx};
+use dash_primitives::{BlockHash, Transaction, TxHash};
+
+use crate::UniValue;
+use crate::blockchain::{
+    Chainman, NodeChain, ensure_chainman, get_hex, parse_hash_v, process_bls, tx_undo_at,
+};
+use crate::core_write::dmn::push_kv;
+use crate::core_write::{TxJsonParams, push_lock_fields, tx_to_json_before_locks};
+use crate::descriptor::hex;
+use crate::protocol::{
+    RPC_INTERNAL_ERROR, RPC_INVALID_ADDRESS_OR_KEY, RPC_INVALID_PARAMETER, RPC_MISC_ERROR, RpcError,
+};
+use crate::rawtransaction::IsLockView;
+use crate::request::{find_value, get_array, get_int_i32, get_obj, param, uint256_s};
+use crate::server::{Command, NodeControl, RpcServer};
+
+/// A transaction and its block, or no block for a mempool transaction.
+pub type RetrievedTx = (Arc<Transaction>, Option<BlockHash>);
+
+/// One index's `GetSummary()`.
+// Core: v24.0.0 src/index/base.cpp:531-537 GetSummary
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexSummary {
+    pub name: &'static str,
+    pub synced: bool,
+    /// The best block's height, 0 before any block.
+    pub best_block_height: u32,
+}
+
+/// What the commands read of the node besides the chain: Core's `node.mempool`, `g_txindex`
+/// and the running indexes. `dashd-node` implements it.
+pub trait TxLookup: Send + Sync {
+    /// `g_txindex->BlockUntilSyncedToCurrentChain()`, or `None` without a txindex
+    /// (`-txindex=0`). It may wait for the index, so a caller holds no chain lock.
+    fn txindex_ready(&self) -> Option<bool>;
+
+    /// `GetTransaction`'s mempool and txindex steps: without `block` the mempool, then the
+    /// txindex; with it only a txindex answer in that block. A read failure is a miss.
+    fn get_transaction(&self, block: Option<&BlockHash>, txid: &TxHash) -> Option<RetrievedTx>;
+
+    /// Each running index's summary.
+    fn summaries(&self) -> Vec<IndexSummary>;
+
+    /// `getblockfilter`'s index read. `name` `None` is the basic filter. With no `block` the
+    /// index is not waited on; with one, it is waited on and then the filter and the header are
+    /// each looked up on their own. A missing block is a missed lookup.
+    // Core: v24.0.2 src/rpc/blockchain.cpp:3067-3082 getblockfilter
+    fn block_filter(&self, name: Option<&str>, block: Option<&BlockHash>) -> BlockFilterRead;
+
+    /// `rest_filter_header`'s index read: the type and index, refused as
+    /// [`TxLookup::block_filter`] refuses them (`Unknown` or `Disabled`), then one
+    /// `BlockUntilSyncedToCurrentChain` and each block's `LookupFilterHeader` in order. No filter
+    /// is read. A missing block is a miss.
+    // Core: v24.0.3 src/rest.cpp:432-479 rest_filter_header
+    fn filter_headers(
+        &self,
+        name: &str,
+        blocks: &[BlockHash],
+    ) -> Result<FilterHeaders, BlockFilterRead>;
+}
+
+/// What [`TxLookup::filter_headers`] answers: `BlockUntilSyncedToCurrentChain`, then each
+/// block's header as stored, in internal order, or `None` for a miss.
+pub type FilterHeaders = (bool, Vec<Option<[u8; 32]>>);
+
+/// What [`TxLookup::block_filter`] answers.
+// Core: v24.0.2 src/rpc/blockchain.cpp:3073-3082 getblockfilter
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BlockFilterRead {
+    /// `BlockFilterTypeByName` failed.
+    Unknown,
+    /// `GetBlockFilterIndex` is null. `name` is the type name Core puts in the error.
+    Disabled {
+        /// The filter type's name.
+        name: &'static str,
+    },
+    /// The index is on and was not asked for a block.
+    Enabled,
+    /// The index waited, then looked the block up. Each `None` is a miss of that lookup alone.
+    Looked {
+        /// `BlockUntilSyncedToCurrentChain`.
+        ready: bool,
+        /// `LookupFilter`: the encoded filter as stored.
+        filter: Option<Vec<u8>>,
+        /// `LookupFilterHeader`: the header as stored, in internal order.
+        header: Option<[u8; 32]>,
+    },
+}
+
+/// What `getrawtransaction` reads besides the chain.
+pub struct IndexSeams {
+    pub lookup: Arc<dyn TxLookup>,
+    pub islocks: Arc<dyn IsLockView>,
+    /// The genesis block's merkle root, its coinbase's txid.
+    pub genesis_coinbase: TxHash,
+}
+
+/// Registers `getrawtransaction`, `getrawtransactionmulti`, `getindexinfo` and
+/// `getblockfilter` on `server`.
+// Core: v24.0.0 src/rpc/rawtransaction.cpp:2029-2054, src/rpc/node.cpp:1255-1279
+// Core: v24.0.2 src/rpc/blockchain.cpp:3007-3085 getblockfilter
+pub fn register_index_commands(
+    server: &RpcServer,
+    chain: Arc<dyn NodeChain>,
+    seams: IndexSeams,
+    tx_json: TxJsonParams,
+) {
+    let lookup = Arc::clone(&seams.lookup);
+    server.append_command(Command::new("getindexinfo", move |r| getindexinfo(&*lookup, &r.params)));
+    let filters = Arc::clone(&seams.lookup);
+    let filter_chain = Arc::clone(&chain);
+    server.append_command(Command::new("getblockfilter", move |r| {
+        getblockfilter(&*filter_chain, &*filters, &r.params)
+    }));
+    let control = Arc::clone(server.control());
+    let seams = Arc::new(seams);
+    let tx_json = Arc::new(tx_json);
+    let (multi_chain, multi_control, multi_seams, multi_json) =
+        (Arc::clone(&chain), Arc::clone(&control), Arc::clone(&seams), Arc::clone(&tx_json));
+    server.append_command(Command::new("getrawtransaction", move |r| {
+        getrawtransaction(&*chain, &*control, &seams, &tx_json, &r.params)
+    }));
+    server.append_command(Command::new("getrawtransactionmulti", move |r| {
+        getrawtransactionmulti(&*multi_chain, &*multi_control, &multi_seams, &multi_json, &r.params)
+    }));
+}
+
+/// Core's `getblockfilter`: the block hash, then the filter type (default the basic filter).
+/// An unknown type and a disabled index are refused before the chain is read. A known block is
+/// then looked up in the index once it has caught up; a miss says why.
+// Core: v24.0.2 src/rpc/blockchain.cpp:3007-3085 getblockfilter
+fn getblockfilter(
+    chain: &dyn NodeChain,
+    lookup: &dyn TxLookup,
+    params: &UniValue,
+) -> Result<UniValue, RpcError> {
+    let hash: BlockHash = parse_hash_v(param(params, 0), "blockhash")?;
+    let name = match param(params, 1) {
+        UniValue::Null => None,
+        v => Some(v.get_str()?),
+    };
+    if let Some(error) = filter_refused(lookup.block_filter(name, None)) {
+        return Err(error);
+    }
+    let chainman = ensure_chainman(chain)?;
+    let Some(status) = chainman.lookup_block_index(&hash) else {
+        return Err(RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block not found"));
+    };
+    let (ready, filter, header) = match lookup.block_filter(name, Some(&hash)) {
+        BlockFilterRead::Looked {
+            ready,
+            filter,
+            header,
+        } => (ready, filter, header),
+        other => {
+            return Err(filter_refused(other)
+                .unwrap_or_else(|| filter_missing(status.valid_scripts, false)));
+        }
+    };
+    let (Some(filter), Some(header)) = (filter, header) else {
+        return Err(filter_missing(status.valid_scripts, ready));
+    };
+    let mut result = UniValue::new_object();
+    result.push_kv_end("filter", hex(&filter).into());
+    result.push_kv_end("header", get_hex(&header).into());
+    Ok(result)
+}
+
+/// The type and index errors, which Core throws before it reads the chain.
+fn filter_refused(read: BlockFilterRead) -> Option<RpcError> {
+    match read {
+        BlockFilterRead::Unknown => {
+            Some(RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Unknown filtertype"))
+        }
+        BlockFilterRead::Disabled {
+            name,
+        } => Some(RpcError::new(
+            RPC_MISC_ERROR,
+            format!("Index is not enabled for filtertype {name}"),
+        )),
+        BlockFilterRead::Enabled
+        | BlockFilterRead::Looked {
+            ..
+        } => None,
+    }
+}
+
+/// A missed filter or header: which of Core's three suffixes, and its code.
+// Core: v24.0.2 src/rpc/blockchain.cpp:3076-3082
+fn filter_missing(connected: bool, ready: bool) -> RpcError {
+    let (code, detail) = if !connected {
+        (RPC_INVALID_ADDRESS_OR_KEY, " Block was not connected to active chain.")
+    } else if !ready {
+        (RPC_MISC_ERROR, " Block filters are still in the process of being indexed.")
+    } else {
+        (RPC_INTERNAL_ERROR, " This error is unexpected and indicates index corruption.")
+    };
+    RpcError::new(code, format!("Filter not found.{detail}"))
+}
+
+/// `GetTransaction(block_index, mempool, txid)`: the seam's mempool and txindex steps, then the
+/// given block's own transactions.
+// Core: v24.0.0 src/node/transaction.cpp:126-156 GetTransaction
+fn get_transaction(
+    lookup: &dyn TxLookup,
+    chainman: &dyn Chainman,
+    block: Option<&BlockHash>,
+    txid: &TxHash,
+) -> Option<(Tx, Option<BlockHash>)> {
+    if let Some((tx, hash)) = lookup.get_transaction(block, txid) {
+        return Some((Tx::new((*tx).clone()), hash));
+    }
+    let block = block?;
+    let (_, data) = chainman.read_block(block).ok()?;
+    let tx = data.txs().iter().find(|tx| tx.txid() == *txid)?;
+    Some((Tx::new(tx.to_mutable()), Some(*block)))
+}
+
+/// Core's `getrawtransaction`: the txid (not the genesis coinbase), the verbosity as a bool or a
+/// number, and an optional block to look in; then `GetTransaction`, and on a miss the error its
+/// lookup explains. The txindex's readiness is read before the lookup, without a block, and
+/// answers only a miss. Verbosity 0 or less is the hex; 1 `TxToJSON`; 2 or more also each
+/// input's `prevout` and the `fee`, from the block's undo data, for a non-coinbase transaction
+/// of an indexed block.
+// Core: v24.0.0 src/rpc/rawtransaction.cpp:338-509 getrawtransaction
+fn getrawtransaction(
+    chain: &dyn NodeChain,
+    control: &dyn NodeControl,
+    seams: &IndexSeams,
+    p: &TxJsonParams,
+    params: &UniValue,
+) -> Result<UniValue, RpcError> {
+    let chainman = ensure_chainman(chain)?;
+    let txid: TxHash = parse_hash_v(param(params, 0), "parameter 1")?;
+    // Core: v24.0.0 src/rpc/rawtransaction.cpp:416-419
+    if txid == seams.genesis_coinbase {
+        return Err(RpcError::new(
+            RPC_INVALID_ADDRESS_OR_KEY,
+            "The genesis block coinbase is not considered an ordinary transaction and cannot be retrieved",
+        ));
+    }
+    let verbosity = match param(params, 1) {
+        UniValue::Null => 0,
+        v if v.is_bool() => i32::from(v.get_bool()?),
+        v => get_int_i32(v)?,
+    };
+    // Core: v24.0.0 src/rpc/rawtransaction.cpp:431-439
+    let block = match param(params, 2) {
+        UniValue::Null => None,
+        v => {
+            let hash: BlockHash = parse_hash_v(v, "parameter 3")?;
+            if chainman.lookup_block_index(&hash).is_none() {
+                return Err(RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Block hash not found"));
+            }
+            Some(hash)
+        }
+    };
+    // Core: v24.0.0 src/rpc/rawtransaction.cpp:441-444
+    let txindex_ready = if block.is_none() {
+        seams.lookup.txindex_ready()
+    } else {
+        None
+    };
+    let Some((tx, hash_block)) = get_transaction(&*seams.lookup, &*chainman, block.as_ref(), &txid)
+    else {
+        return Err(not_found(&*chainman, block.as_ref(), txindex_ready));
+    };
+    if verbosity <= 0 {
+        return Ok(hex(&tx.raw().core_serialize()).into());
+    }
+    // The block the lookup found, if indexed: a given block is the one it was found in.
+    let facts = hash_block.as_ref().and_then(|hash| chainman.header_facts(hash));
+    let mut result = UniValue::new_object();
+    if block.is_some() {
+        let active = facts.as_ref().is_some_and(|f| f.confirmations >= 0);
+        result.push_kv_end("in_active_chain", active.into());
+    }
+    let block_undo = if verbosity >= 2 && facts.is_some() && !tx.is_coinbase() {
+        hash_block.as_ref().and_then(|hash| block_undo(&*chainman, hash))
+    } else {
+        None
+    };
+    let undo = match &block_undo {
+        Some((undo, block)) => tx_undo(&tx, block, undo)?,
+        None => None,
+    };
+    let (mut json, chainlock) = tx_to_json_before_locks(
+        &tx,
+        hash_block.as_ref(),
+        facts.as_ref(),
+        undo,
+        p,
+        process_bls(chain),
+    )
+    .map_err(|e| e.into_rpc_error(control))?;
+    // Core: v24.0.2 src/rpc/rawtransaction.cpp:163
+    let locked = seams.islocks.is_locked(&tx.txid())?;
+    push_lock_fields(&mut json, locked, chainlock);
+    if let UniValue::Obj(fields) = json {
+        for (key, value) in fields {
+            result.push_kv_end(key, value);
+        }
+    }
+    Ok(result)
+}
+
+/// Core's `getrawtransactionmulti`: an object of block hashes, each read as `uint256S` reads
+/// it, to arrays of txids, and the verbosity as `getrawtransaction` reads it. At most 100 keys.
+/// A null hash looks in the mempool and then the txindex; an unknown block answers "None" for
+/// each of its txid strings, uncounted and unparsed; a known one counts its txids towards 100 in
+/// all and looks in that block. Each answer is the hex at verbosity 0 or less, else the
+/// verbosity-1 `TxToJSON`, or "None" for a miss, under the txid string as given; a repeated
+/// txid keeps its first place and takes its last answer.
+// Core: v24.0.2 src/rpc/rawtransaction.cpp:511-611 getrawtransactionmulti
+fn getrawtransactionmulti(
+    chain: &dyn NodeChain,
+    control: &dyn NodeControl,
+    seams: &IndexSeams,
+    p: &TxJsonParams,
+    params: &UniValue,
+) -> Result<UniValue, RpcError> {
+    let transactions = get_obj(param(params, 0))?;
+    let verbosity = match param(params, 1) {
+        UniValue::Null => 0,
+        v if v.is_bool() => i32::from(v.get_bool()?),
+        v => get_int_i32(v)?,
+    };
+    let chainman = ensure_chainman(chain)?;
+    if transactions.len() > 100 {
+        return Err(RpcError::new(RPC_INVALID_PARAMETER, "Up to 100 blocks and txids only"));
+    }
+    let mut count = 0;
+    let mut result = UniValue::new_object();
+    for (blockhash_str, _) in transactions {
+        let blockhash = BlockHash::from(uint256_s(blockhash_str));
+        let txids = get_array(find_value(transactions, blockhash_str))?;
+        let block = (blockhash != BlockHash::from([0; 32])).then_some(blockhash);
+        if let Some(hash) = &block
+            && chainman.lookup_block_index(hash).is_none()
+        {
+            for txid in txids {
+                push_kv(&mut result, txid.get_str()?, "None".into());
+            }
+            continue;
+        }
+        count += txids.len();
+        if count > 100 {
+            return Err(RpcError::new(RPC_INVALID_PARAMETER, "Up to 100 txids in total"));
+        }
+        for txid_v in txids {
+            let txid_str = txid_v.get_str()?;
+            let txid: TxHash = parse_hash_v(txid_v, "transaction id")?;
+            let found = get_transaction(&*seams.lookup, &*chainman, block.as_ref(), &txid);
+            let value = match found {
+                None => "None".into(),
+                Some((tx, hash_block)) if verbosity > 0 => {
+                    let facts = hash_block.as_ref().and_then(|hash| chainman.header_facts(hash));
+                    let (mut json, chainlock) = tx_to_json_before_locks(
+                        &tx,
+                        hash_block.as_ref(),
+                        facts.as_ref(),
+                        None,
+                        p,
+                        process_bls(chain),
+                    )
+                    .map_err(|e| e.into_rpc_error(control))?;
+                    push_lock_fields(&mut json, seams.islocks.is_locked(&tx.txid())?, chainlock);
+                    json
+                }
+                Some((tx, _)) => hex(&tx.raw().core_serialize()).into(),
+            };
+            push_kv(&mut result, txid_str, value);
+        }
+    }
+    Ok(result)
+}
+
+/// The miss's error: for a given block "Block not available" without its data, else Core's
+/// message for where the lookup looked.
+// Core: v24.0.0 src/rpc/rawtransaction.cpp:448-466
+fn not_found(
+    chainman: &dyn Chainman,
+    block: Option<&BlockHash>,
+    txindex_ready: Option<bool>,
+) -> RpcError {
+    let message = match (block, txindex_ready) {
+        (Some(block), _) => {
+            if !chainman.lookup_block_index(block).is_some_and(|s| s.have_data) {
+                return RpcError::new(RPC_MISC_ERROR, "Block not available");
+            }
+            "No such transaction found in the provided block"
+        }
+        (None, None) => {
+            "No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries"
+        }
+        (None, Some(false)) => {
+            "No such mempool transaction. Blockchain transactions are still in the process of being indexed"
+        }
+        (None, Some(true)) => "No such mempool or blockchain transaction",
+    };
+    RpcError::new(
+        RPC_INVALID_ADDRESS_OR_KEY,
+        format!("{message}. Use gettransaction for wallet transactions."),
+    )
+}
+
+/// The block's undo data and the block, as Core reads them for verbosity 2: neither pruned,
+/// both read; `None` otherwise.
+// Core: v24.0.0 src/rpc/rawtransaction.cpp:489-496
+fn block_undo(
+    chainman: &dyn Chainman,
+    hash: &BlockHash,
+) -> Option<(dash_consensus::coins::BlockUndo, Arc<dash_consensus::Block>)> {
+    let undo = chainman.read_undo(hash).ok()?;
+    let (_, block) = chainman.read_block(hash).ok()?;
+    Some((undo, block))
+}
+
+/// `tx`'s entry of the block's undo data, none if the block does not hold `tx`, by
+/// [`tx_undo_at`]'s rule.
+// Core: v24.0.0 src/rpc/rawtransaction.cpp:498-505
+fn tx_undo<'a>(
+    tx: &Tx,
+    block: &dash_consensus::Block,
+    undo: &'a dash_consensus::coins::BlockUndo,
+) -> Result<Option<&'a TxUndo>, RpcError> {
+    let Some(i) = block.txs().iter().position(|t| t.txid() == tx.txid()) else {
+        return Ok(None);
+    };
+    // The undo data has no entry for the coinbase: Core's `at(i - 1)`.
+    tx_undo_at(undo, i.wrapping_sub(1), tx.raw().inputs().len()).map(Some)
+}
+
+/// Core's order of `getindexinfo`'s indexes: the txindex, coinstats, the filter indexes (any
+/// other name), then the address, timestamp and spent indexes.
+// Core: v24.0.0 src/rpc/node.cpp:1205-1227
+fn core_rank(name: &str) -> u8 {
+    match name {
+        "txindex" => 0,
+        "coinstatsindex" => 1,
+        "addressindex" => 3,
+        "timestampindex" => 4,
+        "spentindex" => 5,
+        _ => 2,
+    }
+}
+
+/// Core's `getindexinfo`: each running index's `synced` and `best_block_height`, or only the
+/// one named `index_name`; an empty object when none matches.
+// Core: v24.0.0 src/rpc/node.cpp:1166-1232 SummaryToJSON, getindexinfo
+fn getindexinfo(lookup: &dyn TxLookup, params: &UniValue) -> Result<UniValue, RpcError> {
+    let name = match param(params, 0) {
+        UniValue::Null => "",
+        v => v.get_str()?,
+    };
+    let mut summaries = lookup.summaries();
+    summaries.sort_by_key(|s| core_rank(s.name));
+    let mut result = UniValue::new_object();
+    for s in summaries.into_iter().filter(|s| name.is_empty() || name == s.name) {
+        let mut entry = UniValue::new_object();
+        entry.push_kv_end("synced", s.synced.into());
+        entry.push_kv_end("best_block_height", i64::from(s.best_block_height).into());
+        result.push_kv_end(s.name, entry);
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests;
