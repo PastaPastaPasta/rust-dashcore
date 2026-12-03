@@ -1,0 +1,1416 @@
+//! The filters manager as a chain subscriber (PLAN-r0 §2.5, PLAN-r1 §2.5, §2.6 and §4.3, Q4):
+//! the wallets' rewind once per reorg, from the frontier it committed, and a refusal's
+//! fail-stop, against a chain host on its store.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use dash_chain::FailStop;
+use dash_consensus::Header;
+use dashcore::bip158::BlockFilter;
+use dashcore::blockdata::transaction::{OutPoint, Transaction};
+use dashcore::ephemerealdata::chain_lock::ChainLock;
+use dashcore::ephemerealdata::instant_lock::InstantLock;
+use dashcore::hash_types::FilterHeader;
+use dashcore::network::message::NetworkMessage;
+use dashcore::network::message_filter::CFilter;
+use dashcore::prelude::CoreBlockHeight;
+use dashcore::{Address, Block, BlockHash, Network, ScriptBuf};
+use key_wallet_manager::{
+    BlockProcessingResult, MempoolTransactionResult, WalletError, WalletEvent, WalletId,
+    WalletInterface,
+};
+use parking_lot::Mutex;
+use tokio::sync::{broadcast, mpsc, watch, RwLock};
+use tokio_util::sync::CancellationToken;
+
+use super::FiltersManager;
+use crate::bridge::headers::header_from_base;
+use crate::client::chain::tests::host::{core_hash, moved, resync, Host};
+use crate::client::chain::{ChainSub, ResyncWhy, SubError, SubItem, SubKind};
+use crate::error::{StorageError, StorageResult};
+use crate::network::{NetworkEvent, NetworkManager, RequestKey};
+use crate::storage::{
+    BlockHeaderStorage, FilterHeaderStorage, FilterStorage, PersistentBlockHeaderStorage,
+    PersistentFilterHeaderStorage, PersistentFilterStorage, StorageManager,
+};
+use crate::sync::sync_manager::on_chain_item;
+use crate::sync::{SyncEvent, SyncManager, SyncManagerProgress, SyncManagerTaskContext};
+use crate::test_utils::MockNetworkManager;
+
+/// A wallet that records each `truncate_above`, and refuses every one when `refuse`.
+struct ReorgWallet {
+    synced: u32,
+    truncates: Arc<Mutex<Vec<u32>>>,
+    refuse: bool,
+    /// A script the wallet [`PAYEE`] watches; with none, no wallet is ever behind.
+    paid: Option<ScriptBuf>,
+    /// Each checkpoint advance: its height, and its locator unless by height alone.
+    checkpoints: Vec<(u32, Option<Vec<BlockHash>>)>,
+    /// The last `update_wallet_last_processed_height`, if any.
+    last_processed: Option<u32>,
+}
+
+const PAYEE: WalletId = [7; 32];
+
+#[async_trait]
+impl WalletInterface for ReorgWallet {
+    async fn process_block_for_wallets(
+        &mut self,
+        _block: &Block,
+        _block_hash: BlockHash,
+        _height: CoreBlockHeight,
+        _wallets: &BTreeSet<WalletId>,
+    ) -> BlockProcessingResult {
+        BlockProcessingResult::default()
+    }
+    async fn process_mempool_transaction(
+        &mut self,
+        _tx: &Transaction,
+        _instant_lock: Option<InstantLock>,
+    ) -> MempoolTransactionResult {
+        MempoolTransactionResult::default()
+    }
+    fn monitored_addresses(&self) -> Vec<Address> {
+        Vec::new()
+    }
+    fn monitored_script_pubkeys_for(&self, _wallet_id: &WalletId) -> Vec<ScriptBuf> {
+        self.paid.iter().cloned().collect()
+    }
+    fn watched_outpoints(&self) -> Vec<OutPoint> {
+        Vec::new()
+    }
+    fn last_processed_height(&self) -> CoreBlockHeight {
+        self.synced
+    }
+    fn synced_height(&self) -> CoreBlockHeight {
+        self.synced
+    }
+    fn wallets_behind(&self, height: CoreBlockHeight) -> BTreeSet<WalletId> {
+        match self.paid {
+            Some(_) if self.synced < height => BTreeSet::from([PAYEE]),
+            _ => BTreeSet::new(),
+        }
+    }
+    fn wallet_synced_height(&self, _wallet_id: &WalletId) -> CoreBlockHeight {
+        self.synced
+    }
+    fn update_wallet_synced_height(&mut self, _wallet_id: &WalletId, height: CoreBlockHeight) {
+        self.synced = height;
+        self.checkpoints.push((height, None));
+    }
+    fn update_wallet_synced_checkpoint(
+        &mut self,
+        _wallet_id: &WalletId,
+        height: CoreBlockHeight,
+        locator: Vec<BlockHash>,
+    ) {
+        self.synced = height;
+        self.checkpoints.push((height, Some(locator)));
+    }
+    fn truncate_above(&mut self, height: CoreBlockHeight) -> Result<(), WalletError> {
+        self.truncates.lock().push(height);
+        if self.refuse {
+            return Err(WalletError::TruncateBelowChainLock {
+                wallet_id: [7; 32],
+                height,
+                chain_locked: height + 1,
+            });
+        }
+        self.synced = self.synced.min(height);
+        Ok(())
+    }
+    fn update_wallet_last_processed_height(
+        &mut self,
+        _wallet_id: &WalletId,
+        height: CoreBlockHeight,
+    ) {
+        self.last_processed = Some(height);
+    }
+    fn subscribe_events(&self) -> broadcast::Receiver<WalletEvent> {
+        broadcast::channel(1).1
+    }
+    fn apply_chain_lock(&mut self, _chain_lock: ChainLock) {}
+}
+
+/// The store's filters, whose `truncate_above` fails while `fail` is set.
+struct Faulty {
+    inner: PersistentFilterStorage,
+    fail: AtomicBool,
+}
+
+#[async_trait]
+impl FilterStorage for Faulty {
+    async fn store_filter(&mut self, height: u32, filter: &[u8]) -> StorageResult<()> {
+        self.inner.store_filter(height, filter).await
+    }
+    async fn store_filters(&mut self, start: u32, filters: Vec<Vec<u8>>) -> StorageResult<()> {
+        self.inner.store_filters(start, filters).await
+    }
+    async fn load_filters(&self, range: Range<u32>) -> StorageResult<Vec<Vec<u8>>> {
+        self.inner.load_filters(range).await
+    }
+    async fn filter_tip_height(&self) -> StorageResult<u32> {
+        self.inner.filter_tip_height().await
+    }
+    async fn filter_start_height(&self) -> Option<u32> {
+        self.inner.filter_start_height().await
+    }
+    async fn clear_filters(&mut self) -> StorageResult<()> {
+        self.inner.clear_filters().await
+    }
+    async fn truncate_above(&mut self, target_height: u32) -> StorageResult<()> {
+        if self.fail.load(Ordering::Relaxed) {
+            return Err(StorageError::WriteFailed("injected".to_string()));
+        }
+        self.inner.truncate_above(target_height).await
+    }
+    async fn locator(&self) -> StorageResult<Option<(BlockHash, u32)>> {
+        self.inner.locator().await
+    }
+}
+
+type Manager = FiltersManager<
+    PersistentBlockHeaderStorage,
+    PersistentFilterHeaderStorage,
+    Faulty,
+    ReorgWallet,
+>;
+
+/// A filters manager on a host's store, following a subscriber of its chain.
+struct Run {
+    host: Host,
+    manager: Manager,
+    sub: ChainSub,
+    mock: Arc<MockNetworkManager>,
+    wallet: Arc<RwLock<ReorgWallet>>,
+    truncates: Arc<Mutex<Vec<u32>>>,
+}
+
+impl Run {
+    /// The manager has taken its first `Resync`.
+    async fn new(refuse: bool) -> Run {
+        Self::on(Host::new().await, refuse, 0).await
+    }
+
+    async fn on(host: Host, refuse: bool, synced: u32) -> Run {
+        let (wallet, truncates) = wallet(refuse);
+        wallet.write().await.synced = synced;
+        let mut manager = manager(&host, &wallet).await;
+        let sub = manager.take_chain_sub().expect("the manager holds its subscriber");
+        let mut run = Run {
+            host,
+            manager,
+            sub,
+            mock: Arc::new(MockNetworkManager::new()),
+            wallet,
+            truncates,
+        };
+        let start = resync(&mut run.sub, ResyncWhy::Start).await;
+        run.handle(start).await;
+        run
+    }
+
+    async fn handle(&mut self, item: SubItem) {
+        let network: Arc<dyn NetworkManager> = self.mock.clone();
+        self.manager.handle_chain_item(item, &network).await.unwrap();
+    }
+
+    /// Ten headers on the anchor, their filters stored and committed to the wallets: the
+    /// frontier a commit at the tenth leaves.
+    async fn on_a(&mut self) -> Vec<Header> {
+        let a = self.host.chain(10, 1).await;
+        let advanced = moved(&mut self.sub, &a[9], None).await;
+        self.handle(advanced).await;
+        store_filters(&self.host).await;
+        self.committed(&a[9], 10).await;
+        a
+    }
+
+    /// The wallets and the frontier as committing the filter of `at`, `n` above the anchor,
+    /// leaves them.
+    async fn committed(&mut self, at: &Header, n: u32) {
+        self.wallet.write().await.synced = Host::anchor_height() + n;
+        self.manager.frontier = Some(core_hash(at));
+    }
+
+    /// Ten headers on the anchor with their filter headers, no filter stored, the wallets
+    /// synced to the second, and the manager `Syncing`: it has asked for the filters above.
+    async fn syncing(refuse: bool) -> (Run, Vec<Header>) {
+        let anchor = Host::anchor_height();
+        let host = Host::new().await;
+        let a = host.chain(10, 1).await;
+        store_filter_headers(&host, anchor + 1, anchor + 10).await;
+        let mut run = Self::on(host, refuse, anchor + 2).await;
+        let network: Arc<dyn NetworkManager> = run.mock.clone();
+        run.manager.start_download(&network).await.unwrap();
+        assert_eq!(run.requests().await, [(anchor + 3, anchor + 10)]);
+        (run, a)
+    }
+
+    /// Starts the download, and tells the manager of the filter headers stored up to `tip`.
+    async fn download(&mut self, tip: u32) {
+        let network: Arc<dyn NetworkManager> = self.mock.clone();
+        self.manager.start_download(&network).await.unwrap();
+        self.event(SyncEvent::FilterHeadersStored {
+            start_height: tip,
+            end_height: tip,
+            tip_height: tip,
+        })
+        .await;
+    }
+
+    /// One peer's answers: the filter of each of `headers`, then a tick.
+    async fn serve(&mut self, headers: &[Header], filters: &[Vec<u8>]) -> Vec<SyncEvent> {
+        let network: Arc<dyn NetworkManager> = self.mock.clone();
+        let peer = crate::test_utils::test_socket_address(1);
+        let mut events = Vec::new();
+        for (header, filter) in headers.iter().zip(filters) {
+            let msg = NetworkMessage::CFilter(CFilter {
+                filter_type: 0,
+                block_hash: core_hash(header),
+                filter: filter.clone(),
+            });
+            events.extend(self.manager.handle_message(peer, msg.into(), &network).await.unwrap());
+        }
+        events.extend(self.manager.tick(&network).await.unwrap());
+        events
+    }
+
+    async fn event(&mut self, event: SyncEvent) {
+        let network: Arc<dyn NetworkManager> = self.mock.clone();
+        self.manager.handle_sync_event(&event, &network).await.unwrap();
+    }
+
+    /// The `GetCFilters` sent since the last call, as `(start, stop height)`.
+    async fn requests(&self) -> Vec<(u32, u32)> {
+        let headers = self.host.storage.block_headers();
+        let mut out = Vec::new();
+        for msg in self.mock.sent_messages().await {
+            if let NetworkMessage::GetCFilters(get) = msg {
+                let stop = headers.read().await.get_header_height_by_hash(&get.stop_hash).await;
+                out.push((get.start_height, stop.unwrap().expect("a stop on the chain")));
+            }
+        }
+        self.mock.clear_sent().await;
+        out
+    }
+
+    /// The stored filters: the lowest and highest height, and every row.
+    async fn filters(&self) -> (Option<u32>, u32, Vec<Vec<u8>>) {
+        let stored = self.host.storage.filters();
+        let stored = stored.read().await;
+        let (lo, hi) = (stored.filter_start_height().await, stored.filter_tip_height().await);
+        let hi = hi.unwrap();
+        let rows = match lo {
+            Some(lo) => stored.load_filters(lo..hi + 1).await.unwrap(),
+            None => Vec::new(),
+        };
+        (lo, hi, rows)
+    }
+
+    fn truncates(&self) -> Vec<u32> {
+        self.truncates.lock().clone()
+    }
+
+    /// No item is waiting on the subscriber.
+    async fn quiet(&mut self) {
+        let next = tokio::time::timeout(Duration::from_millis(200), self.sub.next()).await;
+        assert!(next.is_err(), "{next:?}");
+    }
+}
+
+fn wallet(refuse: bool) -> (Arc<RwLock<ReorgWallet>>, Arc<Mutex<Vec<u32>>>) {
+    let truncates = Arc::default();
+    let wallet = ReorgWallet {
+        synced: 0,
+        truncates: Arc::clone(&truncates),
+        refuse,
+        paid: None,
+        checkpoints: Vec::new(),
+        last_processed: None,
+    };
+    (Arc::new(RwLock::new(wallet)), truncates)
+}
+
+/// A filters manager on `host`'s store, scanning from its lowest header.
+async fn manager(host: &Host, wallet: &Arc<RwLock<ReorgWallet>>) -> Manager {
+    unchained(host, wallet).await.with_chain(Some((host.subscribe(SubKind::Filters), host.fail())))
+}
+
+/// [`manager`] without a chain subscriber, as in production until the chain is wired.
+async fn unchained<W: WalletInterface>(
+    host: &Host,
+    wallet: &Arc<RwLock<W>>,
+) -> FiltersManager<PersistentBlockHeaderStorage, PersistentFilterHeaderStorage, Faulty, W> {
+    let floor = host.storage.block_headers().read().await.get_start_height().await.unwrap();
+    let filters = Faulty {
+        inner: PersistentFilterStorage::new(host.storage.store().clone()),
+        fail: AtomicBool::new(false),
+    };
+    FiltersManager::new(
+        Arc::clone(wallet),
+        host.storage.block_headers(),
+        host.storage.filter_headers(),
+        Arc::new(RwLock::new(filters)),
+        floor,
+    )
+    .await
+}
+
+/// A filter for each of the ten headers above the anchor.
+async fn store_filters(host: &Host) {
+    let rows = (1..=10u8).map(|i| vec![i; 8]).collect();
+    let filters = host.storage.filters();
+    filters.write().await.store_filters(Host::anchor_height() + 1, rows).await.unwrap();
+}
+
+/// What every filter the syncing runs serve holds: an empty filter.
+const FILTER: [u8; 1] = [0];
+
+/// Filter headers for `from..=to` over [`FILTER`], chaining from the stored one below `from`,
+/// or from zeros stored there.
+async fn store_filter_headers(host: &Host, from: u32, to: u32) {
+    let filters = vec![FILTER.to_vec(); (to + 1 - from) as usize];
+    store_filter_headers_of(host, from, &filters).await;
+}
+
+/// Filter headers over `filters`, the first at `from`, as [`store_filter_headers`] chains them.
+async fn store_filter_headers_of(host: &Host, from: u32, filters: &[Vec<u8>]) {
+    let storage = host.storage.filter_headers();
+    let mut storage = storage.write().await;
+    let mut prev = match storage.get_filter_header(from - 1).await.unwrap() {
+        Some(prev) => prev,
+        None => {
+            let zeros = FilterHeader::all_zeros();
+            storage.store_filter_headers_at_height(&[zeros], from - 1).await.unwrap();
+            zeros
+        }
+    };
+    let rows: Vec<_> = filters
+        .iter()
+        .map(|filter| {
+            prev = BlockFilter::new(filter).filter_header(&prev);
+            prev
+        })
+        .collect();
+    storage.store_filter_headers_at_height(&rows, from).await.unwrap();
+}
+
+/// `h`'s filter, with one transaction paying `to`.
+fn paying(h: &Header, to: &Address) -> Vec<u8> {
+    let block = Block {
+        header: header_from_base(h.raw()),
+        txdata: vec![Transaction::dummy(to, 0..0, &[1])],
+    };
+    BlockFilter::dummy(&block).content
+}
+
+/// The heights of the blocks `events` need.
+fn needed(events: &[SyncEvent]) -> Vec<u32> {
+    let mut heights = Vec::new();
+    for event in events {
+        if let SyncEvent::BlocksNeeded {
+            blocks,
+        } = event
+        {
+            heights.extend(blocks.keys().map(|k| k.height()));
+        }
+    }
+    heights.sort();
+    heights
+}
+
+/// Waits for the manager's progress to name `tip` as the filter headers' tip.
+async fn header_tip(progress: &mut watch::Receiver<SyncManagerProgress>, tip: u32) {
+    let at = |p: &SyncManagerProgress| matches!(p, SyncManagerProgress::Filters(f) if f.filter_header_tip_height() == tip);
+    tokio::time::timeout(Duration::from_secs(20), progress.wait_for(at)).await.unwrap().unwrap();
+}
+
+/// Counts the fail-stop's diagnostics: its error events.
+struct Diagnostics(Arc<AtomicUsize>);
+
+impl tracing::Subscriber for Diagnostics {
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let meta = event.metadata();
+        if *meta.level() == tracing::Level::ERROR
+            && meta.module_path() == Some("dash_spv::client::fail_stop")
+        {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// PLAN-r1 §4.3: a subscriber whose feed is closed across a reorg gets one `Resync` at the
+/// latest tip, rewinds the wallets and its filters at its locator's fork, and ends where a
+/// straight run ends.
+#[tokio::test]
+async fn lagging_filters_resyncs_once_and_matches_a_straight_run() {
+    let anchor = Host::anchor_height();
+    let mut runs = Vec::new();
+    for lag in [false, true] {
+        let mut run = Run::new(false).await;
+        let a = run.on_a().await;
+        if lag {
+            run.host.lag(SubKind::Filters);
+        }
+        let b = run.host.branch(&a, 4, 8, 2).await;
+        let next = match lag {
+            true => resync(&mut run.sub, ResyncWhy::Lag).await,
+            false => moved(&mut run.sub, &b[7], Some(anchor + 4)).await,
+        };
+        run.handle(next).await;
+        run.quiet().await;
+        let filters = run.filters().await;
+        assert_eq!(filters.1, anchor + 4, "lagged: {lag}");
+        runs.push((filters, run.truncates(), run.manager.progress.committed_height()));
+    }
+    assert_eq!(runs[0].1, [anchor + 4]);
+    assert_eq!(runs[0], runs[1]);
+}
+
+/// PLAN-r1 §2.5, Q4: the wallets are rewound once per reorg, with its fork; not by an
+/// advance, nor by a loss of every peer, nor by anything else the manager handles.
+#[tokio::test]
+async fn wallet_truncated_once_per_reorg() {
+    let anchor = Host::anchor_height();
+    let mut run = Run::new(false).await;
+    let network: Arc<dyn NetworkManager> = run.mock.clone();
+    let a = run.on_a().await;
+    let longer = run.host.branch(&a, 10, 2, 1).await;
+    let advanced = moved(&mut run.sub, &longer[1], None).await;
+    run.handle(advanced).await;
+    run.manager.stop_sync();
+    let lost = NetworkEvent::PeersUpdated {
+        addresses: Vec::new(),
+        best_height: 0,
+    };
+    run.manager.handle_network_event(&lost, &network).await.unwrap();
+    run.manager.tick(&network).await.unwrap();
+    assert!(run.truncates().is_empty(), "{:?}", run.truncates());
+
+    let b = run.host.branch(&a, 4, 10, 2).await;
+    let reorg = moved(&mut run.sub, &b[9], Some(anchor + 4)).await;
+    run.handle(reorg).await;
+    assert_eq!(run.truncates(), [anchor + 4]);
+
+    run.manager.stop_sync();
+    run.manager.handle_network_event(&lost, &network).await.unwrap();
+    run.manager.tick(&network).await.unwrap();
+    let on_b = [&a[..4], &b[..]].concat();
+    let c = run.host.branch(&on_b, 6, 10, 3).await;
+    let reorg = moved(&mut run.sub, &c[9], Some(anchor + 6)).await;
+    run.handle(reorg).await;
+    run.quiet().await;
+    assert_eq!(run.truncates(), [anchor + 4, anchor + 6], "one rewind per reorg");
+}
+
+/// PLAN-r1 §2.5: a live reorg the wallets refuse trips the client's fail-stop once; the
+/// manager's task runs on, and the rewind is not tried again. The manager was `Syncing` with a
+/// batch in flight: after the trip, neither its answers nor a further reorg send or settle a
+/// request.
+#[tokio::test]
+async fn live_reorg_wallet_refusal_trips_fail_stop_once() {
+    let _second = tracing::Dispatch::new(Diagnostics(Arc::default()));
+    crate::client::SpvFailStop::default().trip("registers the callsite");
+    let diagnostics = Arc::new(AtomicUsize::new(0));
+    let _counting = tracing::subscriber::set_default(Diagnostics(Arc::clone(&diagnostics)));
+    tracing::callsite::rebuild_interest_cache();
+    let anchor = Host::anchor_height();
+    let host = Host::new().await;
+    let (wallet, truncates) = wallet(true);
+    wallet.write().await.synced = anchor + 10;
+    let manager = manager(&host, &wallet).await;
+    let a = host.chain(14, 1).await;
+    store_filters(&host).await;
+    store_filter_headers(&host, anchor + 1, anchor + 14).await;
+    let before = {
+        let filters = host.storage.filters();
+        let filters = filters.read().await;
+        filters.load_filters(anchor + 1..anchor + 11).await.unwrap()
+    };
+
+    let (messages, message_receiver) = mpsc::unbounded_channel();
+    let events = broadcast::Sender::<SyncEvent>::new(100);
+    let network_events = broadcast::Sender::<NetworkEvent>::new(100);
+    let shutdown = CancellationToken::new();
+    let (progress_sender, mut progress) = watch::channel(manager.progress());
+    let mock = Arc::new(MockNetworkManager::new());
+    let context = SyncManagerTaskContext {
+        message_receiver,
+        sync_event_sender: events.clone(),
+        network_event_receiver: network_events.subscribe(),
+        network: mock.clone(),
+        shutdown: shutdown.clone(),
+        progress_sender,
+    };
+    let task = tokio::spawn(manager.run(context));
+    // The `Start` rewind reads the filter headers' tip. The manager then waits for events, so
+    // the peers only set its target.
+    header_tip(&mut progress, anchor + 14).await;
+    let peer = crate::test_utils::test_socket_address(1);
+    network_events
+        .send(NetworkEvent::PeersUpdated {
+            addresses: vec![peer],
+            best_height: anchor + 14,
+        })
+        .unwrap();
+    let stored = SyncEvent::FilterHeadersStored {
+        start_height: anchor + 11,
+        end_height: anchor + 14,
+        tip_height: anchor + 14,
+    };
+    events.send(stored).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while mock.filter_batches().await.is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // `send_pending` declares every wanted batch on each call, the tick's included, and the
+    // network de-duplicates a request in play: so count the requests sent, not declarations.
+    let batches = mock.filter_batches().await;
+    assert!(batches.iter().all(|b| *b == (anchor + 11, 4)), "a batch in flight: {batches:?}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let asks = mock
+        .sent_messages()
+        .await
+        .into_iter()
+        .filter(|m| matches!(m, NetworkMessage::GetCFilters(g) if g.start_height == anchor + 11))
+        .count();
+    assert_eq!(asks, 1, "the batch is requested once");
+    assert_eq!(mock.requests_in_play().await, 1, "one request in play");
+    let released = mock.released_keys().await;
+    mock.clear_sent().await;
+
+    let b = host.branch(&a, 4, 12, 2).await;
+    let fail = host.fail();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !fail.is_tripped() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(fail.is_tripped(), "the refusal trips the fail-stop");
+    let asked = mock.filter_batches().await.len();
+    let reason = fail.reason().unwrap();
+    assert!(reason.contains("refused the reorg"), "{reason}");
+    for header in &a[10..] {
+        let msg = NetworkMessage::CFilter(CFilter {
+            filter_type: 0,
+            block_hash: core_hash(header),
+            filter: FILTER.to_vec(),
+        });
+        messages.send((peer, Arc::new(msg.into()))).unwrap();
+    }
+    let on_b = [&a[..4], &b[..]].concat();
+    host.branch(&on_b, 6, 12, 3).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(*truncates.lock(), [anchor + 4], "tried once, never again");
+    assert_eq!(fail.reason().unwrap(), reason);
+    assert_eq!(diagnostics.load(Ordering::Relaxed), 1, "one diagnostic");
+    assert!(mock.sent_messages().await.is_empty(), "no message after the trip");
+    assert_eq!(mock.filter_batches().await.len(), asked, "no request after the trip");
+    assert_eq!(mock.released_keys().await, released, "no request settled after the trip");
+    // The store's lowering removed the rows above the fork before the notice (SB14 §3.7).
+    let after = {
+        let filters = host.storage.filters();
+        let filters = filters.read().await;
+        assert_eq!(filters.filter_tip_height().await.unwrap(), anchor + 4);
+        filters.load_filters(anchor + 1..anchor + 5).await.unwrap()
+    };
+    assert_eq!(after, before[..4]);
+    assert!(!task.is_finished());
+    shutdown.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// F1 case A: a reorg above the last notice the manager handled arrives folded into
+/// `Advanced`. The frontier of the filters the manager stored past that notice, on the old
+/// branch, still rewinds the wallets once, at the fork, and leaves no filter above it.
+#[tokio::test]
+async fn a_reorg_folded_into_advanced_rewinds_the_wallets_once() {
+    let anchor = Host::anchor_height();
+    let host = Host::new().await;
+    let a = host.chain(4, 1).await;
+    let mut run = Run::on(host, false, anchor).await;
+    let more = run.host.branch(&a, 4, 4, 1).await;
+    let x = [&a[..], &more[..]].concat();
+    store_filter_headers(&run.host, anchor + 1, anchor + 8).await;
+    run.download(anchor + 8).await;
+    run.serve(&x, &vec![FILTER.to_vec(); 8]).await;
+    assert_eq!(run.manager.progress.committed_height(), anchor + 8);
+    let b = run.host.branch(&x, 6, 8, 2).await;
+    let folded = moved(&mut run.sub, &b[7], None).await;
+    run.handle(folded).await;
+    run.quiet().await;
+    assert_eq!(run.truncates(), [anchor + 6]);
+    assert_eq!(run.filters().await.1, anchor + 6);
+    assert!(run.manager.progress.committed_height() <= anchor + 6);
+}
+
+/// F1 case B: during a lag the chain reorgs away from the frontier and back past it. The
+/// frontier the manager committed on the branch between still rewinds the wallets once, at
+/// the first fork.
+#[tokio::test]
+async fn a_reorg_away_and_back_during_a_lag_rewinds_the_wallets_at_the_first_fork() {
+    let anchor = Host::anchor_height();
+    let host = Host::new().await;
+    let a = host.chain(4, 1).await;
+    let mut run = Run::on(host, false, anchor).await;
+    run.host.lag(SubKind::Filters);
+    let y = run.host.branch(&a, 4, 4, 2).await;
+    store_filter_headers(&run.host, anchor + 1, anchor + 8).await;
+    run.download(anchor + 8).await;
+    run.serve(&[&a[..], &y[..]].concat(), &vec![FILTER.to_vec(); 8]).await;
+    assert_eq!(run.manager.progress.committed_height(), anchor + 8);
+    run.host.branch(&a, 4, 6, 1).await;
+    let next = resync(&mut run.sub, ResyncWhy::Lag).await;
+    run.handle(next).await;
+    run.quiet().await;
+    assert_eq!(run.truncates(), [anchor + 4]);
+}
+
+/// G1: a reorg folded into `Advanced` after a matched block of the old branch reached the
+/// wallets, its batch not committed: the frontier of the stored batch rewinds the wallets once,
+/// at the fork, and clears the batch, and the filters go on along the new branch.
+#[tokio::test]
+async fn a_folded_reorg_after_a_matched_block_was_applied_rewinds_the_wallets_once() {
+    let anchor = Host::anchor_height();
+    let host = Host::new().await;
+    let a = host.chain(4, 1).await;
+    store_filter_headers(&host, anchor + 1, anchor + 4).await;
+    let mut run = Run::on(host, false, anchor + 4).await;
+    let paid = Address::dummy(Network::Regtest, 0);
+    run.wallet.write().await.paid = Some(paid.script_pubkey());
+    let x = run.host.branch(&a, 4, 3, 1).await;
+    let filters = [paying(&x[0], &paid), paying(&x[1], &paid), FILTER.to_vec()];
+    store_filter_headers_of(&run.host, anchor + 5, &filters).await;
+    run.download(anchor + 7).await;
+    assert_eq!(run.requests().await, [(anchor + 5, anchor + 7)]);
+    let events = run.serve(&x, &filters).await;
+    assert_eq!(needed(&events), [anchor + 5, anchor + 6]);
+    run.event(SyncEvent::BlockProcessed {
+        block_hash: core_hash(&x[0]),
+        height: anchor + 5,
+        wallets: BTreeSet::from([PAYEE]),
+        new_scripts: BTreeMap::new(),
+        confirmed_txids: Vec::new(),
+    })
+    .await;
+    assert_eq!(run.manager.progress.committed_height(), anchor + 4, "x[1] is in flight");
+
+    let y = run.host.branch(&a, 4, 6, 2).await;
+    let folded = moved(&mut run.sub, &y[5], None).await;
+    run.handle(folded).await;
+    assert_eq!(run.truncates(), [anchor + 4]);
+    assert!(run.manager.active_batches.is_empty());
+    store_filter_headers(&run.host, anchor + 5, anchor + 10).await;
+    run.event(SyncEvent::FilterHeadersStored {
+        start_height: anchor + 5,
+        end_height: anchor + 10,
+        tip_height: anchor + 10,
+    })
+    .await;
+    assert_eq!(run.requests().await, [(anchor + 5, anchor + 10)]);
+    let events = run.serve(&y, &vec![FILTER.to_vec(); 6]).await;
+    assert!(needed(&events).is_empty());
+    assert_eq!(run.manager.progress.committed_height(), anchor + 10, "no wedge");
+    assert_eq!(run.truncates(), [anchor + 4]);
+}
+
+/// G3: once the latch has tripped with a batch in flight, a reconnect after the loss of every
+/// peer, whose requests the broker forgot, asks for no filter.
+#[tokio::test]
+async fn after_the_trip_a_reconnect_asks_for_no_filter() {
+    let anchor = Host::anchor_height();
+    let (mut run, a) = Run::syncing(true).await;
+    let b = run.host.branch(&a, 6, 6, 2).await;
+    let reorg = moved(&mut run.sub, &b[5], Some(anchor + 6)).await;
+    run.handle(reorg).await;
+    assert!(run.host.fail().is_tripped());
+    let network: Arc<dyn NetworkManager> = run.mock.clone();
+    let lost = NetworkEvent::PeersUpdated {
+        addresses: Vec::new(),
+        best_height: 0,
+    };
+    run.manager.handle_network_event(&lost, &network).await.unwrap();
+    run.mock.release_requests_in_play().await;
+    let asked = run.mock.filter_batches().await.len();
+    let peers = NetworkEvent::PeersUpdated {
+        addresses: vec![crate::test_utils::test_socket_address(1)],
+        best_height: anchor + 12,
+    };
+    run.manager.handle_network_event(&peers, &network).await.unwrap();
+    assert_eq!(run.mock.filter_batches().await.len(), asked, "no GetCFilters");
+}
+
+/// A `Resync` with no frontier, or one whose block the store does not hold, starts again from
+/// the filters' locator, with no wallet call: the batch in flight is released, and the download
+/// resumes above the stored filters.
+#[tokio::test]
+async fn a_resync_with_no_frontier_restarts_from_the_locator() {
+    let anchor = Host::anchor_height();
+    for frontier in [None, Some(BlockHash::from_byte_array([9; 32]))] {
+        let (mut run, a) = Run::syncing(false).await;
+        let rows = vec![FILTER.to_vec(); 3];
+        run.host.storage.filters().write().await.store_filters(anchor + 3, rows).await.unwrap();
+        run.manager.frontier = frontier;
+        run.host.lag(SubKind::Filters);
+        run.host.branch(&a, 10, 2, 1).await;
+        let next = resync(&mut run.sub, ResyncWhy::Lag).await;
+        run.handle(next).await;
+        assert!(run.truncates().is_empty(), "{frontier:?}: {:?}", run.truncates());
+        assert_eq!(run.mock.released_keys().await, [RequestKey::CFilters(anchor + 3)]);
+        assert_eq!(run.requests().await, [(anchor + 6, anchor + 10)]);
+    }
+}
+
+/// F3: a `Generation` resync never rewinds the wallets: the frontier names a block of the
+/// replaced store, and the wallets wait for the open rule. Nothing trips.
+#[tokio::test]
+async fn a_generation_resync_never_rewinds_the_wallets() {
+    let mut run = Run::on(Host::replaceable().await, false, 0).await;
+    let a = run.on_a().await;
+    assert_eq!(run.manager.frontier, Some(core_hash(&a[9])));
+    run.host.replace().await;
+    let next = resync(&mut run.sub, ResyncWhy::Generation).await;
+    run.handle(next).await;
+    assert!(run.truncates().is_empty(), "{:?}", run.truncates());
+    assert!(!run.host.fail().is_tripped());
+}
+
+/// G5: a replacement that holds the frontier's block again, off its chain. The `Generation`
+/// resync still leaves the wallets alone.
+#[tokio::test]
+async fn a_generation_resync_over_the_frontier_block_never_rewinds_the_wallets() {
+    let mut run = Run::on(Host::replaceable().await, false, 0).await;
+    let a = run.on_a().await;
+    run.host.replace_at(Host::anchor_height()).await;
+    assert_eq!(core_hash(&run.host.chain(10, 1).await[9]), core_hash(&a[9]));
+    run.host.branch(&a, 4, 8, 2).await;
+    let next = resync(&mut run.sub, ResyncWhy::Generation).await;
+    run.handle(next).await;
+    assert!(run.truncates().is_empty(), "{:?}", run.truncates());
+    assert!(!run.host.fail().is_tripped());
+}
+
+/// H1: filters of the new branch stored above those of the old one before the manager takes
+/// the reorg, folded into `Advanced` or met by a `Resync{Lag}`. The frontier stays on the old
+/// branch: the wallets are rewound once, at the fork, the new branch is scanned from the fork
+/// up, and the stored filters keep no gap.
+async fn new_branch_filters_stored_before_the_notice(lag: bool) {
+    let anchor = Host::anchor_height();
+    let fork = anchor + 4;
+    let host = Host::new().await;
+    let a = host.chain(4, 1).await;
+    store_filter_headers(&host, anchor + 1, fork).await;
+    let rows = vec![FILTER.to_vec(); 4];
+    host.storage.filters().write().await.store_filters(anchor + 1, rows).await.unwrap();
+    let mut run = Run::on(host, false, fork).await;
+    let paid = Address::dummy(Network::Regtest, 0);
+    run.wallet.write().await.paid = Some(paid.script_pubkey());
+    let x = run.host.branch(&a, 4, 2, 1).await;
+    let on_x = [paying(&x[0], &paid), FILTER.to_vec()];
+    store_filter_headers_of(&run.host, fork + 1, &on_x).await;
+    run.download(fork + 2).await;
+    assert_eq!(run.requests().await, [(fork + 1, fork + 2)]);
+    assert_eq!(needed(&run.serve(&x, &on_x).await), [fork + 1]);
+
+    if lag {
+        run.host.lag(SubKind::Filters);
+    }
+    let y = run.host.branch(&a, 4, 5, 2).await;
+    let mut on_y = vec![FILTER.to_vec(); 5];
+    on_y[0] = paying(&y[0], &paid);
+    store_filter_headers_of(&run.host, fork + 1, &on_y).await;
+    run.event(SyncEvent::FilterHeadersStored {
+        start_height: fork + 1,
+        end_height: fork + 5,
+        tip_height: fork + 5,
+    })
+    .await;
+    assert_eq!(run.requests().await, [(fork + 3, fork + 5)]);
+    run.serve(&y[2..], &on_y[2..]).await;
+    let next = match lag {
+        true => resync(&mut run.sub, ResyncWhy::Lag).await,
+        false => moved(&mut run.sub, &y[4], None).await,
+    };
+    run.handle(next).await;
+    assert_eq!(run.truncates(), [fork], "lagged: {lag}");
+    assert_eq!(run.requests().await, [(fork + 1, fork + 5)]);
+    assert_eq!(needed(&run.serve(&y, &on_y).await), [fork + 1]);
+    let (lo, hi, rows) = run.filters().await;
+    assert_eq!((lo, hi, rows.len()), (Some(anchor + 1), fork + 5, 9));
+}
+
+#[tokio::test]
+async fn new_branch_filters_stored_before_a_folded_reorg_rewind_the_wallets_once() {
+    new_branch_filters_stored_before_the_notice(false).await;
+}
+
+#[tokio::test]
+async fn new_branch_filters_stored_before_a_lag_resync_rewind_the_wallets_once() {
+    new_branch_filters_stored_before_the_notice(true).await;
+}
+
+/// H2: after a restart, the frontier is the stored filters' tip, above the wallets'. A reorg
+/// inside the filters kept above them, met by a `Resync{Lag}`, rewinds the wallets once, at its
+/// fork.
+#[tokio::test]
+async fn a_lagged_reorg_inside_filters_above_the_wallets_rewinds_them_once() {
+    let anchor = Host::anchor_height();
+    let host = Host::new().await;
+    let a = host.chain(10, 1).await;
+    store_filter_headers(&host, anchor + 1, anchor + 10).await;
+    store_filters(&host).await;
+    let mut run = Run::on(host, false, anchor + 2).await;
+    run.host.lag(SubKind::Filters);
+    run.host.branch(&a, 6, 6, 2).await;
+    let next = resync(&mut run.sub, ResyncWhy::Lag).await;
+    run.handle(next).await;
+    assert_eq!(run.truncates(), [anchor + 6]);
+}
+
+/// H4: a store error in a rewind comes before the wallet call. Nothing is rewound, and the
+/// next notice rewinds the wallets and the manager, once.
+#[tokio::test]
+async fn a_store_error_in_a_rewind_leaves_it_to_the_next_notice() {
+    let anchor = Host::anchor_height();
+    let host = Host::new().await;
+    let a = host.chain(4, 1).await;
+    let mut run = Run::on(host, false, anchor).await;
+    let more = run.host.branch(&a, 4, 4, 1).await;
+    let x = [&a[..], &more[..]].concat();
+    store_filter_headers(&run.host, anchor + 1, anchor + 8).await;
+    run.download(anchor + 8).await;
+    run.serve(&x, &vec![FILTER.to_vec(); 8]).await;
+    assert_eq!(run.manager.progress.stored_height(), anchor + 8);
+    let b = run.host.branch(&x, 6, 8, 2).await;
+    let folded = moved(&mut run.sub, &b[7], None).await;
+    run.manager.filter_storage.read().await.fail.store(true, Ordering::Relaxed);
+    let network: Arc<dyn NetworkManager> = run.mock.clone();
+    assert!(run.manager.handle_chain_item(folded, &network).await.is_err());
+    assert!(run.truncates().is_empty(), "{:?}", run.truncates());
+
+    run.manager.filter_storage.read().await.fail.store(false, Ordering::Relaxed);
+    let on_b = [&x[..6], &b[..]].concat();
+    let c = run.host.branch(&on_b, 14, 1, 2).await;
+    let advanced = moved(&mut run.sub, &c[0], None).await;
+    run.handle(advanced).await;
+    assert_eq!(run.truncates(), [anchor + 6]);
+    assert_eq!(run.manager.progress.stored_height(), anchor + 6);
+}
+
+/// D6: a reorg while `Syncing` releases the filter batches in flight above the fork, and the
+/// download starts again above the wallets, up to the filter headers the store kept.
+#[tokio::test]
+async fn a_reorg_while_syncing_releases_batches_above_the_fork_and_restarts() {
+    let anchor = Host::anchor_height();
+    let (mut run, a) = Run::syncing(false).await;
+    let b = run.host.branch(&a, 6, 8, 2).await;
+    let reorg = moved(&mut run.sub, &b[7], Some(anchor + 6)).await;
+    run.handle(reorg).await;
+    assert_eq!(run.truncates(), [anchor + 6]);
+    assert_eq!(run.mock.released_keys().await, [RequestKey::CFilters(anchor + 3)]);
+    assert_eq!(run.requests().await, [(anchor + 3, anchor + 6)]);
+}
+
+/// F4: filter headers stored on the new branch before the filters manager takes the reorg
+/// bound its restarted download, with no new block.
+#[tokio::test]
+async fn after_a_rewind_filters_continue_to_the_stored_filter_header_tip() {
+    let anchor = Host::anchor_height();
+    let (mut run, a) = Run::syncing(false).await;
+    let b = run.host.branch(&a, 6, 8, 2).await;
+    store_filter_headers(&run.host, anchor + 7, anchor + 14).await;
+    let reorg = moved(&mut run.sub, &b[7], Some(anchor + 6)).await;
+    run.handle(reorg).await;
+    assert_eq!(run.requests().await, [(anchor + 3, anchor + 14)]);
+}
+
+/// F6: once a refused rewind has tripped the latch, the filters manager stores no filter and
+/// needs no block, whatever arrives.
+#[tokio::test]
+async fn after_the_trip_no_filter_is_stored_and_no_block_is_needed() {
+    let anchor = Host::anchor_height();
+    let (mut run, a) = Run::syncing(true).await;
+    let more = run.host.branch(&a, 10, 2, 1).await;
+    let advanced = moved(&mut run.sub, &more[1], None).await;
+    run.handle(advanced).await;
+    let x = [&a[..], &more[..]].concat();
+    let b = run.host.branch(&x, 10, 4, 2).await;
+    let reorg = moved(&mut run.sub, &b[3], Some(anchor + 10)).await;
+    run.handle(reorg).await;
+    assert!(run.host.fail().is_tripped());
+    run.mock.clear_sent().await;
+
+    let network: Arc<dyn NetworkManager> = run.mock.clone();
+    let peer = crate::test_utils::test_socket_address(1);
+    let mut events = Vec::new();
+    for header in &a[2..] {
+        let msg = NetworkMessage::CFilter(CFilter {
+            filter_type: 0,
+            block_hash: core_hash(header),
+            filter: FILTER.to_vec(),
+        });
+        events.extend(run.manager.handle_message(peer, msg.into(), &network).await.unwrap());
+    }
+    let stored = SyncEvent::FilterHeadersStored {
+        start_height: anchor + 1,
+        end_height: anchor + 10,
+        tip_height: anchor + 10,
+    };
+    events.extend(run.manager.handle_sync_event(&stored, &network).await.unwrap());
+    events.extend(run.manager.tick(&network).await.unwrap());
+    let filters = run.host.storage.filters();
+    assert_eq!(filters.read().await.filter_start_height().await, None, "no filter stored");
+    assert!(!events.iter().any(|e| matches!(e, SyncEvent::BlocksNeeded { .. })), "{events:?}");
+    assert!(run.mock.sent_messages().await.is_empty());
+}
+
+/// The hashes a locator of the block at `tip` holds, from the store's headers: the heights of
+/// Core's `LocatorEntries`, ten dense below the tip, then doubling steps, down to the anchor.
+async fn expected_locator(host: &Host, tip: u32) -> Vec<BlockHash> {
+    let anchor = Host::anchor_height();
+    let mut heights: Vec<u32> = (tip - 10..=tip).rev().collect();
+    let mut step = 1;
+    let mut h = tip - 10;
+    while h > anchor + step {
+        h -= step;
+        heights.push(h);
+        step *= 2;
+    }
+    heights.push(anchor);
+    let headers = host.storage.block_headers();
+    let headers = headers.read().await;
+    let mut hashes = Vec::new();
+    for height in heights {
+        hashes.push(*headers.get_header(height).await.unwrap().expect("a header").hash());
+    }
+    hashes
+}
+
+/// A commit on the chain stores each scanned wallet's height and locator together: the
+/// committed block's hash first, then Core's spacing down to the anchor.
+#[tokio::test]
+async fn a_commit_advances_the_checkpoint_with_its_locator() {
+    let anchor = Host::anchor_height();
+    let host = Host::new().await;
+    let a = host.chain(30, 1).await;
+    store_filter_headers(&host, anchor + 1, anchor + 30).await;
+    let mut run = Run::on(host, false, anchor).await;
+    run.wallet.write().await.paid = Some(Address::dummy(Network::Regtest, 0).script_pubkey());
+    run.download(anchor + 30).await;
+    run.serve(&a, &vec![FILTER.to_vec(); 30]).await;
+    assert_eq!(run.manager.progress.committed_height(), anchor + 30);
+
+    let locator = expected_locator(&run.host, anchor + 30).await;
+    assert_eq!(locator.len(), 16);
+    assert_eq!(locator[0], core_hash(&a[29]));
+    assert_eq!(locator[11..15], [18, 16, 12, 4].map(|i| core_hash(&a[i])));
+    assert_eq!(run.wallet.read().await.checkpoints, [(anchor + 30, Some(locator))]);
+}
+
+/// A run whose filter batch matched `a[..6]` and `b[..4]`, `b` forking from `a` at 6, while
+/// its pin, from the `Start` before `b`, holds `a`: the `Reorg` to `b` waits on the subscriber.
+async fn held() -> (Run, Vec<Header>, Vec<SyncEvent>) {
+    let anchor = Host::anchor_height();
+    let host = Host::new().await;
+    let a = host.chain(10, 1).await;
+    let mut run = Run::on(host, false, anchor).await;
+    run.wallet.write().await.paid = Some(Address::dummy(Network::Regtest, 0).script_pubkey());
+    let b = run.host.branch(&a, 6, 6, 2).await;
+    store_filter_headers(&run.host, anchor + 1, anchor + 10).await;
+    run.download(anchor + 10).await;
+    assert_eq!(run.requests().await, [(anchor + 1, anchor + 10)]);
+    let events = run.serve(&[&a[..6], &b[..4]].concat(), &vec![FILTER.to_vec(); 10]).await;
+    (run, b, events)
+}
+
+/// A batch matched on headers the chain has since left, the notice not yet handled: its
+/// commit leaves the wallets where they are, their maturity clock too, and keeps the batch.
+#[tokio::test]
+async fn a_commit_off_the_pinned_chain_holds_the_checkpoint() {
+    let anchor = Host::anchor_height();
+    let (run, _, events) = held().await;
+
+    assert!(!events.iter().any(|e| matches!(e, SyncEvent::FiltersSyncComplete { .. })));
+    assert_eq!(run.filters().await.1, anchor + 10);
+    assert_eq!(run.manager.active_batches.keys().copied().collect::<Vec<_>>(), [anchor + 1]);
+    assert_eq!(run.manager.progress.committed_height(), anchor);
+    let wallet = run.wallet.read().await;
+    assert!(wallet.checkpoints.is_empty(), "{:?}", wallet.checkpoints);
+    assert_eq!(wallet.synced, anchor);
+    assert_eq!(wallet.last_processed, Some(anchor), "the maturity clock stays");
+}
+
+/// A held batch asks for nothing again on a tick. The `Reorg` then rewinds the wallets and
+/// drops it, and the wallets advance with the new chain's locator.
+#[tokio::test]
+async fn a_held_commit_waits_for_the_reorg_and_then_follows_it() {
+    let anchor = Host::anchor_height();
+    let (mut run, b, _) = held().await;
+    let network: Arc<dyn NetworkManager> = run.mock.clone();
+
+    for _ in 0..2 {
+        let events = run.manager.tick(&network).await.unwrap();
+        assert!(needed(&events).is_empty(), "{events:?}");
+        assert_eq!(run.requests().await, []);
+        assert_eq!(run.manager.progress.committed_height(), anchor);
+        assert_eq!(run.manager.active_batches.keys().copied().collect::<Vec<_>>(), [anchor + 1]);
+    }
+
+    let reorg = moved(&mut run.sub, &b[5], Some(anchor + 6)).await;
+    run.handle(reorg).await;
+    assert_eq!(run.truncates(), [anchor + 6]);
+    assert!(run.wallet.read().await.checkpoints.is_empty());
+    assert_eq!(run.requests().await, [(anchor + 7, anchor + 10)]);
+    let events = run.serve(&b[..4], &vec![FILTER.to_vec(); 4]).await;
+
+    assert!(events.iter().any(|e| matches!(e, SyncEvent::FiltersSyncComplete { .. })));
+    let mut locator = expected_locator(&run.host, anchor + 10).await;
+    locator.dedup();
+    assert_eq!(locator[0], core_hash(&b[3]));
+    let wallet = run.wallet.read().await;
+    assert_eq!(wallet.checkpoints, [(anchor + 10, Some(locator))]);
+    assert_eq!(wallet.last_processed, Some(anchor + 10));
+}
+
+/// A manager on a chain whose first notice it hasn't handled has no pin: its commit holds.
+#[tokio::test]
+async fn a_commit_before_the_first_notice_holds() {
+    let anchor = Host::anchor_height();
+    let host = Host::new().await;
+    let a = host.chain(10, 1).await;
+    store_filter_headers(&host, anchor + 1, anchor + 10).await;
+    let (wallet, _) = wallet(false);
+    {
+        let mut wallet = wallet.write().await;
+        wallet.synced = anchor;
+        wallet.paid = Some(Address::dummy(Network::Regtest, 0).script_pubkey());
+    }
+    let mut manager = manager(&host, &wallet).await;
+    let _sub = manager.take_chain_sub().expect("the manager holds its subscriber");
+    let network: Arc<dyn NetworkManager> = Arc::new(MockNetworkManager::new());
+    manager.start_download(&network).await.unwrap();
+    let stored = SyncEvent::FilterHeadersStored {
+        start_height: anchor + 10,
+        end_height: anchor + 10,
+        tip_height: anchor + 10,
+    };
+    manager.handle_sync_event(&stored, &network).await.unwrap();
+    let peer = crate::test_utils::test_socket_address(1);
+    for header in &a {
+        let msg = NetworkMessage::CFilter(CFilter {
+            filter_type: 0,
+            block_hash: core_hash(header),
+            filter: FILTER.to_vec(),
+        });
+        manager.handle_message(peer, msg.into(), &network).await.unwrap();
+    }
+    assert_eq!(manager.progress.committed_height(), anchor, "the commit holds");
+    assert_eq!(manager.active_batches.keys().copied().collect::<Vec<_>>(), [anchor + 1]);
+    manager.tick(&network).await.unwrap();
+
+    assert_eq!(manager.progress.committed_height(), anchor);
+    let wallet = wallet.read().await;
+    assert!(wallet.checkpoints.is_empty(), "{:?}", wallet.checkpoints);
+    assert_eq!(wallet.last_processed, Some(anchor));
+}
+
+/// A chain input that ends with an error, not a stop, trips the latch with one diagnostic:
+/// the pin no longer moves, so a held commit would otherwise wait unseen. A stop trips
+/// nothing.
+#[tokio::test]
+async fn a_failed_chain_input_trips_the_latch_once() {
+    failed_chain_input_trips_the_latch_once(|| SubError::WaitOnNoWaitTask).await;
+}
+
+/// A refused feed is a failed input too, not a stop.
+#[tokio::test]
+async fn a_refused_chain_feed_trips_the_latch_once() {
+    failed_chain_input_trips_the_latch_once(|| {
+        SubError::FeedRefused(dash_chain::Refused::WouldDeadlock)
+    })
+    .await;
+}
+
+async fn failed_chain_input_trips_the_latch_once(error: fn() -> SubError) {
+    let _second = tracing::Dispatch::new(Diagnostics(Arc::default()));
+    crate::client::SpvFailStop::default().trip("registers the callsite");
+    let diagnostics = Arc::new(AtomicUsize::new(0));
+    let _counting = tracing::subscriber::set_default(Diagnostics(Arc::clone(&diagnostics)));
+    tracing::callsite::rebuild_interest_cache();
+    let mut run = Run::new(false).await;
+    let (_messages, message_receiver) = mpsc::unbounded_channel();
+    let network_events = broadcast::Sender::<NetworkEvent>::new(100);
+    let (progress_sender, _progress) = watch::channel(run.manager.progress());
+    let context = SyncManagerTaskContext {
+        message_receiver,
+        sync_event_sender: broadcast::Sender::<SyncEvent>::new(100),
+        network_event_receiver: network_events.subscribe(),
+        network: run.mock.clone(),
+        shutdown: CancellationToken::new(),
+        progress_sender,
+    };
+    let fail = run.host.fail();
+
+    let mut chain = Some(run.host.subscribe(SubKind::Filters));
+    on_chain_item(&mut run.manager, Ok(SubItem::Stop), &mut chain, &context).await;
+    assert!(chain.is_none());
+    assert!(!fail.is_tripped(), "a stop trips nothing");
+
+    for _ in 0..2 {
+        let mut chain = Some(run.host.subscribe(SubKind::Filters));
+        let failed = Err(error());
+        on_chain_item(&mut run.manager, failed, &mut chain, &context).await;
+        assert!(chain.is_none());
+    }
+
+    assert!(fail.is_tripped());
+    let reason = fail.reason().unwrap();
+    assert!(reason.contains("chain input failed"), "{reason}");
+    assert_eq!(diagnostics.load(Ordering::Relaxed), 1, "one diagnostic");
+}
+
+/// Without a chain the commit advances the wallets by height alone, as before.
+#[tokio::test]
+async fn a_commit_without_a_chain_advances_the_height_only() {
+    let anchor = Host::anchor_height();
+    let host = Host::new().await;
+    let a = host.chain(10, 1).await;
+    store_filter_headers(&host, anchor + 1, anchor + 10).await;
+    let (wallet, _) = wallet(false);
+    {
+        let mut wallet = wallet.write().await;
+        wallet.synced = anchor;
+        wallet.paid = Some(Address::dummy(Network::Regtest, 0).script_pubkey());
+    }
+    let mut manager = unchained(&host, &wallet).await;
+    let network: Arc<dyn NetworkManager> = Arc::new(MockNetworkManager::new());
+    manager.start_download(&network).await.unwrap();
+    let stored = SyncEvent::FilterHeadersStored {
+        start_height: anchor + 10,
+        end_height: anchor + 10,
+        tip_height: anchor + 10,
+    };
+    manager.handle_sync_event(&stored, &network).await.unwrap();
+    let peer = crate::test_utils::test_socket_address(1);
+    for header in &a {
+        let msg = NetworkMessage::CFilter(CFilter {
+            filter_type: 0,
+            block_hash: core_hash(header),
+            filter: FILTER.to_vec(),
+        });
+        manager.handle_message(peer, msg.into(), &network).await.unwrap();
+    }
+    manager.tick(&network).await.unwrap();
+
+    assert_eq!(manager.progress.committed_height(), anchor + 10);
+    assert_eq!(wallet.read().await.checkpoints, [(anchor + 10, None)]);
+}
+
+type Wallets = key_wallet_manager::WalletManager<key_wallet::wallet::ManagedWalletInfo>;
+
+const MNEMONICS: [&str; 3] = [
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+    "legal winner thank year wave sausage worth useful legal winner thank yellow",
+    "letter advice cage absurd amount doctor acoustic avoid letter advice cage above",
+];
+
+/// What a rewind may change in one wallet.
+#[derive(Debug, PartialEq)]
+struct WalletState {
+    chain_lock: Option<u32>,
+    txids: BTreeSet<dashcore::Txid>,
+    utxos: BTreeSet<OutPoint>,
+    synced_height: u32,
+    last_processed_height: u32,
+    finality_floor: u32,
+    balance: u64,
+}
+
+fn wallet_state(wallets: &Wallets, wallet_id: &WalletId) -> WalletState {
+    use key_wallet::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
+    let info = wallets.get_wallet_info(wallet_id).expect("wallet info");
+    WalletState {
+        chain_lock: info.last_applied_chain_lock().map(|chain_lock| chain_lock.block_height),
+        txids: info.transaction_history().iter().map(|record| record.txid).collect(),
+        utxos: info.utxos().iter().map(|utxo| utxo.outpoint).collect(),
+        synced_height: info.synced_height(),
+        last_processed_height: info.last_processed_height(),
+        finality_floor: info.finality_floor(),
+        balance: info.balance().total(),
+    }
+}
+
+/// Real wallets, one per mnemonic and sorted by id, each paid in the block of `a` at
+/// `paid_at` above the anchor and synced to `synced` above it.
+async fn real_wallets(a: &[Header], paid_at: &[u32], synced: &[u32]) -> (Wallets, Vec<WalletId>) {
+    use key_wallet::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
+    let anchor = Host::anchor_height();
+    let mut wallets = Wallets::new(Network::Testnet);
+    let mut ids: Vec<WalletId> = MNEMONICS[..paid_at.len()]
+        .iter()
+        .map(|mnemonic| {
+            wallets
+                .create_wallet_from_mnemonic(
+                    mnemonic,
+                    0,
+                    key_wallet::wallet::initialization::WalletAccountCreationOptions::Default,
+                )
+                .expect("wallet")
+        })
+        .collect();
+    ids.sort();
+    for ((id, &paid), &synced) in ids.iter().zip(paid_at).zip(synced) {
+        let addr = wallets.get_wallet_info(id).unwrap().monitored_addresses()[0].clone();
+        let header = &a[paid as usize - 1];
+        let block = Block {
+            header: header_from_base(header.raw()),
+            txdata: vec![Transaction::dummy(&addr, 0..0, &[100_000 + u64::from(paid)])],
+        };
+        let wallet_ids = BTreeSet::from([*id]);
+        let result = wallets
+            .process_block_for_wallets(&block, core_hash(header), anchor + paid, &wallet_ids)
+            .await;
+        assert!(result.relevant_txids().next().is_some(), "the block pays {id:?}");
+        wallets.update_wallet_last_processed_height(id, anchor + synced);
+        wallets.update_wallet_synced_height(id, anchor + synced);
+    }
+    (wallets, ids)
+}
+
+/// A filters manager following `host`'s chain for `wallets`, its first `Resync` handled.
+async fn real_run(
+    host: &Host,
+    wallets: Wallets,
+) -> (
+    FiltersManager<PersistentBlockHeaderStorage, PersistentFilterHeaderStorage, Faulty, Wallets>,
+    ChainSub,
+    Arc<RwLock<Wallets>>,
+) {
+    let wallets = Arc::new(RwLock::new(wallets));
+    let mut manager = unchained(host, &wallets)
+        .await
+        .with_chain(Some((host.subscribe(SubKind::Filters), host.fail())));
+    let mut sub = manager.take_chain_sub().expect("the manager holds its subscriber");
+    let network: Arc<dyn NetworkManager> = Arc::new(MockNetworkManager::new());
+    let start = resync(&mut sub, ResyncWhy::Start).await;
+    manager.handle_chain_item(start, &network).await.unwrap();
+    (manager, sub, wallets)
+}
+
+/// PLAN-r1 §2.5, rules 2-4: three wallets above a reorg's fork, of which only the last checked
+/// has a finality floor above it, raised by a noted ChainLock over its applied one below the
+/// fork. The one rewind is refused: one diagnostic, the latch tripped, and no wallet changed,
+/// the locked one keeping its ChainLock. A further reorg tries nothing.
+#[tokio::test]
+async fn a_refused_reorg_changes_no_wallet_and_trips_once() {
+    use key_wallet::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
+    let _second = tracing::Dispatch::new(Diagnostics(Arc::default()));
+    crate::client::SpvFailStop::default().trip("registers the callsite");
+    let diagnostics = Arc::new(AtomicUsize::new(0));
+    let _counting = tracing::subscriber::set_default(Diagnostics(Arc::clone(&diagnostics)));
+    tracing::callsite::rebuild_interest_cache();
+    let anchor = Host::anchor_height();
+    let host = Host::new().await;
+    let a = host.chain(10, 1).await;
+    let (mut wallets, ids) = real_wallets(&a, &[7, 8, 9], &[10, 10, 10]).await;
+    let locked = ids[2];
+    let info = wallets.get_wallet_info_mut(&locked).unwrap();
+    info.apply_chain_lock(ChainLock::dummy(anchor + 5));
+    info.note_chain_lock_height(anchor + 10);
+    info.update_synced_height(anchor + 10);
+    let before: Vec<_> = ids.iter().map(|id| wallet_state(&wallets, id)).collect();
+    assert_eq!((before[2].chain_lock, before[2].finality_floor), (Some(anchor + 5), anchor + 10));
+    assert!(before[..2].iter().all(|state| state.finality_floor < anchor + 6));
+    let (mut manager, mut sub, wallets) = real_run(&host, wallets).await;
+    let mut events = wallets.read().await.subscribe_events();
+    let network: Arc<dyn NetworkManager> = Arc::new(MockNetworkManager::new());
+
+    let b = host.branch(&a, 6, 6, 2).await;
+    let reorg = moved(&mut sub, &b[5], Some(anchor + 6)).await;
+    manager.handle_chain_item(reorg, &network).await.unwrap();
+
+    let fail = host.fail();
+    assert!(fail.is_tripped(), "the refusal trips the fail-stop");
+    let reason = fail.reason().unwrap();
+    assert!(reason.contains("refused the reorg"), "{reason}");
+    let on_b = [&a[..6], &b[..]].concat();
+    let c = host.branch(&on_b, 4, 10, 3).await;
+    let reorg = moved(&mut sub, &c[9], Some(anchor + 4)).await;
+    manager.handle_chain_item(reorg, &network).await.unwrap();
+    let after: Vec<_> = {
+        let wallets = wallets.read().await;
+        ids.iter().map(|id| wallet_state(&wallets, id)).collect()
+    };
+    assert_eq!(after, before, "no wallet changed");
+    assert_eq!(after[2].chain_lock, Some(anchor + 5), "the ChainLock marker is kept");
+    assert!(events.try_recv().is_err(), "no wallet event");
+    assert_eq!(fail.reason().unwrap(), reason);
+    assert_eq!(diagnostics.load(Ordering::Relaxed), 1, "one diagnostic");
+}
+
+/// PLAN-r1 §2.5, Q4: a reorg that disconnects four blocks rewinds the wallets once: one
+/// `ChainTruncated` for the wallet above the fork, which keeps its ChainLock at or below the
+/// fork, and none for the wallets at and below it.
+#[tokio::test]
+async fn a_reorg_truncates_each_wallet_above_the_fork_once() {
+    use key_wallet::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
+    let anchor = Host::anchor_height();
+    let host = Host::new().await;
+    let a = host.chain(10, 1).await;
+    let (mut wallets, ids) = real_wallets(&a, &[8, 5, 2], &[10, 6, 3]).await;
+    let above = ids[0];
+    wallets.get_wallet_info_mut(&above).unwrap().apply_chain_lock(ChainLock::dummy(anchor + 4));
+    let before: Vec<_> = ids.iter().map(|id| wallet_state(&wallets, id)).collect();
+    let (mut manager, mut sub, wallets) = real_run(&host, wallets).await;
+    let mut events = wallets.read().await.subscribe_events();
+    let network: Arc<dyn NetworkManager> = Arc::new(MockNetworkManager::new());
+
+    let b = host.branch(&a, 6, 6, 2).await;
+    let reorg = moved(&mut sub, &b[5], Some(anchor + 6)).await;
+    manager.handle_chain_item(reorg, &network).await.unwrap();
+
+    assert!(!host.fail().is_tripped());
+    let mut truncated = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let WalletEvent::ChainTruncated {
+            wallet_id,
+            height,
+            txids,
+            reset,
+            ..
+        } = event
+        {
+            truncated.push((wallet_id, height, txids.len(), reset));
+        }
+    }
+    assert_eq!(truncated, [(above, anchor + 6, 1, false)], "one event, for the wallet above");
+    let wallets = wallets.read().await;
+    let after = wallet_state(&wallets, &above);
+    assert_eq!(after.chain_lock, Some(anchor + 4), "a reorg rewind keeps the ChainLock");
+    assert_eq!((after.last_processed_height, after.synced_height), (anchor + 6, anchor + 6));
+    assert!(after.txids.is_empty() && after.balance == 0, "{after:?}");
+    for (id, state) in ids.iter().zip(&before).skip(1) {
+        assert_eq!(&wallet_state(&wallets, id), state);
+    }
+}
