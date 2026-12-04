@@ -1,0 +1,327 @@
+//! The `gobject` reads of `rpc/governance.cpp` (RP2b G-1): the bare command, `count`, `list`,
+//! `diff`, `get` and `getcurrentvotes`. Any other subcommand reaches `gobject` itself.
+//!
+//! `DataString` is the object's data as text. Core prints the raw bytes; where they are not valid
+//! UTF-8 this prints `String::from_utf8_lossy` of them, the one declared difference (DEC-2381 Q7).
+
+use std::sync::Arc;
+
+use dash_args::strencodings::{DEFAULT_TRIM_PATTERN, trim_string};
+use dash_dml::MnList;
+use dash_governance::GovParams;
+use dash_governance::manager::Manager;
+use dash_governance::object::{self, Check, LoadedType, PROPOSAL, TRIGGER};
+use dash_governance::strings::{hash_hex, hex_str};
+use dash_governance::tally::ObjectState;
+use dash_governance::vote;
+use dash_primitives::{GovObject, OutPoint, TxHash};
+
+use crate::UniValue;
+use crate::blockchain::parse_hash_v;
+use crate::protocol::{RPC_INVALID_PARAMETER, RpcError};
+use crate::request::param;
+use crate::server::{Command, NodeControl, RpcServer};
+
+/// `node.govman`, with the chain reads its RPCs make around it.
+pub trait GovernanceRead: Send + Sync {
+    /// `GetListAtChainTip()`.
+    fn tip_list(&self) -> Arc<MnList>;
+    /// `g_txindex->BlockUntilSyncedToCurrentChain()` when a txindex runs.
+    fn block_until_synced(&self);
+    /// `f` on the manager and the governance parameters under the governance lock. `f` blocks on
+    /// nothing: the tip list and the txindex wait come before it.
+    fn read(&self, f: &mut dyn FnMut(&Manager, &GovParams));
+    /// `GetLastDiffTime()`.
+    fn last_diff_time(&self) -> i64;
+    /// `UpdateLastDiffTime(GetTime())`.
+    fn update_last_diff_time(&self);
+}
+
+/// The node's `NodeContext::govman`.
+pub trait NodeGovernanceRead: Send + Sync {
+    /// `None` until init constructs it (step 7), and once shutdown has stopped the RPC server.
+    fn govman(&self) -> Option<Arc<dyn GovernanceRead>>;
+}
+
+// Core: rpc/governance.cpp v24.0.2:1034-1049
+pub fn register_governance_commands(server: &RpcServer, node: Arc<dyn NodeGovernanceRead>) {
+    // Core: rpc/governance.cpp v24.0.2:827-859
+    server.append_command(Command::new("gobject", |_| {
+        Err(RpcError::new(RPC_INVALID_PARAMETER, "Must be a valid command"))
+    }));
+    let reads: [(&str, Read); 5] = [
+        ("gobject count", count),
+        ("gobject list", |c, g, p| list_or_diff(c, g, p, false)),
+        ("gobject diff", |c, g, p| list_or_diff(c, g, p, true)),
+        ("gobject get", get),
+        ("gobject getcurrentvotes", getcurrentvotes),
+    ];
+    for (name, read) in reads {
+        let control = Arc::clone(server.control());
+        let node = Arc::clone(&node);
+        server.append_command(Command::new(name, move |r| read(&*control, &*node, &r.params)));
+    }
+}
+
+type Read = fn(&dyn NodeControl, &dyn NodeGovernanceRead, &UniValue) -> Result<UniValue, RpcError>;
+
+/// `CHECK_NONFATAL(node.govman)`.
+fn govman(
+    control: &dyn NodeControl,
+    node: &dyn NodeGovernanceRead,
+    func: &str,
+) -> Result<Arc<dyn GovernanceRead>, RpcError> {
+    node.govman().ok_or_else(|| {
+        crate::commands::internal_bug(control, "node.govman", file!(), line!(), func)
+    })
+}
+
+/// The string argument `i`, or `default` when it is null.
+fn str_or<'a>(params: &'a UniValue, i: usize, default: &'a str) -> Result<&'a str, RpcError> {
+    match param(params, i) {
+        UniValue::Null => Ok(default),
+        v => Ok(v.get_str()?),
+    }
+}
+
+/// `ToJson()` or `ToString()` of the manager.
+// Core: rpc/governance.cpp v24.0.2:56-67; governance/governance.cpp v24.0.2:1058-1120
+fn count(
+    control: &dyn NodeControl,
+    node: &dyn NodeGovernanceRead,
+    params: &UniValue,
+) -> Result<UniValue, RpcError> {
+    let mode = str_or(params, 0, "json")?;
+    if mode != "json" && mode != "all" {
+        return Err(RpcError::new(RPC_INVALID_PARAMETER, "mode can be 'json' or 'all'"));
+    }
+    let gov = govman(control, node, "operator()")?;
+    let mut counts = [0u64; 6];
+    gov.read(&mut |m, _| {
+        let [total, proposals, triggers, other, erased, votes] = &mut counts;
+        for st in m.objects().values() {
+            match st.obj_type {
+                PROPOSAL => *proposals += 1,
+                TRIGGER => *triggers += 1,
+                _ => *other += 1,
+            }
+        }
+        *total = m.objects().len() as u64;
+        *erased = m.erased_len() as u64;
+        *votes = m.vote_index_len() as u64;
+    });
+    let [total, proposals, triggers, other, erased, votes] = counts;
+    if mode == "all" {
+        return Ok(format!(
+            "Governance Objects: {total} (Proposals: {proposals}, Triggers: {triggers}, Other: \
+             {other}; Erased: {erased}), Votes: {votes}"
+        )
+        .into());
+    }
+    let mut ret = UniValue::new_object();
+    let keys = ["objects_total", "proposals", "triggers", "other", "erased", "votes"];
+    for (key, n) in keys.into_iter().zip(counts) {
+        ret.push_kv_end(key, n.into());
+    }
+    Ok(ret)
+}
+
+/// `gobject list` and `gobject diff`: a bad signal or type is a string result. `ListObjects`
+/// reads the tip list, waits for the txindex, then takes the objects created at or after the
+/// start under the governance lock, and sets the last-diff time. Core passes the start as an
+/// `int`, which wraps once the clock reaches 2^31; the full time is kept here.
+// Core: rpc/governance.cpp v24.0.2:625-656, :688-711
+fn list_or_diff(
+    control: &dyn NodeControl,
+    node: &dyn NodeGovernanceRead,
+    params: &UniValue,
+    diff: bool,
+) -> Result<UniValue, RpcError> {
+    let signal = str_or(params, 0, "valid")?;
+    if !["valid", "funding", "delete", "endorsed", "all"].contains(&signal) {
+        return Ok(
+            "Invalid signal, should be 'valid', 'funding', 'delete', 'endorsed' or 'all'".into()
+        );
+    }
+    let ty = str_or(params, 1, "all")?;
+    if !["proposals", "triggers", "all"].contains(&ty) {
+        return Ok("Invalid type, should be 'proposals', 'triggers' or 'all'".into());
+    }
+    let gov = govman(control, node, "operator()")?;
+    let start = if diff {
+        gov.last_diff_time()
+    } else {
+        0
+    };
+    let list = gov.tip_list();
+    gov.block_until_synced();
+    let mut ret = UniValue::new_object();
+    gov.read(&mut |m, p| {
+        for obj in m.all_newer_than(start, false) {
+            let hash = object::hash(obj);
+            let Some(st) = m.object(&hash) else {
+                continue;
+            };
+            let flag = match signal {
+                "valid" => st.cached_valid,
+                "funding" => st.cached_funding,
+                "delete" => st.cached_delete,
+                "endorsed" => st.cached_endorsed,
+                _ => true,
+            };
+            let kind = match ty {
+                "proposals" => st.obj_type == PROPOSAL,
+                "triggers" => st.obj_type == TRIGGER,
+                _ => true,
+            };
+            if !flag || !kind {
+                continue;
+            }
+            let mut entry = state_json(obj, st, p, "fBlockchainValidity");
+            push_votes(&mut entry, st, &list, vote::SIGNAL_FUNDING);
+            ret.push_kv_end(hash_hex(&hash), entry);
+        }
+    });
+    gov.update_last_diff_time();
+    Ok(ret)
+}
+
+/// `gobject get <hash>`: the state with `fLocalValidity` and the counts of each signal.
+// Core: rpc/governance.cpp v24.0.2:737-770
+fn get(
+    control: &dyn NodeControl,
+    node: &dyn NodeGovernanceRead,
+    params: &UniValue,
+) -> Result<UniValue, RpcError> {
+    let hash = gov_hash(param(params, 0), "GovObj hash")?;
+    let gov = govman(control, node, "operator()")?;
+    gov.block_until_synced();
+    let list = gov.tip_list();
+    let mut ret = None;
+    gov.read(&mut |m, p| {
+        let (Some(st), Some(obj)) = (m.object(&hash), m.object_for_hash(&hash)) else {
+            return;
+        };
+        let mut entry = state_json(obj, st, p, "fLocalValidity");
+        let results = [
+            ("FundingResult", vote::SIGNAL_FUNDING),
+            ("ValidResult", vote::SIGNAL_VALID),
+            ("DeleteResult", vote::SIGNAL_DELETE),
+            ("EndorsedResult", vote::SIGNAL_ENDORSED),
+        ];
+        for (key, signal) in results {
+            entry.push_kv_end(key, votes_json(st, &list, signal));
+        }
+        ret = Some(entry);
+    });
+    ret.ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "Unknown governance object"))
+}
+
+/// `gobject getcurrentvotes <hash> [txid] [vout]`: the filter applies only when both are given,
+/// and a null outpoint filters nothing.
+// Core: rpc/governance.cpp v24.0.2:773-825; governance/governance.cpp v24.0.2:568-604
+fn getcurrentvotes(
+    control: &dyn NodeControl,
+    node: &dyn NodeGovernanceRead,
+    params: &UniValue,
+) -> Result<UniValue, RpcError> {
+    let hash = gov_hash(param(params, 0), "Governance hash")?;
+    let mut filter = None;
+    if !param(params, 1).is_null() && !param(params, 2).is_null() {
+        let txid: TxHash = parse_hash_v(param(params, 1), "Masternode Collateral hash")?;
+        let outpoint = OutPoint::new(txid, atoi_u32(param(params, 2).get_str()?));
+        filter = (!outpoint.is_null()).then_some(outpoint);
+    }
+    let gov = govman(control, node, "operator()")?;
+    let list = gov.tip_list();
+    let mut ret = None;
+    gov.read(&mut |m, _| {
+        if m.object(&hash).is_none() {
+            return;
+        }
+        let mut votes = UniValue::new_object();
+        for v in m.get_current_votes(&hash, filter.as_ref(), &list) {
+            let op = v.masternode_outpoint();
+            let weight = list.get_by_collateral(&op).map_or(0, |d| d.weight());
+            let text = format!(
+                "{}:{}:{}:{}:{weight}",
+                object::outpoint_short(&op),
+                v.time(),
+                vote::outcome_to_string(vote::outcome(&v)),
+                vote::signal_to_string(vote::signal(&v)),
+            );
+            votes.push_kv_end(hash_hex(&vote::hash(&v)), text.into());
+        }
+        ret = Some(votes);
+    });
+    ret.ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "Unknown governance-hash"))
+}
+
+/// `ParseHashV(v, name)` as a governance hash in internal byte order.
+fn gov_hash(v: &UniValue, name: &str) -> Result<[u8; 32], RpcError> {
+    let hash: TxHash = parse_hash_v(v, name)?;
+    Ok(object::txid_bytes(&hash))
+}
+
+/// `LocaleIndependentAtoi<uint32_t>`: leading digits after trimming and one `+`, saturating at
+/// the maximum; anything else, a sign included, is 0.
+// Core: util/strencodings.h v24.0.2:119-145
+fn atoi_u32(s: &str) -> u32 {
+    let mut s = trim_string(s, DEFAULT_TRIM_PATTERN);
+    if let Some(rest) = s.strip_prefix('+') {
+        if rest.starts_with('-') {
+            return 0;
+        }
+        s = rest;
+    }
+    let digits = s.bytes().take_while(u8::is_ascii_digit);
+    digits
+        .map(|d| u32::from(d - b'0'))
+        .try_fold(0u32, |n, d| n.checked_mul(10)?.checked_add(d))
+        .unwrap_or(u32::MAX)
+}
+
+/// `GetStateJson(chainman, tip_mn_list, local_valid_key)`, the validity checked without the
+/// collateral.
+// Core: governance/object.cpp v24.0.2:603-624
+fn state_json(obj: &GovObject, st: &ObjectState, p: &GovParams, local_valid_key: &str) -> UniValue {
+    let mut ret = UniValue::new_object();
+    ret.push_kv_end("DataHex", hex_str(obj.data()).into());
+    ret.push_kv_end("DataString", String::from_utf8_lossy(obj.data()).into_owned().into());
+    ret.push_kv_end("Hash", hash_hex(&st.hash).into());
+    ret.push_kv_end("CollateralHash", hash_hex(&object::txid_bytes(&obj.collateral_hash())).into());
+    ret.push_kv_end("ObjectType", st.obj_type.into());
+    ret.push_kv_end("CreationTime", obj.time().into());
+    let outpoint = obj.masternode_outpoint();
+    if !outpoint.is_null() {
+        ret.push_kv_end("SigningMasternode", object::outpoint_short(&outpoint).into());
+    }
+    let unparsable = matches!(object::load_data(obj.data()), LoadedType::Unparsable);
+    let local = object::is_valid_locally(obj, unparsable, Check::NoCollateral, p);
+    ret.push_kv_end(local_valid_key, local.valid.into());
+    ret.push_kv_end("IsValidReason", local.error.into());
+    ret.push_kv_end("fCachedValid", st.cached_valid.into());
+    ret.push_kv_end("fCachedFunding", st.cached_funding.into());
+    ret.push_kv_end("fCachedDelete", st.cached_delete.into());
+    ret.push_kv_end("fCachedEndorsed", st.cached_endorsed.into());
+    ret
+}
+
+/// `GetVotesJson(tip_mn_list, signal)`.
+// Core: governance/object.cpp v24.0.2:679-687
+fn votes_json(st: &ObjectState, list: &MnList, signal: i32) -> UniValue {
+    let mut ret = UniValue::new_object();
+    push_votes(&mut ret, st, list, signal);
+    ret
+}
+
+/// `GetVotesJson`'s four counts, pushed onto `obj`.
+fn push_votes(obj: &mut UniValue, st: &ObjectState, list: &MnList, signal: i32) {
+    obj.push_kv_end("AbsoluteYesCount", st.absolute_yes(list, signal).into());
+    obj.push_kv_end("YesCount", st.yes(list, signal).into());
+    obj.push_kv_end("NoCount", st.no(list, signal).into());
+    obj.push_kv_end("AbstainCount", st.abstain(list, signal).into());
+}
+
+#[cfg(test)]
+mod tests;
