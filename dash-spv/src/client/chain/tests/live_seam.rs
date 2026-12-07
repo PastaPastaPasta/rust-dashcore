@@ -1,0 +1,625 @@
+//! ChainLocks on the live seam (SB15 §2.8, S4-3b-2): a running client with masternodes on, whose
+//! CL manager binds the owner's link and runs step 7 on the header task, through the client's own
+//! wiring. Only the owner seam's verify step is replaced: every lock verifies, with a quorum
+//! verified from the testnet capture.
+//!
+//! The fixture: A1…A6 on genesis, and B3, B4 on A2, with less work. The lock is on B4, so it
+//! also locks B3, and A3 is the root of the branch it conflicts with.
+
+use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use dash_chain::Status;
+use dash_evo::llmq::VerifiedQuorum;
+use dash_mnlist::{CaptureRig, VerifiedChainLock};
+use dash_params::ChainOption;
+use dashcore::bls_sig_utils::BLSSignature;
+use dashcore::ephemerealdata::chain_lock::ChainLock;
+use dashcore::hash_types::ChainLockHash;
+use dashcore::network::message::NetworkMessage;
+use dashcore::network::message_blockdata::Inventory;
+
+use super::client_rig::{mn_config, peer, ClientRig};
+use super::*;
+use crate::bridge::headers::block_hash_to_base;
+use crate::bridge::messages::clsig_from_base;
+use crate::client::chain::driver::MnProbe;
+use crate::client::chain::mn_owner::{MnInput, MnPayload, MnReply};
+use crate::client::chain::pump::Outcome;
+use crate::client::chain_mode::{ChainMode, ChainRun};
+use crate::error::{SpvError, SyncError};
+use crate::storage::{MetadataStorage, StorageManager};
+use crate::sync::{SyncEvent, SyncState, BEST_CHAINLOCK_METADATA_STORAGE_KEY};
+
+const WAIT: Duration = Duration::from_secs(60);
+
+/// A quorum the capture's engine verified a real ChainLock with.
+fn quorum() -> VerifiedQuorum {
+    static QUORUM: OnceLock<VerifiedQuorum> = OnceLock::new();
+    QUORUM
+        .get_or_init(|| {
+            let mut rig = CaptureRig::testnet(1_574_496);
+            rig.advance(1_574_508);
+            rig.chain.set_tip(1_574_520);
+            let cl = rig.chainlock(1_574_516).expect("captured");
+            let CaptureRig {
+                engine,
+                chain,
+                config,
+            } = &mut rig;
+            engine.tip_changed(chain, config).expect("the rig's chain reads");
+            engine.verify_chainlock(&cl, chain, config).expect("verifies").quorum
+        })
+        .clone()
+}
+
+fn base(hash: dashcore::BlockHash) -> BlockHash {
+    block_hash_to_base(&hash)
+}
+
+async fn chain<T>(r: &ClientRig, f: impl FnOnce(&ChainRun) -> T) -> T {
+    let sync_loop = r.client.sync_loop.lock().await;
+    match &sync_loop.as_ref().expect("running").chain {
+        ChainMode::Chain(run) => f(run),
+        ChainMode::Headers(_) => panic!("a running client follows the chain"),
+    }
+}
+
+/// Every lock the owner seam checks verifies, at its own height and block.
+fn verify_all(r: &ClientRig) -> Arc<MnProbe> {
+    verify_all_but(r, None)
+}
+
+/// [`verify_all`], except a lock at `unverified`, which takes the owner's own check.
+fn verify_all_but(r: &ClientRig, unverified: Option<u32>) -> Arc<MnProbe> {
+    let probe = r.client.mn_probe.clone();
+    *probe.verifies.0.lock() = Some(Box::new(move |cl| {
+        let lock = clsig_from_base(cl).expect("bridges");
+        if Some(lock.block_height) == unverified {
+            return None;
+        }
+        Some(VerifiedChainLock {
+            height: i32::try_from(lock.block_height).expect("a height"),
+            block_hash: base(lock.block_hash),
+            quorum: quorum(),
+        })
+    }));
+    probe
+}
+
+/// Each step 7's height, and whether a peer is named.
+fn step7(probe: &MnProbe) -> Vec<(u32, bool)> {
+    probe.step7.lock().iter().map(|(h, peer)| (*h, peer.is_some())).collect()
+}
+
+/// The masternodes manager reported the owner linked.
+async fn ready(r: &mut ClientRig) {
+    r.event(|e| matches!(e, SyncEvent::MasternodeStateUpdated { .. }).then_some(())).await;
+}
+
+async fn eventually(mut f: impl AsyncFnMut() -> bool) {
+    tokio::time::timeout(WAIT, async {
+        while !f().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("within the test's bound");
+}
+
+struct Fork {
+    a: Vec<dashcore::BlockHash>,
+    b: Vec<dashcore::BlockHash>,
+}
+
+fn fork(r: &ClientRig) -> Fork {
+    let a = r.peer.mine(r.genesis, 6, 1, &r.script, &[]);
+    let b = r.peer.mine(a[1], 2, 2, &r.script, &[]);
+    Fork {
+        a,
+        b,
+    }
+}
+
+/// The lock on `block` at `height`.
+fn lock_on(height: u32, block: dashcore::BlockHash) -> ChainLock {
+    ChainLock {
+        block_height: height,
+        block_hash: block,
+        signature: BLSSignature::from([0; 96]),
+    }
+}
+
+/// `h`'s status in the published chain; `None` while the chain does not hold it.
+async fn status(r: &ClientRig, h: dashcore::BlockHash) -> Option<Status> {
+    chain(r, |run| {
+        let SourceState::Live {
+            reader,
+            ..
+        } = run.host.source().borrow().state.clone()
+        else {
+            panic!("not live");
+        };
+        let id = reader.try_lookup(&base(h)).unwrap()?;
+        Some(reader.try_entry(id).unwrap().expect("stored").status)
+    })
+    .await
+}
+
+async fn conflicting(r: &ClientRig, h: dashcore::BlockHash) -> bool {
+    status(r, h).await.is_some_and(|s| s.has(Status::CONFLICT_CHAINLOCK))
+}
+
+async fn tip(r: &ClientRig) -> BlockHash {
+    chain(r, |run| run.host.pinned().expect("live").snap.tip.tip_hash).await
+}
+
+/// The client runs on A1, A2, B3, B4, with the owner linked.
+async fn on_b(r: &mut ClientRig, f: &Fork) {
+    r.peer.serve(f.b[1]);
+    r.run(4).await;
+    ready(r).await;
+    r.synced_to(4, f.b[1]).await;
+}
+
+/// A peer's `clsig` for `lock`.
+async fn clsig(r: &ClientRig, lock: &ChainLock) {
+    r.mock.inject(peer(), NetworkMessage::CLSig(lock.clone())).await;
+}
+
+/// A barrier on the CL manager's queue: a ChainLock announcement after the messages injected
+/// before it, whose `getdata` is sent only once those were handled.
+async fn handled(r: &ClientRig) {
+    let announced = Inventory::ChainLock(ChainLockHash::from_byte_array([0xb7; 32]));
+    r.mock.inject(peer(), NetworkMessage::Inv(vec![announced])).await;
+    eventually(async || {
+        r.mock
+            .sent_to_messages()
+            .await
+            .iter()
+            .any(|(_, m)| matches!(m, NetworkMessage::GetData(items) if items.contains(&announced)))
+    })
+    .await;
+}
+
+async fn validated(r: &mut ClientRig, lock: &ChainLock) {
+    r.event(|e| {
+        matches!(
+            e,
+            SyncEvent::ChainLockReceived { chain_lock, validated: true } if chain_lock == lock
+        )
+        .then_some(())
+    })
+    .await;
+}
+
+/// [`on_b`], then the lock on B4 verified and applied.
+async fn locked_on_b(chainlocks: bool) -> (ClientRig, Fork, Arc<MnProbe>) {
+    let mut r = ClientRig::masternodes(chainlocks).await;
+    let f = fork(&r);
+    on_b(&mut r, &f).await;
+    let probe = verify_all(&r);
+    let lock = lock_on(4, f.b[1]);
+    clsig(&r, &lock).await;
+    validated(&mut r, &lock).await;
+    (r, f, probe)
+}
+
+/// A3…A6 arrive. Either the tip stays on B4 behind the lock on it, A3 is marked
+/// `BLOCK_CONFLICT_CHAINLOCK` as the root of the branch the lock conflicts with, and nothing above
+/// it is kept (true); or the tip moves to A6 with nothing marked (false).
+async fn heavier_arrives(r: &mut ClientRig, f: &Fork, kept: bool) {
+    r.peer.serve(f.a[5]);
+    r.peer.announce(2).await;
+    if kept {
+        eventually(async || conflicting(r, f.a[2]).await).await;
+        assert_eq!(tip(r).await, base(f.b[1]), "the tip stays on the locked branch");
+        assert_eq!(status(r, f.a[3]).await, None);
+    } else {
+        r.synced_to(6, f.a[5]).await;
+        assert_eq!(tip(r).await, base(f.a[5]), "the tip moves to the heavier branch");
+        for h in &f.a[2..] {
+            assert!(!conflicting(r, *h).await);
+        }
+    }
+    assert!(!conflicting(r, f.a[1]).await);
+    assert!(!r.client.fail_stop.is_tripped());
+}
+
+/// The stopped rig's client on its storage again, SPORK_19 at `chainlocks`, on A1, A2, B3, B4.
+async fn restarted(r: ClientRig, f: &Fork, chainlocks: bool) -> (ClientRig, Arc<MnProbe>) {
+    let mut r = r.reopen(mn_config(chainlocks)).await;
+    let probe = verify_all(&r);
+    on_b(&mut r, f).await;
+    (r, probe)
+}
+
+/// A peer's lock on the lighter branch, the tip, verified through the owner seam, keeps the tip
+/// there when the heavier branch arrives, and A3 is marked conflicting.
+#[tokio::test]
+async fn the_locked_branch_wins_over_more_work_in_the_client() {
+    let (mut r, f, probe) = locked_on_b(true).await;
+    assert_eq!(step7(&probe), [(4, true)]);
+    heavier_arrives(&mut r, &f, true).await;
+    r.client.stop().await;
+}
+
+/// The heavier branch is active first; the lock on the stored lighter branch moves the tip back to
+/// it and marks A3, where the old path dropped it with no event.
+#[tokio::test]
+async fn a_lock_on_an_overtaken_branch_moves_the_tip_back() {
+    let mut r = ClientRig::masternodes(true).await;
+    let f = fork(&r);
+    r.peer.serve(f.a[5]);
+    r.run(6).await;
+    ready(&mut r).await;
+    r.synced_to(6, f.a[5]).await;
+    r.peer.serve(f.b[1]);
+    r.peer.announce(2).await;
+    eventually(async || status(&r, f.b[1]).await.is_some()).await;
+    assert_eq!(tip(&r).await, base(f.a[5]));
+
+    verify_all(&r);
+    let lock = lock_on(4, f.b[1]);
+    clsig(&r, &lock).await;
+    validated(&mut r, &lock).await;
+    assert_eq!(tip(&r).await, base(f.b[1]), "the tip moves back to the locked branch");
+    assert!(conflicting(&r, f.a[2]).await);
+    assert!(!r.client.fail_stop.is_tripped());
+    r.client.stop().await;
+}
+
+/// With SPORK_19 off the manager drops the lock: the heavier branch wins and nothing is marked.
+#[tokio::test]
+async fn with_chainlocks_off_the_heavier_branch_wins() {
+    let mut r = ClientRig::masternodes(false).await;
+    let f = fork(&r);
+    on_b(&mut r, &f).await;
+    let probe = verify_all(&r);
+    clsig(&r, &lock_on(4, f.b[1])).await;
+    handled(&r).await;
+    assert!(probe.step7.lock().is_empty(), "the handled lock reached no step 7");
+    heavier_arrives(&mut r, &f, false).await;
+    assert!(probe.step7.lock().is_empty());
+    r.client.stop().await;
+}
+
+/// Step 7 on the owner path writes the best-ChainLock metadata row (Q4).
+#[tokio::test]
+async fn step7_writes_the_best_chainlock_metadata_row() {
+    let (r, f, _) = locked_on_b(true).await;
+    let metadata = r.client.storage.lock().await.metadata();
+    let row = metadata.read().await.load_metadata(BEST_CHAINLOCK_METADATA_STORAGE_KEY).await;
+    assert_eq!(row.unwrap(), Some(lock_on(4, f.b[1])));
+    r.client.stop().await;
+}
+
+/// The header store restores its ChainLock rows at open: the lock an earlier run applied binds
+/// fork choice before any lock arrives, and no step 7 runs.
+#[tokio::test]
+async fn after_a_restart_the_stored_lock_binds_fork_choice() {
+    let (r, f, _) = locked_on_b(true).await;
+    r.client.stop().await;
+    let (mut r, probe) = restarted(r, &f, true).await;
+    heavier_arrives(&mut r, &f, true).await;
+    assert_eq!(probe.lock_checks[0].load(Ordering::SeqCst), 0);
+    assert!(probe.step7.lock().is_empty());
+    r.client.stop().await;
+}
+
+/// Restarts on a store whose rows lack the best lock, as one written before S4-3b-0 has it: B4
+/// is the tip and only the metadata row carries the lock on it.
+async fn restarted_without_rows(enabled: bool) -> (ClientRig, Fork) {
+    let mut r = ClientRig::masternodes(true).await;
+    let f = fork(&r);
+    on_b(&mut r, &f).await;
+    r.client.stop().await;
+    let metadata = r.client.storage.lock().await.metadata();
+    let bytes = serde_json::to_vec(&lock_on(4, f.b[1])).unwrap();
+    metadata
+        .write()
+        .await
+        .store_metadata(BEST_CHAINLOCK_METADATA_STORAGE_KEY, &bytes)
+        .await
+        .unwrap();
+    drop(metadata);
+    (r.reopen(mn_config(enabled)).await, f)
+}
+
+#[tokio::test]
+async fn without_stored_rows_the_restored_lock_binds_fork_choice_at_open() {
+    let (mut r, f) = restarted_without_rows(true).await;
+    let probe = verify_all(&r);
+    on_b(&mut r, &f).await;
+    heavier_arrives(&mut r, &f, true).await;
+    assert_eq!(step7(&probe), [(4, false)]);
+    assert!(r.book.borrow().truncates.is_empty());
+    r.client.stop().await;
+}
+
+#[tokio::test]
+async fn a_heavier_branch_active_before_the_restore_is_undone_before_the_wallets_check() {
+    let (mut r, f) = restarted_without_rows(true).await;
+    let probe = verify_all(&r);
+    probe.restore.arm();
+    r.peer.serve(f.a[5]);
+    r.run(6).await;
+    tokio::time::timeout(WAIT, probe.restore.held()).await.expect("restore reached");
+    eventually(async || tip(&r).await == base(f.a[5])).await;
+    assert!(!chain(&r, |run| run.host.subs.started().0).await);
+    probe.restore.release();
+    eventually(async || chain(&r, |run| run.host.subs.started().0).await).await;
+    assert_eq!(tip(&r).await, base(f.b[1]));
+    assert!(conflicting(&r, f.a[2]).await);
+    r.synced_to(4, f.b[1]).await;
+    assert!(r.book.borrow().truncates.is_empty());
+    assert_eq!(step7(&probe), [(4, false)]);
+    assert!(!r.client.fail_stop.is_tripped());
+    r.client.stop().await;
+}
+
+#[tokio::test]
+async fn with_chainlocks_off_at_open_without_rows_nothing_is_restored() {
+    let (mut r, f) = restarted_without_rows(false).await;
+    let probe = verify_all(&r);
+    on_b(&mut r, &f).await;
+    heavier_arrives(&mut r, &f, false).await;
+    assert_eq!(probe.lock_checks[0].load(Ordering::SeqCst), 0);
+    assert!(step7(&probe).is_empty());
+    r.client.stop().await;
+}
+
+#[tokio::test]
+async fn a_restored_lock_the_owner_cannot_verify_falls_back_to_the_next_peer_lock() {
+    let (mut r, f) = restarted_without_rows(true).await;
+    on_b(&mut r, &f).await;
+    eventually(async || chain(&r, |run| run.host.subs.started().0).await).await;
+    let probe = verify_all_but(&r, Some(5));
+    assert_eq!(probe.lock_checks[0].load(Ordering::SeqCst), 1);
+    assert!(step7(&probe).is_empty());
+    let lock = lock_on(4, f.b[1]);
+    clsig(&r, &lock).await;
+    validated(&mut r, &lock).await;
+    clsig(&r, &lock).await;
+    let after = lock_on(5, f.a[4]);
+    clsig(&r, &after).await;
+    r.event(|e| {
+        matches!(
+            e,
+            SyncEvent::ChainLockReceived { chain_lock, validated: false } if *chain_lock == after
+        )
+        .then_some(())
+    })
+    .await;
+    assert_eq!(step7(&probe), [(4, true)], "step 7 once");
+    heavier_arrives(&mut r, &f, true).await;
+    r.client.stop().await;
+}
+
+/// With SPORK_19 off at the next open, the restored rows don't bind fork choice.
+#[tokio::test]
+async fn with_chainlocks_off_at_open_the_stored_lock_does_not_bind() {
+    let (r, f, _) = locked_on_b(true).await;
+    r.client.stop().await;
+    let (mut r, _) = restarted(r, &f, false).await;
+    heavier_arrives(&mut r, &f, false).await;
+    r.client.stop().await;
+}
+
+/// A header-store reset drops the restored rows with the store: the heavier branch is synced
+/// from genesis with nothing marked.
+#[tokio::test]
+async fn a_header_store_reset_drops_the_stored_lock() {
+    let (r, f, _) = locked_on_b(true).await;
+    r.client.stop().await;
+    let generation = r.client.storage.lock().await.store().store().generation();
+    let path = r.client.config.read().await.storage_path.join("version.json");
+    let mut version: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    version["mismatch"] = generation.into();
+    std::fs::write(&path, serde_json::to_vec(&version).unwrap()).unwrap();
+    let mut r = r.reopen(mn_config(true)).await;
+    r.peer.serve(f.a[5]);
+    r.run(6).await;
+    ready(&mut r).await;
+    r.synced_to(6, f.a[5]).await;
+    assert_eq!(status(&r, f.b[1]).await, None, "the reset dropped the locked branch");
+    for h in &f.a {
+        assert!(!conflicting(&r, *h).await);
+    }
+    assert!(!r.client.fail_stop.is_tripped());
+    r.client.stop().await;
+}
+
+/// The owner's `Stop` and ack come before the coordinator awaits the lock managers, whose lock
+/// arms close on the owner's dropped sender: the stop needs no task's join bound. The header task
+/// has stopped once the stop returns.
+#[tokio::test(start_paused = true)]
+async fn the_stop_ends_the_owner_before_the_lock_managers() {
+    let mut r = ClientRig::masternodes(true).await;
+    let a = r.peer.mine(r.genesis, 3, 1, &r.script, &[]);
+    r.peer.serve(a[2]);
+    r.run(3).await;
+    ready(&mut r).await;
+    r.synced_to(3, a[2]).await;
+    let (owner, source) = chain(&r, |run| {
+        let owner = run.mn.as_ref().unwrap().route().owner().expect("linked");
+        (owner, run.host.source())
+    })
+    .await;
+    let started = tokio::time::Instant::now();
+    r.client.try_stop().await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    assert!(owner.handle.status.borrow().stopped);
+    assert!(matches!(source.borrow().state, SourceState::Stopped));
+    assert!(!r.client.fail_stop.is_tripped());
+}
+
+/// The owner's fault trips the fail-stop, and the client's stop returns it.
+#[tokio::test]
+async fn an_owner_fault_trips_the_fail_stop_and_fails_the_stop() {
+    let mut r = ClientRig::masternodes(true).await;
+    let a = r.peer.mine(r.genesis, 3, 1, &r.script, &[]);
+    r.peer.serve(a[2]);
+    r.run(3).await;
+    ready(&mut r).await;
+    let owner = chain(&r, |run| run.mn.as_ref().unwrap().route().owner().expect("linked")).await;
+    let fault = SpvError::from(SyncError::InvalidState("a test fault".into()));
+    owner.inputs.send(MnInput::Fault(fault)).await.unwrap();
+    eventually(async || owner.handle.status.borrow().stopped).await;
+    assert!(r.client.fail_stop.is_tripped());
+    let out = r.client.try_stop().await;
+    assert!(
+        matches!(&out, Err(SpvError::Sync(SyncError::InvalidState(m))) if m == "a test fault"),
+        "{out:?}"
+    );
+}
+
+/// The driver's fault before it links the owner trips the fail-stop with that fault and takes the
+/// starter's failure path, as any sync loop failure does: the run ends, `on_error` reports the
+/// driver's error and the client stops itself. A later stop finds nothing left to stop.
+#[tokio::test]
+async fn a_driver_fault_trips_the_fail_stop_and_stops_the_client() {
+    let r = ClientRig::masternodes(true).await;
+    r.client.run().await.unwrap();
+    let route = chain(&r, |run| run.mn.as_ref().unwrap().route()).await;
+    assert!(route.owner().is_none(), "no peer: the driver has not linked the owner");
+    let fault = SpvError::from(SyncError::InvalidState("a driver fault".into()));
+    assert!(route.driver_fault(fault));
+    eventually(async || r.client.sync_loop.lock().await.is_none()).await;
+    let reason = r.client.fail_stop.reason().expect("tripped");
+    assert!(
+        reason.starts_with("the masternode sync's driver: ") && reason.contains("a driver fault"),
+        "{reason}"
+    );
+    assert!(!r.client.running.load(std::sync::atomic::Ordering::Acquire));
+    let errors = r.errors.0.lock().clone();
+    assert!(
+        errors.iter().any(|e| e.contains("masternode sync: ") && e.contains("a driver fault")),
+        "{errors:?}"
+    );
+    r.client.try_stop().await.unwrap();
+}
+
+/// Review r2 R3, F2's queue close: a reply routed once the driver forwarded its queue to the
+/// owner, and before the Durable barrier, is refused by the driver's closed queue though the
+/// driver lives. It waits for the owner's link and reaches the owner's pump, which correlates it
+/// with its peer (`Obsolete`, as the owner asked for no such diff).
+#[tokio::test(start_paused = true)]
+async fn a_reply_after_the_forward_waits_for_the_owner_link() {
+    let r = ClientRig::masternodes(true).await;
+    let a = r.peer.mine(r.genesis, 3, 1, &r.script, &[]);
+    r.peer.serve(a[2]);
+    r.client.run().await.unwrap();
+    let (route, probe) = chain(&r, |run| {
+        let mn = run.mn.as_ref().expect("masternodes on");
+        (mn.route(), Arc::clone(&mn.probe))
+    })
+    .await;
+    probe.forwarded.arm();
+    r.connect(3).await;
+    tokio::time::timeout(WAIT, probe.forwarded.held()).await.expect("the driver forwards");
+    let from = r.mock.peer(peer());
+    let reply = || MnReply {
+        peer: from.clone(),
+        payload: MnPayload::Diff(Box::new(super::pump::from_genesis(&super::mn_owner::oracle()).1)),
+    };
+    assert!(route.driver_reply(reply()).is_err(), "the closed queue refuses it");
+    assert!(route.owner().is_none(), "the driver lives, and has not linked the owner");
+    let routed = tokio::spawn({
+        let (route, reply) = (route.clone(), reply());
+        async move { route.reply(reply).await }
+    });
+    probe.forwarded.release();
+    tokio::time::timeout(WAIT, routed).await.expect("routed once linked").unwrap();
+    let owner = route.owner().expect("linked");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let read = Box::new(move |pump: &crate::client::chain::pump::Pump| {
+        let _ = tx.send(pump.log.clone());
+    });
+    owner.inputs.send(MnInput::ReadPump(read)).await.unwrap();
+    let log = rx.await.expect("the owner has a pump");
+    eventually(async || log.count(Outcome::Obsolete) > 0).await;
+    let obsolete = log.entries().into_iter().filter(|e| e.outcome == Outcome::Obsolete);
+    assert_eq!(obsolete.map(|e| e.peer).collect::<Vec<_>>(), vec![Some(from)]);
+    r.client.stop().await;
+}
+
+/// Q8: with masternodes off the client builds no masternode sync and no lock manager.
+#[tokio::test]
+async fn with_masternodes_off_no_lock_manager_is_built() {
+    let r = ClientRig::new().await;
+    let config = r.client.config.read().await.clone();
+    let mut mode = ChainMode::Chain(r.client.open_chain(&config).await.unwrap());
+    assert!(mode.mn_route().is_none());
+    let managers = r.client.build_sync_managers(&config, &mut mode).await.unwrap();
+    assert!(managers.masternode.is_none());
+    assert!(managers.chainlock.is_none() && managers.instantsend.is_none());
+    drop(managers);
+    mode.stop().await.unwrap();
+}
+
+/// A store established with masternodes off, reopened with them on above the first queried
+/// height, opens no masternode list: the owner owes its requests, which the peer never answers,
+/// and the masternodes progress reads `Syncing`, not `Synced`, with no list (review r1 F1).
+#[tokio::test]
+async fn an_established_store_reopened_with_masternodes_syncs_while_owed() {
+    let mut r = ClientRig::new().await;
+    let a = r.peer.mine(r.genesis, 4, 1, &r.script, &[]);
+    r.peer.serve(a[3]);
+    r.run(4).await;
+    r.synced_to(4, a[3]).await;
+    r.client.stop().await;
+    let r = r
+        .reopen(|config| {
+            mn_config(true)(config);
+            let dip3 = ChainOption::from_name("-dip3params").expect("a chain option");
+            config.chain_args = vec![(dip3, Some("2:2".into()))];
+        })
+        .await;
+    r.run(4).await;
+    let (route, probe) = chain(&r, |run| {
+        let mn = run.mn.as_ref().expect("masternodes on");
+        (mn.route(), Arc::clone(&mn.probe))
+    })
+    .await;
+    // A tick after the first that read `owed`: that one's progress is published.
+    eventually(async || {
+        let reads = probe.owed_reads.lock();
+        reads.iter().position(|owed| *owed > 0).is_some_and(|first| reads.len() > first + 1)
+    })
+    .await;
+    let owner = route.owner().expect("linked");
+    let status = owner.handle.status.borrow().clone();
+    assert!(status.snapshot.list.is_none() && status.owed > 0, "{status:?}");
+    let progress = r.client.progress().await;
+    assert_eq!(progress.masternodes().map(|p| p.state()).ok(), Some(SyncState::Syncing));
+    r.client.stop().await;
+}
+
+/// The masternodes progress reaches `Synced` from the driver's phase and the owner's status, and
+/// `MasternodeStateUpdated` carries no QRInfo result (Q3).
+#[tokio::test]
+async fn masternode_progress_reaches_synced_with_no_qrinfo_result() {
+    let mut r = ClientRig::masternodes(true).await;
+    let a = r.peer.mine(r.genesis, 3, 1, &r.script, &[]);
+    r.peer.serve(a[2]);
+    r.run(3).await;
+    let none = r
+        .event(|e| match e {
+            SyncEvent::MasternodeStateUpdated {
+                qr_info_result,
+                ..
+            } => Some(qr_info_result.is_none()),
+            _ => None,
+        })
+        .await;
+    assert!(none);
+    eventually(async || {
+        let progress = r.client.progress().await;
+        progress.masternodes().is_ok_and(|p| p.state() == SyncState::Synced)
+    })
+    .await;
+    r.client.stop().await;
+}
