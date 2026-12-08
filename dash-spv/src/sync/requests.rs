@@ -1,0 +1,172 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use dashcore::network::message::NetworkMessage;
+use dashcore::network::message_filter::GetCFilters;
+use tokio::time::Instant;
+
+use crate::error::{SyncError, SyncResult};
+use crate::network::backoff::RequestBackoff;
+use crate::network::ledger::{PeerId, RequestRoute};
+use crate::network::{
+    LedgerKey, MessageType, NetworkManager, Priority, RequestError, RequestFailed, RequestId,
+    Requester, SubCap, Subscription, Tag,
+};
+
+#[derive(Default)]
+pub(super) struct ManagerRequests {
+    requester: Option<Requester>,
+    live: HashMap<LedgerKey, RequestId>,
+    retry: HashMap<LedgerKey, (Option<PeerId>, Instant)>,
+    backoff: RequestBackoff,
+}
+
+impl ManagerRequests {
+    pub(super) async fn subscribe(
+        &mut self,
+        network: &Arc<dyn NetworkManager>,
+        kinds: &[MessageType],
+        cap: SubCap,
+    ) -> Subscription {
+        #[cfg(feature = "test-utils")]
+        let cap = crate::test_utils::SUBSCRIPTION_CAP.try_with(|c| *c).unwrap_or(cap);
+        let sub = network.subscribe_capped(kinds, cap).await;
+        self.requester = Some(sub.requester());
+        sub
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.live.len()
+    }
+
+    pub(super) fn id(&self, key: &LedgerKey) -> Option<RequestId> {
+        self.live.get(key).copied()
+    }
+
+    pub(super) fn delayed(&self, key: &LedgerKey, route: RequestRoute) -> bool {
+        self.retry.get(key).is_some_and(|(conn, at)| {
+            *at > Instant::now() && (route.peer().is_none() || *conn == route.peer())
+        })
+    }
+
+    pub(super) fn send(
+        &mut self,
+        key: LedgerKey,
+        height: u32,
+        msg: NetworkMessage,
+        class: Priority,
+        route: RequestRoute,
+    ) -> SyncResult<Option<RequestId>> {
+        self.admit(key, route, |requester, route| match route {
+            RequestRoute::Any => requester.request(height, msg, class),
+            _ => requester.request_routed(route, height, msg, class),
+        })
+    }
+
+    pub(super) fn request_filters(
+        &mut self,
+        request: GetCFilters,
+        count: u32,
+    ) -> SyncResult<Option<RequestId>> {
+        self.admit(LedgerKey::CFilters(request.start_height), RequestRoute::Any, |r, route| {
+            r.request_filters_routed(route, request, count)
+        })
+    }
+
+    fn admit(
+        &mut self,
+        key: LedgerKey,
+        route: RequestRoute,
+        send: impl FnOnce(&Requester, RequestRoute) -> Result<RequestId, RequestError>,
+    ) -> SyncResult<Option<RequestId>> {
+        if let Some(id) = self.id(&key) {
+            return Ok(Some(id));
+        }
+        if self.delayed(&key, route) {
+            return Ok(None);
+        }
+        let requester = self
+            .requester
+            .as_ref()
+            .ok_or_else(|| SyncError::InvalidState("manager has no subscription".into()))?;
+        let route = match (&key, route, self.retry.get(&key)) {
+            (
+                LedgerKey::CfHeaders(_) | LedgerKey::CFilters(_),
+                RequestRoute::Any,
+                Some((Some(peer), _)),
+            ) => RequestRoute::PreferOther(*peer),
+            _ => route,
+        };
+        let result = send(requester, route);
+        match result {
+            Ok(id) => {
+                self.live.insert(key, id);
+                Ok(Some(id))
+            }
+            Err(RequestError::NoCredit) => Ok(None),
+            Err(e) => Err(SyncError::Network(e.to_string())),
+        }
+    }
+
+    pub(super) fn received(&mut self, tag: &Tag, network: &dyn NetworkManager) -> bool {
+        network.request_answered(tag.id);
+        if self.id(&tag.member) != Some(tag.id) {
+            return false;
+        }
+        self.live.remove(&tag.member);
+        true
+    }
+
+    pub(super) fn answered(&mut self, tag: &Tag, network: &dyn NetworkManager) {
+        if self.received(tag, network) {
+            self.retry.remove(&tag.member);
+            self.backoff.answered(&tag.member);
+        }
+    }
+
+    pub(super) fn failed(&mut self, failure: RequestFailed, conn: Option<PeerId>) {
+        for (key, _) in failure.failed {
+            if self.id(&key) == Some(failure.id) {
+                self.live.remove(&key);
+                self.retry_after_failure(key, conn);
+            }
+        }
+    }
+
+    pub(super) fn retry_after_failure(&mut self, key: LedgerKey, conn: Option<PeerId>) {
+        let delay = self.backoff.failed(key.clone());
+        self.retry.insert(key, (conn, Instant::now() + delay));
+    }
+
+    pub(super) fn cancel_live(&mut self, key: &LedgerKey) {
+        if let (Some(id), Some(requester)) = (self.live.remove(key), &self.requester) {
+            requester.cancel(id);
+        }
+    }
+
+    pub(super) fn cancel(&mut self, key: &LedgerKey) {
+        self.cancel_live(key);
+        self.retry.remove(key);
+        self.backoff.answered(key);
+    }
+
+    pub(super) fn retain_retries(&mut self, wanted: impl Fn(&LedgerKey) -> bool) {
+        self.retry.retain(|key, _| {
+            let keep = wanted(key);
+            if !keep {
+                self.backoff.answered(key);
+            }
+            keep
+        });
+    }
+
+    pub(super) fn reset(&mut self) {
+        if let Some(requester) = &self.requester {
+            for (_, id) in self.live.drain() {
+                requester.cancel(id);
+            }
+        }
+        self.retry.clear();
+        self.backoff = RequestBackoff::default();
+    }
+}
