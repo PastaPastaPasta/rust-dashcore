@@ -1,0 +1,113 @@
+//! The wallets' checkpoints against the chain restored at open: a wallet whose checkpoint left
+//! the active chain rewinds to the first block of its locator still on it.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use dash_chain::AncestryError;
+use dash_primitives::BlockHash;
+use dashcore::prelude::CoreBlockHeight;
+use key_wallet_manager::{RewindKind, WalletInterface};
+use tokio::sync::RwLock;
+
+use super::{ChainGen, Departure, PinnedChain};
+use crate::client::SpvFailStop;
+use crate::error::{SpvError, SyncError};
+
+/// One client's open check of its wallets' locators. It logs a wallet without a locator once
+/// per instance, so the client keeps one instance for its life: an instance built per call
+/// logs on every open, and the filters manager reads [`Self::placed`] from the same instance.
+#[derive(Default)]
+pub(crate) struct WalletOpenCheck {
+    /// A wallet without a locator has been logged, once per client.
+    unlocated_logged: AtomicBool,
+    /// The generation of the pin the client's last open check placed the wallets on: set as the
+    /// check begins, before any wallet is read, at every open, and by the filters manager mid-run.
+    pub(crate) placed: parking_lot::Mutex<Option<ChainGen>>,
+}
+
+impl WalletOpenCheck {
+    /// Places every wallet's locator on `pin`'s active chain, then rewinds each wallet whose
+    /// locator's first entry is off it, with one [`RewindKind::Open`] call, to the first entry
+    /// on it, or to the chain's anchor when none is, or to its [`Self::records_fork`] when that is
+    /// lower. A wallet owed neither is left alone; one without a locator is placed by its records.
+    ///
+    /// A failed chain read trips `fail` and returns the error before any wallet is rewound; a
+    /// failed rewind trips it too.
+    pub(crate) async fn rewind_wallets_to_chain<W: WalletInterface>(
+        &self,
+        pin: &PinnedChain,
+        wallet: &RwLock<W>,
+        fail: &SpvFailStop,
+    ) -> Result<(), SpvError> {
+        self.rewind_wallets_placed(pin, wallet, fail, |_, _| true).await
+    }
+
+    /// [`Self::rewind_wallets_to_chain`] for the wallets `place` takes only.
+    pub(crate) async fn rewind_wallets_placed<W: WalletInterface>(
+        &self,
+        pin: &PinnedChain,
+        wallet: &RwLock<W>,
+        fail: &SpvFailStop,
+        mut place: impl FnMut(&W, &key_wallet_manager::WalletId) -> bool,
+    ) -> Result<(), SpvError> {
+        *self.placed.lock() = Some(pin.gen);
+        let mut wallet = wallet.write().await;
+        let mut rewinds = Vec::new();
+        let ids = wallet.wallets_behind(CoreBlockHeight::MAX);
+        for wallet_id in ids.into_iter().filter(|id| place(&wallet, id)) {
+            let locator: Vec<BlockHash> = wallet
+                .wallet_synced_locator(&wallet_id)
+                .unwrap_or_default()
+                .iter()
+                .map(|hash| BlockHash::from(hash.to_byte_array()))
+                .collect();
+            if locator.is_empty() && !self.unlocated_logged.swap(true, Ordering::Relaxed) {
+                tracing::warn!("a wallet has no checkpoint locator: only its records are checked");
+            }
+            let left = Self::records_fork(pin, &*wallet, &wallet_id).map(|e| e.map(|e| e.2));
+            match rewind_height(pin, &locator).and_then(|h| Ok(h.into_iter().chain(left?).min())) {
+                Ok(Some(height)) => rewinds.push((wallet_id, height)),
+                Ok(None) => {}
+                Err(e) => return Err(stop(fail, format!("the wallet open check: {e}"))),
+            }
+        }
+        for (wallet_id, height) in rewinds {
+            if let Err(e) = wallet.rewind_wallet_above(&wallet_id, height, RewindKind::Open) {
+                return Err(stop(fail, format!("the open rewind of a wallet to {height}: {e}")));
+            }
+        }
+        Ok(())
+    }
+
+    /// The lowest of `id`'s block records that `pin` left, with its fork: one at or below its tip
+    /// that the store has off its chain. A record above the tip, or of a block the store doesn't
+    /// have, owes nothing.
+    pub(crate) fn records_fork<W: WalletInterface>(
+        pin: &PinnedChain,
+        wallet: &W,
+        id: &key_wallet_manager::WalletId,
+    ) -> Result<Option<(u32, dashcore::BlockHash, u32)>, AncestryError> {
+        let tip = pin.tip().height;
+        for (height, hash) in wallet.wallet_block_records(id).into_iter().filter(|e| e.0 <= tip) {
+            if let Departure::Forks(at) = pin.fork_below(&hash.to_byte_array().into())? {
+                return Ok(Some((height, hash, at)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// The height a wallet with `locator` rewinds to: its first entry on the pinned active chain's,
+/// or `None` when that is the locator's first, or the locator is empty.
+fn rewind_height(pin: &PinnedChain, locator: &[BlockHash]) -> Result<Option<u32>, AncestryError> {
+    let fork = pin.find_fork(locator)?;
+    if locator.is_empty() || pin.lookup(&locator[0])? == Some(fork) {
+        return Ok(None);
+    }
+    Ok(Some(pin.entry(fork)?.height))
+}
+
+fn stop(fail: &SpvFailStop, why: String) -> SpvError {
+    fail.trip(why.clone());
+    SyncError::InvalidState(why).into()
+}
