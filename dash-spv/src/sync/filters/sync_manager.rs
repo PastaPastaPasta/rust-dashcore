@@ -1,0 +1,416 @@
+use crate::client::chain::{ChainSub, SubError, SubItem};
+use crate::client::config::DEFAULT_MAX_PEERS;
+use crate::error::{SyncError, SyncResult};
+use crate::network::{
+    FailReason, Inbound, InboundMessage, MessageType, Misbehaviour, NetworkManager, PeerId,
+    PeerRef, RequestKey, SubCap, Subscription, CFILTERS_RESP_BYTES, INITIAL_CAP_BYTES,
+};
+use crate::storage::{BlockHeaderStorage, FilterHeaderStorage, FilterStorage};
+use crate::sync::sync_manager::ensure_not_started;
+use crate::sync::{
+    FiltersManager, ManagerIdentifier, SyncEvent, SyncManager, SyncManagerProgress, SyncState,
+};
+use async_trait::async_trait;
+use dashcore::network::message::NetworkMessage;
+use key_wallet_manager::WalletInterface;
+use std::sync::Arc;
+
+#[async_trait]
+impl<
+        H: BlockHeaderStorage,
+        FH: FilterHeaderStorage,
+        F: FilterStorage,
+        W: WalletInterface + 'static,
+    > SyncManager for FiltersManager<H, FH, F, W>
+{
+    fn identifier(&self) -> ManagerIdentifier {
+        ManagerIdentifier::Filter
+    }
+
+    fn state(&self) -> SyncState {
+        self.progress.state()
+    }
+
+    fn set_state(&mut self, state: SyncState) {
+        self.progress.set_state(state);
+    }
+
+    fn update_target_height(&mut self, height: u32) {
+        self.progress.update_target_height(height);
+    }
+
+    fn wanted_message_types(&self) -> &'static [MessageType] {
+        &[MessageType::CFilter]
+    }
+
+    /// Keep all batch state across a disconnect: a re-scan after reconnect would
+    /// re-track the same block hashes and leak `pending_blocks` counters.
+    fn on_disconnect(&mut self) {
+        self.requests.reset();
+    }
+
+    async fn subscription(&mut self, network: &Arc<dyn NetworkManager>) -> Option<Subscription> {
+        let cap = SubCap::for_kind(MessageType::CFilter);
+        // Ranges above this flow bound wait in height order for a credit.
+        let initial =
+            (INITIAL_CAP_BYTES / CFILTERS_RESP_BYTES) as usize * DEFAULT_MAX_PEERS as usize;
+        assert!(cap.requests.get() >= initial);
+        Some(self.requests.subscribe(network, self.wanted_message_types(), cap).await)
+    }
+
+    async fn start_sync(
+        &mut self,
+        network: &Arc<dyn NetworkManager>,
+    ) -> SyncResult<Vec<SyncEvent>> {
+        ensure_not_started(self.state(), self.identifier())?;
+        if self.stopped() {
+            return Ok(vec![]);
+        }
+
+        // Resume in-progress work preserved across a disconnect cycle.
+        // `on_disconnect` keeps `active_batches`, the block-match tracker, and
+        // any pending verified batches; calling `start_download` here would
+        // insert a fresh batch at `scan_start` and clobber the existing one,
+        // leaking its `pending_blocks` counter forever.
+        //
+        // The condition is `is_idle()` — the whole invariant `start_download`
+        // asserts — and not `active_batches` alone. They are not the same
+        // question: a disconnect cancels requests but keeps their ranges
+        // wanted, and a batch that finished
+        // downloading leaves `active_batches` while its verified output waits
+        // in `pending_batches` and its blocks wait in the tracker. Any of those
+        // three outlasting the last active batch used to fall through to
+        // `start_download` and trip its `debug_assert!(is_idle())` — an abort
+        // in any build with debug assertions on.
+        //
+        // Resuming is safe for all of them: this path sets `Syncing`, and
+        // `tick` in that state runs `send_pending`, `store_and_match_batches`
+        // and `try_process_batch` unconditionally. `send_pending` is a no-op
+        // when the pipeline has nothing queued.
+        if !self.is_idle() {
+            self.filter_pipeline.send_pending(&mut self.requests, &self.header_storage).await?;
+            self.set_state(SyncState::Syncing);
+            return Ok(vec![]);
+        }
+
+        // Check if there are already stored filters we need to process
+        // This handles restart where filters are persisted but wallet state isn't
+        let stored_filters_tip = self.filter_storage.read().await.filter_tip_height().await?;
+
+        if stored_filters_tip > self.progress.committed_height() {
+            tracing::info!(
+                "FiltersManager: wallet at height {}, stored filters at {} - starting rescan of stored filters",
+                self.progress.committed_height(),
+                stored_filters_tip
+            );
+            // Set filter header tip to stored filters tip - we only scan what's already stored
+            self.progress.update_filter_header_tip_height(stored_filters_tip);
+            let mut events = vec![SyncEvent::SyncStart {
+                identifier: self.identifier(),
+            }];
+            events.extend(self.start_download(network).await?);
+            return Ok(events);
+        }
+
+        // Already at or beyond stored filters tip - delegate to start_download,
+        // whose early-return path anchors the store and processing cursors at
+        // the frontier and parks the idle pipeline there. Unlike the branch
+        // above this must not emit a SyncStart.
+        if stored_filters_tip > 0 && stored_filters_tip == self.progress.committed_height() {
+            self.progress.update_filter_header_tip_height(stored_filters_tip);
+            return self.start_download(network).await;
+        }
+
+        // No stored filters to process - wait for FilterHeadersSyncComplete events
+        self.set_state(SyncState::WaitForEvents);
+        Ok(vec![])
+    }
+
+    async fn handle_message(
+        &mut self,
+        peer: PeerRef,
+        msg: InboundMessage,
+        network: &Arc<dyn NetworkManager>,
+    ) -> SyncResult<Vec<SyncEvent>> {
+        self.handle_capped(
+            Inbound::Message {
+                peer,
+                msg: Arc::new(msg),
+                request: None,
+            },
+            network,
+        )
+        .await
+    }
+
+    async fn incomplete_reply(&mut self, peer: PeerId, network: &Arc<dyn NetworkManager>) {
+        let refs = network.connected_peer_refs().await;
+        if let Some(sender) = refs.iter().find(|p| p.id() == peer) {
+            network.misbehaving(sender, Misbehaviour::InvalidCfilter);
+        }
+    }
+
+    async fn handle_capped(
+        &mut self,
+        item: Inbound,
+        network: &Arc<dyn NetworkManager>,
+    ) -> SyncResult<Vec<SyncEvent>> {
+        let (peer, msg, tag) = match item {
+            Inbound::Message {
+                peer,
+                msg,
+                request,
+            } => (peer, msg, request),
+            control => {
+                if let Inbound::RequestFailed(failure, peer) = control {
+                    let avoid = peer.filter(|_| failure.last == FailReason::Incomplete);
+                    self.requests.failed(failure, avoid);
+                }
+
+                if !self.stopped() && self.state() != SyncState::WaitingForConnections {
+                    self.filter_pipeline
+                        .send_pending(&mut self.requests, &self.header_storage)
+                        .await?;
+                }
+                return Ok(vec![]);
+            }
+        };
+
+        if self.stopped() {
+            return Ok(vec![]);
+        }
+        if let Some(tag) = &tag {
+            if self.requests.id(&tag.member) != Some(tag.id) {
+                network.request_answered(tag.id);
+                return Ok(vec![]);
+            }
+            if tag.last {
+                self.requests.received(tag, network.as_ref());
+            }
+        }
+        let NetworkMessage::CFilter(cfilter) = &**msg else {
+            return Ok(vec![]);
+        };
+
+        // Find height for this filter: the batch that asked for it knows it until the filter is
+        // buffered (D37); a filter nothing awaits (a resend's duplicate) is looked up.
+        let height = match self.filter_pipeline.requested_height(&cfilter.block_hash) {
+            Some(h) => Some(h),
+            None => {
+                match self
+                    .header_storage
+                    .read()
+                    .await
+                    .get_header_height_by_hash(&cfilter.block_hash)
+                    .await
+                {
+                    Ok(height) => height,
+                    Err(error) => {
+                        if let Some(tag) = &tag {
+                            self.requests.cancel_live(&tag.member);
+                            self.requests.retry_after_failure(tag.member.clone(), None);
+                        }
+                        return Err(error.into());
+                    }
+                }
+            }
+        };
+
+        let wanted = height.and_then(|h| self.filter_pipeline.find_batch_for_height(h));
+        if let Some(tag) = &tag {
+            if wanted.map(RequestKey::CFilters).as_ref() != Some(&tag.member) {
+                self.requests.cancel_live(&tag.member);
+                self.requests.retry_after_failure(tag.member.clone(), Some(peer.id()));
+                return Ok(vec![]);
+            }
+            if !tag.last && self.filter_pipeline.is_stop(&tag.member, cfilter.block_hash) {
+                return Ok(vec![]);
+            }
+        }
+        let Some(h) = height else {
+            tracing::warn!(
+                block_hash = %cfilter.block_hash,
+                peer = %peer.addr(),
+                "Received CFilter for unknown block hash, rejecting as invalid"
+            );
+            // TODO: should we penalize the peer a bit?
+            return Err(SyncError::Validation(format!(
+                "CFilter references unknown block hash {}",
+                cfilter.block_hash
+            )));
+        };
+
+        if let Some(start) = wanted {
+            self.senders.entry(start).or_default().insert(cfilter.block_hash, peer.id());
+        }
+        // Buffer filter in pipeline
+        let batch_completed =
+            self.filter_pipeline.receive_with_data(h, cfilter.block_hash, &cfilter.filter);
+
+        if let Some(start) = batch_completed {
+            self.requests.cancel_live(&RequestKey::CFilters(start));
+        } else if let Some(tag) = tag.filter(|t| t.last) {
+            self.requests.retry_after_failure(tag.member, Some(peer.id()));
+        }
+
+        // No `send_pending` here: re-declaring per `cfilter` would re-scan every
+        // wanted batch on the hot path; the tick picks up newly-available batches.
+
+        Ok(self.store_and_match_batches().await?)
+    }
+
+    async fn handle_sync_event(
+        &mut self,
+        event: &SyncEvent,
+        network: &Arc<dyn NetworkManager>,
+    ) -> SyncResult<Vec<SyncEvent>> {
+        if self.stopped() {
+            return Ok(vec![]);
+        }
+        match event {
+            SyncEvent::FilterHeadersSyncComplete {
+                tip_height,
+            }
+            | SyncEvent::FilterHeadersStored {
+                tip_height,
+                ..
+            } => {
+                if self.above_stored_filter_headers(*tip_height).await? {
+                    return Ok(vec![]);
+                }
+                return self.handle_new_filter_headers(*tip_height, network).await;
+            }
+
+            // React to BlockProcessed events from the BlocksManager
+            SyncEvent::BlockProcessed {
+                block_hash,
+                height,
+                wallets,
+                new_scripts,
+                ..
+            } => {
+                // Record per-wallet processing so a future scan can give a
+                // late-added wallet its own pass at this block via the
+                // `tracker.track` residual.
+                let pass = self.tracker.record_processed(*height, *block_hash, wallets);
+
+                // Check if this block is part of our tracked blocks
+                let tracked = self.tracker.finish_in_flight(block_hash, wallets);
+                if let Some((_, batch_start)) = tracked {
+                    if let Some(batch) = self.active_batches.get_mut(&batch_start) {
+                        batch.decrement_pending_blocks();
+                        tracing::debug!(
+                            "Block {} at height {} processed, batch {} has {} blocks remaining",
+                            block_hash,
+                            height,
+                            batch_start,
+                            batch.pending_blocks()
+                        );
+                    }
+                }
+                let mut events = self.defer_new_scripts(new_scripts, pass).await?;
+                if tracked.is_some() {
+                    events.extend(self.try_process_batch().await?);
+                }
+                return Ok(events);
+            }
+
+            _ => {}
+        }
+
+        Ok(vec![])
+    }
+
+    async fn tick(&mut self, network: &Arc<dyn NetworkManager>) -> SyncResult<Vec<SyncEvent>> {
+        if self.stopped() {
+            self.requests.reset();
+            return Ok(vec![]);
+        }
+        if let Some(events) = self.rewind_pending_cut(network).await? {
+            return Ok(events);
+        }
+        self.place_added(None).await?;
+        // Detect a wallet that was added behind our scan progress and rescan
+        // from its `synced_height`. Reset committed_height to the lowest
+        // synced_height across the stale wallets only, so already-synced
+        // wallets are not re-scanned from scratch.
+        if matches!(self.state(), SyncState::Syncing | SyncState::Synced | SyncState::WaitForEvents)
+        {
+            let committed = self.progress.committed_height();
+            let wallet_read = self.wallet.read().await;
+            let mut behind = wallet_read.wallets_behind(committed);
+            behind.retain(|id| !self.unplaced.as_ref().is_some_and(|u| u.1.contains(id)));
+            let stale_min_synced =
+                behind.iter().map(|id| wallet_read.wallet_synced_height(id)).min();
+            let birth_height = wallet_read.earliest_required_height().await;
+            drop(wallet_read);
+            if let Some(stale_min_synced) = stale_min_synced {
+                // Where a restart would actually resume: `start_download` floors the
+                // scan at the wallets' birth heights and at the stored headers' start.
+                let scan_floor = birth_height
+                    .max(self.header_storage.read().await.get_start_height().await.unwrap_or(0));
+                let restart_at = stale_min_synced.saturating_add(1).max(scan_floor);
+                // Restart only if that reaches below the committed frontier. Comparing
+                // the raw `synced_height` instead would fire on every tick for a wallet
+                // that reports 0 yet needs nothing below the floor, wiping the in-flight
+                // filter batches before any can complete.
+                if restart_at <= committed {
+                    tracing::info!(
+                        "Wallet synced_height {} fell below filter committed_height {}, restarting scan at {}",
+                        stale_min_synced,
+                        committed,
+                        restart_at
+                    );
+                    self.reset_for_rescan();
+                    self.progress.update_committed_height(stale_min_synced);
+                    return self.start_download(network).await;
+                }
+            }
+        }
+
+        // Run tick when Syncing OR when Synced with pending work (new blocks arriving)
+        let has_pending_work = !self.active_batches.is_empty();
+        let should_tick = match self.state() {
+            SyncState::Syncing => true,
+            SyncState::Synced => has_pending_work,
+            _ => false,
+        };
+        if !should_tick {
+            return Ok(vec![]);
+        }
+
+        // Send pending requests (decoupled from processing)
+        self.filter_pipeline.send_pending(&mut self.requests, &self.header_storage).await?;
+
+        let mut events = self.rescan_next_deferred().await?;
+
+        // Store completed batches and do speculative matching
+        events.extend(self.store_and_match_batches().await?);
+
+        // Try to process blocks in current batch
+        events.extend(self.try_process_batch().await?);
+
+        Ok(events)
+    }
+
+    fn progress(&self) -> SyncManagerProgress {
+        SyncManagerProgress::Filters(self.progress.clone())
+    }
+
+    fn take_chain_sub(&mut self) -> Option<ChainSub> {
+        self.chain.take()
+    }
+
+    /// Trips the latch: the pin stops moving, so held commits would wait for ever.
+    fn chain_input_failed(&mut self, error: SubError) {
+        self.fail_stop(format!("{} chain input failed: {error}", self.identifier()));
+    }
+
+    async fn handle_chain_item(
+        &mut self,
+        item: SubItem,
+        network: &Arc<dyn NetworkManager>,
+    ) -> SyncResult<Vec<SyncEvent>> {
+        self.on_chain_item(item, network).await
+    }
+}
