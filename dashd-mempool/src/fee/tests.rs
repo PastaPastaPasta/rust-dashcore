@@ -1,0 +1,405 @@
+use std::collections::BTreeMap;
+
+use dash_consensus::Amount;
+use dash_primitives::TxHash;
+
+use super::{
+    CorruptEstimates, EstimatorTx, FeeEstimateHorizon, FeeEstimator, FeeReason, PersistedEstimates,
+    estimator_locked, fmt_g,
+};
+use crate::Mempool;
+use crate::options::MemPoolOptions;
+
+/// The serialized size of the template transaction in Core's test: one input with a 128-byte
+/// scriptSig, one empty output.
+const TEMPLATE_SIZE: u32 = 188;
+
+fn txid(n: u64) -> TxHash {
+    let mut bytes = [0; 32];
+    bytes[..8].copy_from_slice(&n.to_le_bytes());
+    TxHash::from(bytes)
+}
+
+/// The mempool calls Core's test makes: `addUnchecked` and `removeForBlock`.
+struct TestPool {
+    fee_est: FeeEstimator,
+    txs: BTreeMap<TxHash, EstimatorTx>,
+}
+
+impl TestPool {
+    fn add(&mut self, n: u64, fee: Amount, height: u32) -> TxHash {
+        let tx = EstimatorTx {
+            txid: txid(n),
+            height,
+            fee,
+            size: TEMPLATE_SIZE,
+        };
+        self.fee_est.process_transaction(&tx, true);
+        self.txs.insert(tx.txid, tx);
+        tx.txid
+    }
+
+    fn get(&self, hash: &TxHash) -> Option<TxHash> {
+        self.txs.contains_key(hash).then_some(*hash)
+    }
+
+    fn remove_for_block(&mut self, block: &[TxHash], height: u32) {
+        let entries: Vec<EstimatorTx> =
+            block.iter().filter_map(|h| self.txs.get(h).copied()).collect();
+        self.fee_est.process_block(height, &entries);
+        for hash in block {
+            if self.txs.remove(hash).is_some() {
+                self.fee_est.remove_tx(hash, false);
+            }
+        }
+    }
+}
+
+/// Core's `BlockPolicyEstimates`.
+// Core: test/policyestimator_tests.cpp:18-197 at v24.0.2
+#[test]
+fn block_policy_estimates() {
+    let mut mpool = TestPool {
+        fee_est: FeeEstimator::default(),
+        txs: BTreeMap::new(),
+    };
+    let basefee: Amount = 2000;
+    let delta_fee: Amount = 100;
+    let fee_v: Vec<Amount> = (0..10).map(|j| basefee * (j + 1)).collect();
+    let mut tx_hashes: Vec<Vec<TxHash>> = vec![Vec::new(); 10];
+    let base_rate = basefee * 1000 / Amount::from(TEMPLATE_SIZE);
+    let mut block: Vec<TxHash> = Vec::new();
+    let mut blocknum: u32 = 0;
+
+    while blocknum < 200 {
+        for (j, &fee) in fee_v.iter().enumerate() {
+            for k in 0..4 {
+                let n = 10000 * u64::from(blocknum) + 100 * j as u64 + k;
+                tx_hashes[j].push(mpool.add(n, fee, blocknum));
+            }
+        }
+        for h in 0..=(blocknum % 10) as usize {
+            while let Some(hash) = tx_hashes[9 - h].pop() {
+                block.extend(mpool.get(&hash));
+            }
+        }
+        blocknum += 1;
+        mpool.remove_for_block(&block, blocknum);
+        block.clear();
+        if blocknum == 3 {
+            let est = &mpool.fee_est;
+            assert_eq!(est.estimate_fee(1), 0);
+            assert!(est.estimate_fee(2) < 9 * base_rate + delta_fee);
+            assert!(est.estimate_fee(2) > 9 * base_rate - delta_fee);
+        }
+    }
+
+    let mut orig_fee_est: Vec<Amount> = Vec::new();
+    for i in 1..10 {
+        orig_fee_est.push(mpool.fee_est.estimate_fee(i));
+        let i = i as usize;
+        if i > 2 {
+            assert!(orig_fee_est[i - 1] <= orig_fee_est[i - 2]);
+        }
+        let mult = 11 - i as Amount;
+        if i.is_multiple_of(2) {
+            assert!(orig_fee_est[i - 1] < mult * base_rate + delta_fee);
+            assert!(orig_fee_est[i - 1] > mult * base_rate - delta_fee);
+        }
+    }
+    for i in 10..=48 {
+        orig_fee_est.push(mpool.fee_est.estimate_fee(i));
+    }
+
+    while blocknum < 250 {
+        blocknum += 1;
+        mpool.remove_for_block(&block, blocknum);
+    }
+    assert_eq!(mpool.fee_est.estimate_fee(1), 0);
+    for i in 2..10 {
+        let est = mpool.fee_est.estimate_fee(i);
+        assert!(est < orig_fee_est[i as usize - 1] + delta_fee);
+        assert!(est > orig_fee_est[i as usize - 1] - delta_fee);
+    }
+
+    while blocknum < 265 {
+        for (j, &fee) in fee_v.iter().enumerate() {
+            for k in 0..4 {
+                let n = 10000 * u64::from(blocknum) + 100 * j as u64 + k;
+                tx_hashes[j].push(mpool.add(n, fee, blocknum));
+            }
+        }
+        blocknum += 1;
+        mpool.remove_for_block(&block, blocknum);
+    }
+    for i in 1..10 {
+        let est = mpool.fee_est.estimate_fee(i);
+        assert!(est == 0 || est > orig_fee_est[i as usize - 1] - delta_fee);
+    }
+
+    for hashes in &mut tx_hashes {
+        while let Some(hash) = hashes.pop() {
+            block.extend(mpool.get(&hash));
+        }
+    }
+    mpool.remove_for_block(&block, 266);
+    block.clear();
+    assert_eq!(mpool.fee_est.estimate_fee(1), 0);
+    for i in 2..10 {
+        let est = mpool.fee_est.estimate_fee(i);
+        assert!(est == 0 || est > orig_fee_est[i as usize - 1] - delta_fee);
+    }
+
+    while blocknum < 665 {
+        for (j, &fee) in fee_v.iter().enumerate() {
+            for k in 0..4 {
+                let n = 10000 * u64::from(blocknum) + 100 * j as u64 + k;
+                let hash = mpool.add(n, fee, blocknum);
+                block.extend(mpool.get(&hash));
+            }
+        }
+        blocknum += 1;
+        mpool.remove_for_block(&block, blocknum);
+        block.clear();
+    }
+    assert_eq!(mpool.fee_est.estimate_fee(1), 0);
+    for i in 2..9 {
+        assert!(mpool.fee_est.estimate_fee(i) < orig_fee_est[i as usize - 1] - delta_fee);
+    }
+}
+
+fn exercised() -> FeeEstimator {
+    let est = FeeEstimator::default();
+    for height in 0..120 {
+        for k in 0..6 {
+            let tx = EstimatorTx {
+                txid: txid(1000 * u64::from(height) + k),
+                height,
+                fee: 2000 * (k as Amount + 1),
+                size: 250,
+            };
+            est.process_transaction(&tx, true);
+        }
+        let mined: Vec<EstimatorTx> = (3..6)
+            .map(|k| EstimatorTx {
+                txid: txid(1000 * u64::from(height) + k),
+                height,
+                fee: 2000 * (k as Amount + 1),
+                size: 250,
+            })
+            .collect();
+        est.process_block(height + 1, &mined);
+    }
+    est
+}
+
+#[test]
+fn horizons_reasons_and_targets_tracked() {
+    let est = FeeEstimator::default();
+    let names: Vec<&str> = super::ALL_FEE_ESTIMATE_HORIZONS.iter().map(|h| h.as_str()).collect();
+    assert_eq!(names, ["short", "medium", "long"]);
+    let tracked: Vec<u32> =
+        super::ALL_FEE_ESTIMATE_HORIZONS.iter().map(|&h| est.highest_target_tracked(h)).collect();
+    assert_eq!(tracked, [12, 48, 1008]);
+    assert_eq!(FeeReason::Conservative.as_str(), "Conservative Double Target longer horizon");
+    assert_eq!(FeeReason::default().as_str(), "None");
+}
+
+#[test]
+fn export_import_round_trip() {
+    let est = exercised();
+    let state = est.export(240002);
+    assert_eq!((state.version_required, state.version_that_wrote), (140100, 240002));
+    assert_eq!(
+        (state.historical_first, state.historical_best, state.best_seen_height),
+        (1, 120, 120)
+    );
+    let fresh = FeeEstimator::from_persisted(&state).ok().unwrap();
+    assert_eq!(fresh.export(240002), state);
+    let mut fc = super::FeeCalculation::default();
+    let fee = fresh.estimate_smart_fee(6, Some(&mut fc), false);
+    assert_eq!(fee, est.estimate_smart_fee(6, None, false));
+    assert!(fee > 0);
+    assert_eq!((fc.desired_target, fc.returned_target), (6, 6));
+}
+
+fn import_err(state: &PersistedEstimates) -> &'static str {
+    FeeEstimator::from_persisted(state).err().unwrap().0
+}
+
+#[test]
+fn import_applies_cores_read_rules() {
+    let good = exercised().export(240002);
+    let empty = FeeEstimator::default().export(240002);
+    let mut old = good.clone();
+    old.version_required = 140099;
+    assert_eq!(FeeEstimator::from_persisted(&old).ok().unwrap().export(240002), empty);
+
+    let mut s = good.clone();
+    s.historical_first = s.historical_best + 1;
+    assert_eq!(import_err(&s), "Historical block range for estimates is invalid");
+    let mut s = good.clone();
+    s.historical_best = s.best_seen_height + 1;
+    assert_eq!(import_err(&s), "Historical block range for estimates is invalid");
+    for len in [1, 1001] {
+        let mut s = good.clone();
+        s.buckets.resize(len, 1e99);
+        assert_eq!(import_err(&s), "Must have between 2 and 1000 feerate buckets");
+    }
+
+    type Edit = fn(&mut super::PersistedHorizon);
+    let cases: [(Edit, &str); 10] = [
+        (|h| h.decay = 0.0, "Decay must be between 0 and 1 (non-inclusive)"),
+        (|h| h.decay = 1.0, "Decay must be between 0 and 1 (non-inclusive)"),
+        (|h| h.scale = 0, "Scale must be non-zero"),
+        (
+            |h| h.feerate_avg.truncate(h.feerate_avg.len() - 1),
+            "Mismatch in feerate average bucket count",
+        ),
+        (|h| h.tx_ct_avg.truncate(h.tx_ct_avg.len() - 1), "Mismatch in tx count bucket count"),
+        (
+            |h| h.conf_avg.clear(),
+            " Must maintain estimates for between 1 and 1008 (one week) confirms",
+        ),
+        (|h| h.scale = 1009, " Must maintain estimates for between 1 and 1008 (one week) confirms"),
+        (|h| h.conf_avg[0].truncate(1), "Mismatch in feerate conf average bucket count"),
+        (
+            |h| h.fail_avg.truncate(h.fail_avg.len() - 1),
+            "Mismatch in confirms tracked for failures",
+        ),
+        (|h| h.fail_avg[1].truncate(1), "Mismatch in one of failure average bucket counts"),
+    ];
+    for (edit, message) in cases {
+        for horizon in 0..3 {
+            let mut s = good.clone();
+            edit(&mut s.horizons[horizon]);
+            assert_eq!(import_err(&s), message, "horizon {horizon}");
+        }
+    }
+
+    let mut s = good.clone();
+    s.buckets.truncate(2);
+    for h in &mut s.horizons {
+        for row in [&mut h.feerate_avg, &mut h.tx_ct_avg]
+            .into_iter()
+            .chain(&mut h.conf_avg)
+            .chain(&mut h.fail_avg)
+        {
+            row.truncate(2);
+        }
+    }
+    let est = FeeEstimator::from_persisted(&s).ok().unwrap();
+    assert_eq!(est.export(240002).buckets, s.buckets);
+    assert_eq!(CorruptEstimates(" x").to_string(), "Corrupt estimates file.  x");
+}
+
+#[test]
+fn tracking_rules() {
+    let est = FeeEstimator::default();
+    let tx = EstimatorTx {
+        txid: txid(1),
+        height: 0,
+        fee: 1000,
+        size: 0,
+    };
+    est.process_transaction(&tx, true);
+    est.process_transaction(&tx, true);
+    assert!(est.remove_tx(&tx.txid, false));
+    assert!(!est.remove_tx(&tx.txid, false));
+    est.process_transaction(
+        &EstimatorTx {
+            height: 1,
+            ..tx
+        },
+        true,
+    );
+    assert!(!est.remove_tx(&tx.txid, false));
+    est.process_transaction(&tx, false);
+    assert!(!est.remove_tx(&tx.txid, false));
+    est.process_transaction(&tx, true);
+    est.process_block(
+        1,
+        &[EstimatorTx {
+            height: 1,
+            ..tx
+        }],
+    );
+    assert!(!est.remove_tx(&tx.txid, false));
+    est.process_transaction(
+        &EstimatorTx {
+            height: 1,
+            ..tx
+        },
+        true,
+    );
+    est.process_block(1, &[]);
+    est.flush_unconfirmed();
+    assert!(!est.remove_tx(&tx.txid, false));
+    assert_eq!(est.export(0).best_seen_height, 1);
+}
+
+#[test]
+fn fmt_g_matches_printf() {
+    let cases = [
+        (0.0, "0"),
+        (-0.0, "-0"),
+        (-1.0, "-1"),
+        (1e99, "1e+99"),
+        (1000.0, "1000"),
+        (1234567.0, "1.23457e+06"),
+        (0.0001, "0.0001"),
+        (0.00001234, "1.234e-05"),
+        (10638.29787, "10638.3"),
+        (999999.5, "1e+06"),
+        (123456.5, "123456"),
+        (1102.5, "1102.5"),
+        (2.5e-7, "2.5e-07"),
+        (f64::INFINITY, "inf"),
+    ];
+    for (v, s) in cases {
+        assert_eq!(fmt_g(v), s, "{v}");
+    }
+}
+
+#[test]
+fn pool_then_estimator_lock_order_is_accepted() {
+    let pool = Mempool::new(MemPoolOptions::default());
+    let fee_est = FeeEstimator::default();
+    {
+        let _state = pool.write();
+        let _est = fee_est.lock();
+        assert!(estimator_locked());
+    }
+    assert!(!estimator_locked());
+    let other = FeeEstimator::default();
+    {
+        let _outer = fee_est.lock();
+        drop(other.lock());
+        assert!(estimator_locked());
+    }
+    assert!(!estimator_locked());
+    drop(pool.read());
+    let _ = pool.state_lock();
+    assert_eq!(fee_est.highest_target_tracked(FeeEstimateHorizon::LongHalflife), 1008);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "lock order: the pool lock under the fee estimator's")]
+fn pool_lock_under_estimator_lock_panics() {
+    let pool = Mempool::new(MemPoolOptions::default());
+    let fee_est = FeeEstimator::default();
+    let _est = fee_est.lock();
+    drop(pool.read());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "lock order: the pool lock under the fee estimator's")]
+fn pool_lock_under_outer_estimator_lock_panics() {
+    let pool = Mempool::new(MemPoolOptions::default());
+    let (outer, inner) = (FeeEstimator::default(), FeeEstimator::default());
+    let _outer = outer.lock();
+    drop(inner.lock());
+    drop(pool.write());
+}
