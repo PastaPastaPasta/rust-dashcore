@@ -70,6 +70,10 @@ impl FiltersPipeline {
         std::mem::take(&mut self.completed_batches)
     }
 
+    pub(super) fn pop_completed_batch(&mut self) -> Option<FiltersBatch> {
+        self.completed_batches.pop_first()
+    }
+
     /// Initialize the pipeline for a sync range.
     pub(super) fn init(&mut self, start_height: u32, target_height: u32) {
         self.batch_trackers.clear();

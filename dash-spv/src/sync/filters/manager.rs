@@ -560,16 +560,20 @@ impl<H: BlockHeaderStorage, FH: FilterHeaderStorage, F: FilterStorage, W: Wallet
         mut gap: Range<u32>,
         network: &Arc<dyn NetworkManager>,
     ) -> SyncResult<Vec<SyncEvent>> {
-        self.pending_batches.extend(self.filter_pipeline.take_completed_batches());
+        // Verify independent batches on arrival. Only disk writes need to wait
+        // for their higher neighbour, so slow windows still report progress.
+        while let Some(batch) = self.filter_pipeline.pop_completed_batch() {
+            if let Err(error) = self.validate_batch(&batch).await {
+                self.filter_pipeline.retry(&batch);
+                return Err(error);
+            }
+            self.progress.add_processed(batch.end_height() - batch.start_height() + 1);
+            self.pending_batches.insert(batch);
+        }
         let mut events = Vec::new();
         while let Some(batch) = self.pending_batches.last() {
             if batch.end_height() + 1 != gap.end {
                 break;
-            }
-            if let Err(error) = self.validate_batch(batch).await {
-                self.filter_pipeline.retry(batch);
-                self.pending_batches.pop_last();
-                return Err(error);
             }
             let mut filters: Vec<_> = batch.filters().iter().collect();
             filters.sort_unstable_by_key(|(key, _)| key.height());
@@ -585,7 +589,6 @@ impl<H: BlockHeaderStorage, FH: FilterHeaderStorage, F: FilterStorage, W: Wallet
                 start_height: batch.start_height(),
                 end_height: batch.end_height(),
             });
-            self.progress.add_processed(gap.end - batch.start_height());
             gap.end = batch.start_height();
             self.pending_batches.pop_last();
             self.backfill = Some(gap.clone());
@@ -3702,6 +3705,14 @@ mod tests {
                     .handle_message(test_socket_address(1), reply(h).into(), &network)
                     .await
                     .unwrap();
+                if h == 999 {
+                    assert_eq!(manager.progress.processed(), 1000);
+                    assert_eq!(manager.progress.committed_height(), 0);
+                    assert_eq!(
+                        storage.filters().read().await.filter_start_height().await,
+                        Some(2000)
+                    );
+                }
             }
             if start == 2500 {
                 assert_eq!(manager.progress.committed_height(), 0);
