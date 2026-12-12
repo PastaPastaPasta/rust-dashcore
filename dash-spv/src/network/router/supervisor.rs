@@ -1,0 +1,280 @@
+//! The peer supervisor (SB16 S6d, C6): legacy's bad-lag rule, last resort, probed peers and
+//! underserving swap (manager.rs `Supervisor`). Its closes leave no back-off entry (R-f, R-h),
+//! but it settles an owed one's (m-1).
+
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::time::Instant;
+
+use dash_p2p::{NetCore, Why};
+
+use super::Shared;
+use crate::network::discovery::MAX_PROBED;
+use crate::network::manager::{
+    BAD_LAG_FLOOR_MS, BAD_LAG_MULTIPLIER, SLOW_RATE_FRACTION, SWAP_COOLDOWN,
+};
+
+/// A connection's rank for its round's last resort, the least bad first: lag, read, deadline.
+type Rank = (u32, i64, Option<Instant>);
+
+/// A fill round's state, kept while it dials, has owed entries or any connection of it is open.
+#[derive(Clone, Default)]
+pub(super) struct Round {
+    /// Its dials have not all settled.
+    pub(super) dialling: bool,
+    /// It kept a connection judged good: legacy's `accepted`, or a swap.
+    pub(super) accepted: bool,
+    /// Its timed-out connections closed while it might still keep one, by rank and address (m-1).
+    pub(super) owed: Vec<(Rank, SocketAddr)>,
+}
+
+#[derive(Default)]
+pub(super) struct Supervisor {
+    /// First-pong lags by read time, each lower than every one read before it: the bad-lag line.
+    pub(super) bests: Vec<(i64, u32)>,
+    /// The connection a fill round may swap out for an admission past `max_peers`.
+    pub(super) swap: Option<dash_p2p::PeerId>,
+    /// A swap's slow connection and its admitted replacement, until the replacement is judged.
+    pub(super) pending: Option<(dash_p2p::PeerId, dash_p2p::PeerId)>,
+    pub(super) woken: bool,
+    /// The connections the judge took at their first pong or deadline: a pong after is dropped.
+    pub(super) judged: HashSet<dash_p2p::PeerId>,
+    /// The fill rounds run, which name each connection's round.
+    pub(super) round: u64,
+    pub(super) rounds: HashMap<u64, Round>,
+    pub(super) last_swap: Option<Instant>,
+    /// Addresses closed for bad lag, by their lowest lag, `u32::MAX` for none, as legacy's.
+    pub(super) probed: HashMap<SocketAddr, u32>,
+}
+
+impl Supervisor {
+    /// Up to `want` probed addresses, the lowest lag first, taken out as legacy's `get` does.
+    pub(super) fn probed(&mut self, want: usize) -> Vec<SocketAddr> {
+        let mut best: Vec<_> = self.probed.drain().collect();
+        best.sort_by_key(|(_, lag)| *lag);
+        self.probed.extend(best.split_off(want.min(best.len())));
+        best.into_iter().map(|(addr, _)| addr).collect()
+    }
+
+    /// Unjudged, or judged and waiting on its round.
+    fn undecided(&self, id: &dash_p2p::PeerId, c: &super::Conn) -> bool {
+        c.judge_at.is_some() && (c.ping_ms.is_none() || self.judged.contains(id))
+    }
+}
+
+impl Shared {
+    /// Judges each admitted connection and reserve at its first pong, or as unmeasured once its
+    /// deadline passed with none, by legacy's handshake-ping rule (D11, Q4): unmeasured, or at
+    /// least [`BAD_LAG_MULTIPLIER`] times the best and [`BAD_LAG_FLOOR_MS`], is bad. A bad one,
+    /// the worst first, of equal lags the latest, is closed and probed if its fill round kept one,
+    /// or one of it is judged, or one of an earlier round is open; it waits while one of its round
+    /// is unjudged or dials, and is else the last resort, unless an owed one outranks it.
+    /// Each is rated against the best of the pongs read up to it and judged by then (DEC-2779).
+    /// Good reserves go last, by first read, then earliest deadline (moved by read-blocks); each
+    /// waits while an admitted one of its round is undecided, then joins a short set, swaps, or is
+    /// closed full and probed.
+    /// A swap's replacement judged good closes the slow connection if it is still admitted and
+    /// not read-blocked, or is closed itself if that one started blocking, as legacy's.
+    /// A first pong read after a read-block is never bad nor the best, nor swaps over the line.
+    /// One read-blocked at its deadline is not timed out until its reader is free.
+    pub(super) fn judge(&self, core: &NetCore) {
+        let (now, peers) = (core.clock().steady(), core.peers());
+        let mut open: HashSet<_> =
+            peers.iter().filter(|p| !p.disconnect_requested()).map(|p| p.id()).collect();
+        let mut conns = self.conns.lock();
+        let mut due: Vec<_> = (conns.iter_mut().filter(|(id, c)| !c.closing && open.contains(id)))
+            .filter_map(|(id, c)| {
+                let late = |at: &Instant| now >= *at && !self.ledger.is_blocked(c.id);
+                let at = c.judge_at.filter(|at| c.ping_ms.is_some() || late(at))?;
+                c.judge_at = None;
+                let spared = c.ping_blocked && c.ping_ms.is_some();
+                Some((*id, c.id.addr(), spared, (c.pong_us, at), c.ping_ms.unwrap_or(u32::MAX)))
+            })
+            .collect();
+        due.sort_by_key(|&(i, .., r, l)| std::cmp::Reverse((l, r, conns[&i].reserve.is_some())));
+        let mut sup = self.supervisor.lock();
+        sup.judged.retain(|id| conns.contains_key(id));
+        sup.judged.extend(due.iter().map(|d| d.0));
+        sup.rounds.retain(|r, s| {
+            !s.owed.is_empty() || s.dialling || conns.values().any(|c| c.round == *r)
+        });
+        let best = |s: &Supervisor, read| s.bests.iter().filter(|b| b.0 <= read).map(|b| b.1).min();
+        for &(.., spared, (read, _), lag) in &due {
+            if !spared && best(&sup, read).is_none_or(|best| best > lag) {
+                sup.bests.retain(|&(at, ms)| at < read || ms < lag);
+                sup.bests.push((read, lag));
+            }
+        }
+        let mut due: Vec<_> = (due.into_iter())
+            .map(|(id, addr, spared, (read, at), lag)| {
+                let bad = best(&sup, read).unwrap_or(u32::MAX).saturating_mul(BAD_LAG_MULTIPLIER);
+                (id, addr, spared, lag >= bad.max(BAD_LAG_FLOOR_MS), lag, at)
+            })
+            .collect();
+        let good = |d: &(_, _, _, bool, _, _)| !d.3 && conns[&d.0].reserve.is_some();
+        due.sort_by_key(|d| good(d).then(|| (conns[&d.0].pong_us, d.5)));
+        sup.pending.take_if(|(_, new)| !open.contains(new));
+        for (id, addr, spared, over, lag, at) in due {
+            let (round, reserve) = (conns[&id].round, conns[&id].reserve.is_some());
+            let other = |(o, c): (&dash_p2p::PeerId, &super::Conn)| {
+                *o != id
+                    && (c.admitted.is_some() || c.reserve.is_some() && c.round == round)
+                    && !c.closing
+                    && c.round <= round
+                    && open.contains(o)
+            };
+            let judged = |c: &super::Conn| c.judge_at.filter(|_| c.round == round);
+            let others: Vec<_> = conns.iter().filter(|o| other(*o)).map(|o| judged(o.1)).collect();
+            let state = sup.rounds.get(&round).cloned().unwrap_or_default();
+            let bad = !spared && over && (others.contains(&None) || state.accepted);
+            if !spared && over && !bad && (state.dialling || !others.is_empty()) {
+                conns.entry(id).and_modify(|c| c.judge_at = Some(at));
+                continue;
+            }
+            let set = |(o, c): (&dash_p2p::PeerId, &super::Conn)| {
+                c.admitted.is_some() && !c.closing && open.contains(o)
+            };
+            let live = |slow: &_| conns.get_key_value(slow).filter(|o| set(*o)).map(|o| o.1.id);
+            let free = |c| !self.ledger.is_blocked(c);
+            let (mut refused, mut swap) = (false, None);
+            if let Some((slow, _)) = sup.pending.take_if(|(_, new)| *new == id).filter(|_| !bad) {
+                match live(&slow) {
+                    Some(c) if !over && free(c) => swap = Some(slow),
+                    Some(_) => refused = true,
+                    None => {}
+                }
+            }
+            if reserve && !bad {
+                if !over
+                    && conns.iter().any(|o| set(o) && o.1.round == round && o.1.judge_at.is_some())
+                {
+                    conns.entry(id).and_modify(|c| c.judge_at = Some(at));
+                    continue;
+                }
+                let short = conns.iter().filter(|o| set(*o)).count() < self.max_peers;
+                swap = sup.swap.filter(|slow| !short && !over && live(slow).is_some_and(free));
+                refused = !short && swap.is_none();
+            }
+            let state = sup.rounds.entry(round).or_default();
+            state.accepted |= !over && !refused;
+            state.owed.retain(|_| !state.accepted);
+            let rank = (lag, conns[&id].pong_us, Some(at));
+            let bad = bad || over && !spared && !refused && self.settle(state, Some(rank), now);
+            if reserve && !bad && !refused {
+                let c = conns.get_mut(&id).expect("a due connection");
+                (c.admitted, c.answered) = (c.reserve.take(), false);
+                self.send(super::NetworkEvent::PeerConnected(addr));
+                self.updated(&conns);
+            }
+            if let Some(slow) = swap {
+                open.remove(&slow);
+                (sup.last_swap, sup.swap) = (Some(now), None);
+                core.disconnect(slow, Why::Processor("swapped out"));
+            }
+            if !bad && !refused || !open.remove(&id) {
+                continue;
+            }
+            let why = if bad {
+                "bad lag"
+            } else if reserve {
+                "full"
+            } else {
+                "swap refused"
+            };
+            tracing::info!(target: "dash_spv::network", "{addr}: lag {lag} ms, closed: {why}");
+            core.disconnect(id, Why::Processor(why));
+            let best = sup.probed.entry(addr).or_insert(lag);
+            *best = (*best).min(lag);
+            if sup.probed.len() > MAX_PROBED {
+                let worst = sup.probed.iter().max_by_key(|(_, lag)| **lag).map(|(addr, _)| *addr);
+                worst.map(|addr| sup.probed.remove(&addr));
+            }
+        }
+        let mut rounds: Vec<_> = sup.rounds.keys().copied().collect();
+        rounds.sort_unstable();
+        let mut set = false;
+        for s in rounds {
+            let live =
+                conns.iter().filter(|(id, c)| c.round <= s && !c.closing && open.contains(*id));
+            let undecided = live.clone().any(|(id, c)| c.round == s && sup.undecided(id, c));
+            set |= live.filter(|(_, c)| c.admitted.is_some()).count() > 0;
+            let round = sup.rounds.get_mut(&s).expect("a listed round");
+            if !round.dialling && !undecided && !round.owed.is_empty() {
+                set |= !set && self.settle(round, None, now);
+                round.owed.clear();
+            }
+        }
+        let waits = sup.pending.is_some() || conns.values().any(|c| c.reserve.is_some());
+        (!waits && std::mem::take(&mut sup.woken)).then(|| self.lost.notify_one());
+    }
+
+    /// Settles a decided round's owed connections against its last resort ranked `rank`, if
+    /// any: the best that outranks it takes the kick back-off, and whether one did is returned.
+    fn settle(&self, round: &mut Round, rank: Option<Rank>, now: Instant) -> bool {
+        let best = std::mem::take(&mut round.owed).into_iter().min();
+        best.filter(|o| rank.is_none_or(|rank| o.0 < rank))
+            .inspect(|o| self.back_off(o.1, now))
+            .is_some()
+    }
+
+    /// The timer's rule for a request-timeout culprit, legacy's round decision (m-1): whether it
+    /// is kicked. An undecided one is closed with no back-off if its round kept one or the set
+    /// has another open or kicked by this pass, or, owed, while its round dials or has another
+    /// undecided; else, its round's last resort, it is kicked unless an owed one outranks it.
+    pub(super) fn kicks(
+        &self,
+        out: &super::send::Out,
+        outs: &[super::send::Out],
+        kicked: &HashSet<dash_p2p::PeerId>,
+        now: Instant,
+    ) -> bool {
+        let (conns, mut sup) = (self.conns.lock(), self.supervisor.lock());
+        let Some(x) = conns.get(&out.peer.id()).filter(|x| sup.undecided(&out.peer.id(), x)) else {
+            return true;
+        };
+        let (mut set, mut mates) = (false, false);
+        for (o, c) in outs.iter().filter_map(|o| Some((o, conns.get(&o.peer.id())?))) {
+            let (open, undecided) = (!o.peer.disconnect_requested(), c.judge_at.is_some());
+            let open = o.id != out.id && (open || kicked.contains(&o.peer.id()));
+            set |= open && (c.round < x.round || c.round == x.round && !undecided);
+            mates |= open && c.round == x.round && undecided && !o.peer.disconnect_requested();
+        }
+        mates |= (conns.values())
+            .any(|c| c.reserve.is_some() && c.round == x.round && c.judge_at.is_some());
+        let rank = (x.ping_ms.unwrap_or(u32::MAX), x.pong_us, x.judge_at);
+        let round = sup.rounds.entry(x.round).or_default();
+        let stash = round.accepted || set;
+        let wait = !stash && (round.dialling || mates);
+        round.owed.extend((wait && !super::exempt(&out.peer)).then_some((rank, out.id.addr())));
+        !stash && !wait && !self.settle(round, Some(rank), now)
+    }
+
+    /// Legacy's `underserving_peer`: the admitted connection serving below
+    /// [`SLOW_RATE_FRACTION`] of the best rate, among two or more measured. A read-blocked one
+    /// is neither ranked nor named, however long it waits (D10).
+    pub(super) fn underserving(&self) -> Option<dash_p2p::PeerId> {
+        let conns = self.conns.lock();
+        let measured: Vec<_> = (conns.iter())
+            .filter(|(_, c)| c.admitted.is_some() && !c.closing && c.serving > 0)
+            .filter(|(_, c)| !self.ledger.is_blocked(c.id))
+            .map(|(id, c)| (*id, c.serving))
+            .collect();
+        let best = measured.iter().map(|(_, rate)| *rate).max()?;
+        let (id, worst) = measured.iter().copied().min_by_key(|(_, rate)| *rate)?;
+        (measured.len() > 1 && (worst as f64) < best as f64 * SLOW_RATE_FRACTION).then_some(id)
+    }
+
+    /// An underserving connection a full set may swap out, once [`SWAP_COOLDOWN`] passed since
+    /// the last swap, as legacy's `repair_round`. A call while a swap is pending or a reserve
+    /// waits is a wake that `judge` delivers when they end, as legacy keeps a wake that comes
+    /// during its round.
+    pub(super) fn swap_due(&self, now: Instant) -> Option<dash_p2p::PeerId> {
+        let slow = self.underserving();
+        let reserve = self.conns.lock().values().any(|c| c.reserve.is_some());
+        let mut sup = self.supervisor.lock();
+        let waits = sup.pending.is_some() || reserve;
+        sup.woken |= waits;
+        let cooled = sup.last_swap.is_none_or(|at| now >= at + SWAP_COOLDOWN);
+        (!waits && cooled).then_some(slow?)
+    }
+}
