@@ -1797,14 +1797,17 @@ jobs:
           echo "$line"
           echo "$line" >> "$GITHUB_STEP_SUMMARY"
 
+      # Bounded and non-fatal: a real disk shortage shows up as the run step's failure. Its 10 minutes
+      # sit 7 above the preparation budget, so a step that uses them all leaves the run step less.
       - name: Free disk space
         id: disk
-        timeout-minutes: 3
-        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
-        with:
-          tool-cache: true
-          docker-images: true
-          large-packages: false  # its apt purge of llvm-* takes libclang, which bindgen needs
+        timeout-minutes: 10
+        continue-on-error: true
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup "$AGENT_TOOLSDIRECTORY"
+          sudo docker image prune --all --force > /dev/null
+          df -h /
 
       - name: Toolchain
         id: toolchain
