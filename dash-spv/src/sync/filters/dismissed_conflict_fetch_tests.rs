@@ -201,7 +201,8 @@ async fn beaten_spend(other: OtherInput, lock: Lock) -> Outcome {
         storage.filters(),
         0,
     )
-    .await;
+    .await
+    .unwrap();
     manager.set_state(SyncState::Syncing);
     let mut batch = FiltersBatch::new(0, 999, HashMap::from([(key, filter)]));
     batch.mark_verified();

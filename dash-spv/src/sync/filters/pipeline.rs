@@ -19,7 +19,7 @@ use crate::sync::filters::batch::FiltersBatch;
 use crate::sync::filters::batch_tracker::BatchTracker;
 
 /// Batch size for filter requests.
-const FILTER_BATCH_SIZE: u32 = 1000;
+pub(super) const FILTER_BATCH_SIZE: u32 = 1000;
 
 /// Pipeline for downloading compact block filters.
 #[derive(Debug)]
@@ -86,6 +86,10 @@ impl FiltersPipeline {
             self.batch_trackers.insert(current, BatchTracker::new(batch_end));
             current = batch_end + 1;
         }
+    }
+
+    pub(super) fn retry(&mut self, batch: &FiltersBatch) {
+        self.batch_trackers.insert(batch.start_height(), BatchTracker::new(batch.end_height()));
     }
 
     /// Extend the target height without resetting pipeline state.

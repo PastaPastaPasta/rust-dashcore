@@ -661,7 +661,8 @@ async fn widening_setup(
         storage.filters(),
         0,
     )
-    .await;
+    .await
+    .unwrap();
     manager.set_state(SyncState::Syncing);
 
     let (block, filter, key) = block_paying(40, std::slice::from_ref(&address));

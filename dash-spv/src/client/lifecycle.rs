@@ -136,18 +136,16 @@ impl<W: WalletInterface, N: NetworkManager> DashSpvClient<W, N> {
                 FilterHeadersManager::new(storage.block_headers(), storage.filter_headers())
                     .await?,
             );
-            managers.filters = Some(
-                FiltersManager::new(
-                    wallet.clone(),
-                    storage.block_headers(),
-                    storage.filter_headers(),
-                    storage.filters(),
-                    config
-                        .start_from_height
-                        .unwrap_or_else(|| config.network.hd_wallet_sync_floor()),
-                )
-                .await?,
-            );
+            let mut filters = FiltersManager::new(
+                wallet.clone(),
+                storage.block_headers(),
+                storage.filter_headers(),
+                storage.filters(),
+                config.start_from_height.unwrap_or_else(|| config.network.hd_wallet_sync_floor()),
+            )
+            .await?;
+            filters.retain_filters = Arc::clone(&config.retain_filters);
+            managers.filters = Some(filters);
             managers.blocks = Some(
                 BlocksManager::new(wallet.clone(), storage.block_headers(), storage.blocks()).await,
             );

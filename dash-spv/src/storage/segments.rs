@@ -350,6 +350,20 @@ impl<I: Persistable> SegmentCache<I> {
         Ok(Some(item).filter(|item| item != I::sentinel()))
     }
 
+    /// Make the adjoining segment durable before creating an earlier file. A restart
+    /// infers continuous coverage from the first and last files alone.
+    pub(super) async fn persist_before_prepend(&mut self, height: u32) -> StorageResult<()> {
+        if let Some(start) = self.start_height {
+            let id = Self::height_to_segment_id(start);
+            if Self::height_to_segment_id(height) < id {
+                if let Some(segment) = self.segments.get_mut(&id) {
+                    segment.persist(&self.segments_dir).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn store_items_at_height(
         &mut self,
         items: &[I],
