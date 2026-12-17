@@ -132,7 +132,7 @@ jobs:
     outputs:
       key: ${{ steps.key.outputs.key }}
       prefix: ${{ steps.key.outputs.prefix }}
-      matrix: ${{ steps.plan.outputs.matrix }}
+      matrix: ${{ steps.split.outputs.matrix }}
       hit: ${{ steps.lookup.outputs.cache-hit }}
       dashd_key: ${{ steps.dashd.outputs.key }}
       commit: ${{ steps.checkout.outputs.commit }}
@@ -496,6 +496,42 @@ jobs:
                       for k in ("clippy", "extras")]
           for e in include:
               print(f"{e['shard']}: {e['packages'] or e['kind']} {e['features']} {e['targets']}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"matrix={json.dumps({'include': include})}\n")
+
+      # The rdashd shard runs its targets one after another; rpc_diff and the *_rpc_diff suites took
+      # ~48 of its ~83 test minutes in T594 (job 103 min). They run in rdashd-diff, a copy of the
+      # rdashd entry with only those targets. Both shards ask for the same packages and features, so
+      # they restore and build one selection: the build list "Build every selection" reads from the
+      # plan, and so CACHE_GEN, are unchanged. The rest, the test-hooks step and the dbcrash nightly's
+      # selection stay with rdashd.
+      - name: Split the rdashd shard
+        id: split
+        shell: python3 {0}
+        env:
+          MATRIX: ${{ steps.plan.outputs.matrix }}
+        run: |
+          import json, os
+          include = json.loads(os.environ["MATRIX"])["include"]
+          rdashd = [e for e in include if e["shard"] == "rdashd"]
+          if len(rdashd) != 1:
+              raise SystemExit(f"split: the plan has {len(rdashd)} rdashd shards")
+          if any(x["shard"] == "rdashd-diff" for x in include):
+              raise SystemExit("split: the plan already has an rdashd-diff shard")
+          e = rdashd[0]
+          words = e["targets"].split()
+          pairs = list(zip(words[::2], words[1::2]))
+          if len(words) % 2 or any(kind not in ("--bin", "--test") for kind, _ in pairs):
+              raise SystemExit(f"split: cannot read the rdashd shard's targets: {e['targets']}")
+          diff = [(k, n) for k, n in pairs if k == "--test" and (n == "rpc_diff" or n.endswith("_rpc_diff"))]
+          rest = [p for p in pairs if p not in diff]
+          if not diff or not rest:
+              raise SystemExit(f"split: rdashd-diff would get {len(diff)} targets and rdashd {len(rest)}")
+          e["targets"] = " ".join(f"{k} {n}" for k, n in rest)
+          include.insert(include.index(e) + 1, {**e, "shard": "rdashd-diff", "runs": [],
+                                                "targets": " ".join(f"{k} {n}" for k, n in diff)})
+          for x in (e, include[include.index(e) + 1]):
+              print(f"{x['shard']}: {x['targets']}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"matrix={json.dumps({'include': include})}\n")
 
