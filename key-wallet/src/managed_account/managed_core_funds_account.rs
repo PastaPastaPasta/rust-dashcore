@@ -1310,7 +1310,7 @@ impl ManagedCoreFundsAccount {
 
         let tx_record = TransactionRecord::new(
             tx.clone(),
-            self.keys.managed_account_type().to_account_type(),
+            self.keys.managed_account_type.to_account_type(),
             context.clone(),
             transaction_type,
             direction,
