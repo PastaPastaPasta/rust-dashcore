@@ -1,0 +1,408 @@
+//! `WalletManager` entry points that take wallet secrets beyond a plain BIP39 phrase.
+
+use crate::{WalletError, WalletId, WalletManager};
+use dashcore::address::Payload;
+use dashcore::prelude::CoreBlockHeight;
+use dashcore::PublicKey;
+use key_wallet::crypto::SecretUse;
+use key_wallet::message::{self, SignMessageError};
+use key_wallet::mnemonic::{MnemonicCompat, WalletMnemonic};
+use key_wallet::wallet::initialization::WalletAccountCreationOptions;
+use key_wallet::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
+use key_wallet::{Address, Passphrase, Wallet};
+
+impl<T: WalletInfoInterface + Send + Sync + 'static> WalletManager<T> {
+    /// Create a wallet from `phrase` and a BIP39 `passphrase` under `compat` and add
+    /// it to the manager. Returns the wallet ID.
+    ///
+    /// [`MnemonicCompat::DashCore`] accepts and hashes the phrase exactly as Dash
+    /// Core does; [`MnemonicCompat::Bip39`] with an empty passphrase gives the same
+    /// wallet as [`WalletManager::create_wallet_from_mnemonic`].
+    ///
+    /// # Errors
+    /// `InvalidMnemonic` when the phrase is refused (the message names a position or
+    /// count, never a word), `WalletCreation` when the wallet cannot be built (for
+    /// example a BIP39 phrase with a passphrase that is not UTF-8), `WalletExists`
+    /// when the manager already holds it.
+    pub fn create_wallet_from_mnemonic_with_passphrase(
+        &mut self,
+        phrase: &str,
+        passphrase: Passphrase,
+        compat: MnemonicCompat,
+        birth_height: CoreBlockHeight,
+        account_creation_options: WalletAccountCreationOptions,
+    ) -> Result<WalletId, WalletError> {
+        let mnemonic = WalletMnemonic::parse(phrase, compat)
+            .map_err(|e| WalletError::InvalidMnemonic(e.to_string()))?;
+        let wallet = Wallet::from_mnemonic_with_passphrase(
+            mnemonic,
+            passphrase,
+            self.network,
+            account_creation_options,
+        )
+        .map_err(|e| WalletError::WalletCreation(e.to_string()))?;
+
+        let wallet_id = wallet.compute_wallet_id();
+        if self.wallets.contains_key(&wallet_id) {
+            return Err(WalletError::WalletExists(wallet_id));
+        }
+        let managed_info = T::from_wallet(&wallet, birth_height);
+        self.wallets.insert(wallet_id, wallet);
+        self.wallet_infos.insert(wallet_id, managed_info);
+        Ok(wallet_id)
+    }
+
+    /// Core's `signmessage`: signs `message` with the wallet's key for `address` and returns
+    /// the base64 signature, which [`verify_message`](message::verify_message) and dashd's
+    /// `verifymessage` accept.
+    ///
+    /// `address` must be one the wallet has generated: it is looked up in the address pools,
+    /// and the key derived for it must hash to it. An address of a DashPay contact is
+    /// `KeyNotAvailable`, also when the contact is another identity of this wallet.
+    ///
+    /// # Errors
+    /// In Core's order: `Locked` unless the wallet's secrets may sign messages, `InvalidAddress`
+    /// for another network's address, `AddressNoKey` for one that is not P2PKH, and
+    /// `KeyNotAvailable` when the wallet does not hold its key. `WalletNotFound` comes first.
+    pub fn sign_message(
+        &self,
+        wallet_id: &WalletId,
+        address: &Address,
+        message: &[u8],
+    ) -> Result<String, SignMessageError> {
+        let (Some(wallet), Some(info)) =
+            (self.wallets.get(wallet_id), self.wallet_infos.get(wallet_id))
+        else {
+            return Err(SignMessageError::WalletNotFound);
+        };
+        wallet.require(SecretUse::MessageSign)?;
+        if !address.as_unchecked().is_valid_for_network(self.network) {
+            return Err(SignMessageError::InvalidAddress);
+        }
+        let Payload::PubkeyHash(signer) = address.payload() else {
+            return Err(SignMessageError::AddressNoKey);
+        };
+        info.accounts()
+            .all_accounts()
+            .into_iter()
+            .filter(|account| !account.managed_account_type().is_contact_owned())
+            .filter_map(|account| account.get_address_info(address))
+            .filter_map(|info| wallet.derive_private_key(&info.path).ok())
+            .find(|key| PublicKey::new(key.public_key()).pubkey_hash() == *signer)
+            .map(|key| message::sign_message(&key, true, message))
+            .ok_or(SignMessageError::KeyNotAvailable)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{AccountType, WalletId, WalletManager};
+    use dashcore::PublicKey;
+    use key_wallet::account::{ManagedAccountTrait, StandardAccountType};
+    use key_wallet::bip32::ExtendedPubKey;
+    use key_wallet::message::{verify_message, MessageVerificationResult, SignMessageError};
+    use key_wallet::mnemonic::MnemonicCompat;
+    use key_wallet::wallet::initialization::WalletAccountCreationOptions;
+    use key_wallet::wallet::managed_wallet_info::ManagedWalletInfo;
+    use key_wallet::wallet::WalletType;
+    use key_wallet::{Address, Network, Passphrase, Wallet};
+
+    const PHRASE: &str =
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    fn manager() -> WalletManager<ManagedWalletInfo> {
+        WalletManager::new(Network::Testnet)
+    }
+
+    #[test]
+    fn empty_bip39_passphrase_is_the_plain_mnemonic_wallet() {
+        let mut plain = manager();
+        let plain_id = plain
+            .create_wallet_from_mnemonic(PHRASE, 0, WalletAccountCreationOptions::Default)
+            .unwrap();
+        let mut with = manager();
+        let id = with
+            .create_wallet_from_mnemonic_with_passphrase(
+                PHRASE,
+                Passphrase::new(Vec::new()),
+                MnemonicCompat::Bip39,
+                0,
+                WalletAccountCreationOptions::Default,
+            )
+            .unwrap();
+        assert_eq!(id, plain_id);
+        assert!(matches!(with.get_wallet(&id).unwrap().wallet_type, WalletType::Mnemonic { .. }));
+    }
+
+    #[test]
+    fn passphrase_and_compat_give_distinct_wallets() {
+        let mut m = manager();
+        let trezor = || Passphrase::from_slice(b"TREZOR");
+        let bip = m
+            .create_wallet_from_mnemonic_with_passphrase(
+                PHRASE,
+                trezor(),
+                MnemonicCompat::Bip39,
+                0,
+                WalletAccountCreationOptions::Default,
+            )
+            .unwrap();
+        // Same strict phrase and ASCII passphrase: Core's seed is the BIP39 seed.
+        let err = m
+            .create_wallet_from_mnemonic_with_passphrase(
+                PHRASE,
+                trezor(),
+                MnemonicCompat::DashCore,
+                0,
+                WalletAccountCreationOptions::Default,
+            )
+            .unwrap_err();
+        assert!(matches!(err, crate::WalletError::WalletExists(id) if id == bip));
+        let other = m
+            .create_wallet_from_mnemonic_with_passphrase(
+                PHRASE,
+                Passphrase::from_slice(b"TREZOR\0"),
+                MnemonicCompat::DashCore,
+                0,
+                WalletAccountCreationOptions::Default,
+            )
+            .unwrap();
+        assert_ne!(other, bip);
+        assert!(matches!(
+            m.get_wallet(&other).unwrap().wallet_type,
+            WalletType::MnemonicWithPassphrase { .. }
+        ));
+    }
+
+    #[test]
+    fn errors_name_no_word() {
+        let bad = PHRASE.replace("about", "hunter");
+        let err = manager()
+            .create_wallet_from_mnemonic_with_passphrase(
+                &bad,
+                Passphrase::new(Vec::new()),
+                MnemonicCompat::DashCore,
+                0,
+                WalletAccountCreationOptions::Default,
+            )
+            .unwrap_err();
+        assert!(matches!(err, crate::WalletError::InvalidMnemonic(_)));
+        assert!(!err.to_string().contains("hunter"), "{err}");
+    }
+
+    /// A weak-checksum phrase (quirk corpus "12 words, checksum 0010"), which v24.0.3's
+    /// `Check` refuses (`bip39.cpp:134-137`).
+    const WEAK_CHECKSUM: &str =
+        "alter undo step harbor skate color young picture sand chef goat ordinary";
+
+    #[test]
+    fn weak_checksum_phrase_is_refused_on_create() {
+        for compat in [MnemonicCompat::Bip39, MnemonicCompat::DashCore] {
+            let err = manager()
+                .create_wallet_from_mnemonic_with_passphrase(
+                    WEAK_CHECKSUM,
+                    Passphrase::new(Vec::new()),
+                    compat,
+                    0,
+                    WalletAccountCreationOptions::Default,
+                )
+                .unwrap_err();
+            assert!(matches!(err, crate::WalletError::InvalidMnemonic(_)), "{compat:?}: {err}");
+        }
+    }
+
+    /// The `wallet_layout_v0` Dash Core envelope holds the weak-checksum phrase; importing the
+    /// stored wallet opens it. The goldens carry BLS and EdDSA accounts, so this needs `bls` and
+    /// `eddsa` as well.
+    #[cfg(all(feature = "bincode", feature = "bls", feature = "eddsa"))]
+    #[test]
+    fn import_opens_a_stored_weak_checksum_wallet() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../key-wallet/tests/data/wallet_layout_v0/mnemonic_with_passphrase_dash_core.envelope.bin"
+        );
+        let bytes = std::fs::read(path).unwrap();
+        let mut m = manager();
+        let id = m.import_wallet_from_bytes(&bytes, 0).unwrap();
+        match &m.get_wallet(&id).unwrap().wallet_type {
+            WalletType::MnemonicWithPassphrase {
+                mnemonic,
+                ..
+            } => match mnemonic {
+                key_wallet::mnemonic::WalletMnemonic::DashCore(m) => {
+                    assert_eq!(m.phrase().expose(), WEAK_CHECKSUM.as_bytes())
+                }
+                other => panic!("{:?}", other.compat()),
+            },
+            _ => panic!("not a Dash Core envelope wallet"),
+        }
+    }
+
+    #[cfg(feature = "bincode")]
+    #[test]
+    fn import_reads_the_envelope() {
+        let mut m = manager();
+        let id = m
+            .create_wallet_from_mnemonic_with_passphrase(
+                PHRASE,
+                Passphrase::from_slice(b"pass"),
+                MnemonicCompat::DashCore,
+                0,
+                WalletAccountCreationOptions::Default,
+            )
+            .unwrap();
+        let bytes = m.get_wallet(&id).unwrap().to_bytes().unwrap();
+        let mut other = manager();
+        assert_eq!(other.import_wallet_from_bytes(&bytes, 0).unwrap(), id);
+    }
+
+    const MESSAGE: &[u8] = b"This is just a test message";
+
+    fn wallet_of(phrase: &str) -> (WalletManager<ManagedWalletInfo>, WalletId) {
+        let mut m = manager();
+        let id = m
+            .create_wallet_from_mnemonic(phrase, 0, WalletAccountCreationOptions::Default)
+            .unwrap();
+        (m, id)
+    }
+
+    fn addresses(m: &WalletManager<ManagedWalletInfo>, id: &WalletId) -> Vec<Address> {
+        let account = &m.get_wallet_info(id).unwrap().accounts.standard_bip44_accounts[&0];
+        account.all_addresses()
+    }
+
+    #[test]
+    fn signs_for_every_generated_bip44_address() {
+        let (m, id) = wallet_of(PHRASE);
+        let addresses = addresses(&m, &id);
+        assert!(addresses.len() > 30, "receive and change pools");
+        for address in addresses {
+            let signature = m.sign_message(&id, &address, MESSAGE).unwrap();
+            let verdict =
+                verify_message(&address.to_string(), &signature, MESSAGE, Network::Testnet);
+            assert_eq!(verdict, MessageVerificationResult::Ok, "{address}");
+        }
+    }
+
+    #[test]
+    fn signs_for_every_kind_of_account() {
+        let (m, id) = wallet_of(PHRASE);
+        let accounts = m.get_wallet_info(&id).unwrap().accounts.all_accounts();
+        let mut kinds = 0;
+        for account in accounts {
+            let account_type = account.managed_account_type().to_account_type();
+            // BLS and Ed25519 keys have no Core message signature.
+            if matches!(
+                account_type,
+                AccountType::ProviderOperatorKeys | AccountType::ProviderPlatformKeys
+            ) {
+                continue;
+            }
+            kinds += 1;
+            let address = &account.all_addresses()[0];
+            let signature = m.sign_message(&id, address, MESSAGE).unwrap();
+            let verdict =
+                verify_message(&address.to_string(), &signature, MESSAGE, Network::Testnet);
+            assert_eq!(verdict, MessageVerificationResult::Ok, "{account_type}");
+        }
+        assert!(kinds > 5, "{kinds}");
+    }
+
+    #[test]
+    fn refuses_addresses_in_cores_order() {
+        let (m, id) = wallet_of(PHRASE);
+        let own = addresses(&m, &id).remove(0);
+        let sign = |address: &Address| m.sign_message(&id, address, MESSAGE);
+
+        assert_eq!(m.sign_message(&[0; 32], &own, MESSAGE), Err(SignMessageError::WalletNotFound));
+        let p2sh = |network| Address::p2sh(&own.script_pubkey(), network).unwrap();
+        assert_eq!(sign(&p2sh(Network::Mainnet)), Err(SignMessageError::InvalidAddress));
+        assert_eq!(sign(&p2sh(Network::Testnet)), Err(SignMessageError::AddressNoKey));
+        let mainnet = Address::from_script(&own.script_pubkey(), Network::Mainnet).unwrap();
+        assert_eq!(sign(&mainnet), Err(SignMessageError::InvalidAddress));
+
+        let key = dashcore::ecdsa::EcdsaSecretKey::from_bytes(&[7; 32]).unwrap();
+        let foreign = Address::p2pkh(&PublicKey::new(key.public_key()), Network::Testnet);
+        assert_eq!(sign(&foreign), Err(SignMessageError::KeyNotAvailable));
+    }
+
+    /// A wallet of `PHRASE` whose only account is of `account_type`, with `xpub` as its key.
+    fn wallet_with(
+        account_type: AccountType,
+        xpub: Option<ExtendedPubKey>,
+    ) -> (WalletManager<ManagedWalletInfo>, WalletId, Vec<Address>) {
+        let mut wallet = bare_wallet(PHRASE);
+        wallet.add_account(account_type, xpub).unwrap();
+        let info = ManagedWalletInfo::from_wallet(&wallet, 0);
+        let mut m = manager();
+        let id = m.insert_wallet(wallet, info).unwrap();
+        let accounts = m.get_wallet_info(&id).unwrap().accounts.all_accounts();
+        let addresses: Vec<_> = accounts.into_iter().flat_map(|a| a.all_addresses()).collect();
+        assert!(!addresses.is_empty());
+        (m, id, addresses)
+    }
+
+    fn bare_wallet(phrase: &str) -> Wallet {
+        let passphrase = Passphrase::new(Vec::new());
+        let options = WalletAccountCreationOptions::None;
+        Wallet::from_phrase(phrase, passphrase, MnemonicCompat::Bip39, Network::Testnet, options)
+            .unwrap()
+    }
+
+    fn xpub_of(phrase: &str, account_type: AccountType) -> ExtendedPubKey {
+        let mut wallet = bare_wallet(phrase);
+        wallet.add_account(account_type, None).unwrap();
+        wallet.all_accounts()[0].extended_public_key()
+    }
+
+    const OTHER_PHRASE: &str =
+        "legal winner thank year wave sausage worth useful legal winner thank yellow";
+
+    /// Neither for a stranger's key nor for one this wallet could derive.
+    #[test]
+    fn never_signs_for_a_contacts_address() {
+        let contact = AccountType::DashpayExternalAccount {
+            index: 0,
+            user_identity_id: [1; 32],
+            friend_identity_id: [2; 32],
+        };
+        for xpub in [Some(xpub_of(OTHER_PHRASE, contact)), Some(xpub_of(PHRASE, contact)), None] {
+            let (m, id, addresses) = wallet_with(contact, xpub);
+            for address in addresses {
+                let refused = m.sign_message(&id, &address, MESSAGE);
+                assert_eq!(refused, Err(SignMessageError::KeyNotAvailable), "{address}");
+            }
+        }
+    }
+
+    /// An account added by its extended public key: the wallet signs when its own seed derives
+    /// that key, as it can spend, and not when it is a stranger's.
+    #[test]
+    fn an_account_added_by_xpub_signs_only_when_the_wallet_holds_its_keys() {
+        let bip44 = AccountType::Standard {
+            index: 0,
+            standard_account_type: StandardAccountType::BIP44Account,
+        };
+        let (m, id, addresses) = wallet_with(bip44, Some(xpub_of(PHRASE, bip44)));
+        let signature = m.sign_message(&id, &addresses[0], MESSAGE).unwrap();
+        let verdict =
+            verify_message(&addresses[0].to_string(), &signature, MESSAGE, Network::Testnet);
+        assert_eq!(verdict, MessageVerificationResult::Ok);
+
+        let (m, id, addresses) = wallet_with(bip44, Some(xpub_of(OTHER_PHRASE, bip44)));
+        let refused = m.sign_message(&id, &addresses[0], MESSAGE);
+        assert_eq!(refused, Err(SignMessageError::KeyNotAvailable));
+    }
+
+    #[test]
+    fn a_watch_only_wallet_signs_nothing() {
+        let (m, id) = wallet_of(PHRASE);
+        let own = addresses(&m, &id).remove(0);
+        let watch = m.get_wallet(&id).unwrap().to_watch_only();
+        let info = ManagedWalletInfo::from_wallet(&watch, 0);
+        let mut m = manager();
+        let id = m.insert_wallet(watch, info).unwrap();
+        assert!(addresses(&m, &id).contains(&own));
+        assert_eq!(m.sign_message(&id, &own, MESSAGE), Err(SignMessageError::KeyNotAvailable));
+    }
+}
