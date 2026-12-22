@@ -1649,25 +1649,32 @@ impl ManagedCoreFundsAccount {
         &mut self,
         account_xpub: Option<&ExtendedPubKey>,
     ) -> Result<Address, &'static str> {
-        if let ManagedAccountType::Standard {
-            internal_addresses,
-            ..
-        } = self.keys.managed_account_type_mut()
-        {
-            let key_source = match account_xpub {
-                Some(xpub) => address_pool::KeySource::Public(*xpub),
-                None => address_pool::KeySource::NoKeySource,
-            };
+        let key_source = match account_xpub {
+            Some(xpub) => address_pool::KeySource::Public(*xpub),
+            None => address_pool::KeySource::NoKeySource,
+        };
+        match self.unused_change_address(&key_source) {
+            Some(Ok(address)) => Ok(address),
+            Some(Err(crate::error::Error::NoKeySource)) => {
+                Err("No unused addresses available and no key source provided")
+            }
+            Some(Err(_)) => Err("Failed to generate change address"),
+            None => Err("Cannot generate change address for non-standard account type"),
+        }
+    }
 
-            let addr = internal_addresses.next_unused(&key_source).map_err(|e| match e {
-                crate::error::Error::NoKeySource => {
-                    "No unused addresses available and no key source provided"
-                }
-                _ => "Failed to generate change address",
-            })?;
-            Ok(addr)
-        } else {
-            Err("Cannot generate change address for non-standard account type")
+    /// The next unused change address, derived if the pool has none. `None` for an account that
+    /// takes no change.
+    fn unused_change_address(
+        &mut self,
+        key_source: &address_pool::KeySource,
+    ) -> Option<crate::error::Result<Address>> {
+        match &mut self.keys.managed_account_type {
+            ManagedAccountType::Standard {
+                internal_addresses,
+                ..
+            } => Some(internal_addresses.next_unused(key_source)),
+            _ => None,
         }
     }
 

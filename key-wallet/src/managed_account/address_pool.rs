@@ -474,10 +474,12 @@ impl AddressPool {
 
     /// Returns the index of the first available address, or the next index to derive when none is.
     fn next_unused_index(&self) -> u32 {
-        self.addresses
-            .iter()
-            .find(|(_, info)| info.is_available())
-            .map_or_else(|| self.next_index_to_derive(), |(index, _)| *index)
+        for (index, info) in &self.addresses {
+            if info.is_available() {
+                return *index;
+            }
+        }
+        self.next_index_to_derive()
     }
 
     /// Returns the highest derived index, or `None` for an empty pool.
@@ -653,7 +655,7 @@ impl AddressPool {
 
     /// Get the next unused address
     pub fn next_unused(&mut self, key_source: &KeySource) -> Result<Address> {
-        self.next_unused_with_info(key_source).map(|info| info.address)
+        Ok(self.next_unused_with_info(key_source)?.address)
     }
 
     /// Get the next unused address info
@@ -663,9 +665,10 @@ impl AddressPool {
             return Ok(info.clone());
         }
 
-        self.generate_addresses(1, key_source)?
-            .pop()
-            .ok_or_else(|| Error::InvalidState("generate_addresses(1) returned nothing".into()))
+        match self.generate_addresses(1, key_source)?.pop() {
+            Some(info) => Ok(info),
+            None => Err(nothing_generated()),
+        }
     }
 
     /// Reserve and return the next available address.
@@ -898,6 +901,10 @@ fn gap_error(index: u32, next: u32) -> Error {
     Error::InvalidParameter(format!(
         "index {index} leaves a gap, the next index to derive is {next}"
     ))
+}
+
+fn nothing_generated() -> Error {
+    Error::InvalidState("generate_addresses(1) returned nothing".into())
 }
 
 fn duplicate_error(address: &Address) -> Error {
