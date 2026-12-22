@@ -488,8 +488,8 @@ impl ManagedCoreKeysAccount {
             return Some(record);
         }
 
+        check_same_type(self.transactions.get(&txid)?, transaction_type);
         let mut record = self.transactions.remove(&txid)?;
-        check_same_type(&record, transaction_type);
         let was_confirmed = record.context.confirmed();
         let changed = !was_confirmed && record.context != context;
         record.context = context.clone();

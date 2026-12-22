@@ -429,11 +429,7 @@ impl ManagedWalletInfo {
 
     /// Whether a claim or an account's spent mark keeps `outpoint` from being a coin.
     fn is_guarded(&self, outpoint: &OutPoint) -> bool {
-        let mut guarded = self.spent_claims.contains_key(outpoint);
-        for account in self.accounts.all_accounts() {
-            guarded = guarded || account.is_outpoint_spent(outpoint);
-        }
-        guarded
+        self.spent_claims.contains_key(outpoint) || self.accounts.marks_spent(outpoint)
     }
 
     /// Credits again each coin in `taken`, one list per funds account in order, that `released`

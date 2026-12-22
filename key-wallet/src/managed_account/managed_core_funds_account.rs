@@ -1096,8 +1096,8 @@ impl ManagedCoreFundsAccount {
         transaction_type: TransactionType,
     ) -> Option<TransactionRecord> {
         let network = self.keys.network;
+        check_same_type(self.keys.transactions.get(txid)?, transaction_type);
         let mut record = self.keys.transactions.remove(txid)?;
-        check_same_type(&record, transaction_type);
         let mut changed = false;
         if record.context != *context {
             // Confirm-time upgrades within the confirmed state (e.g.
@@ -1155,23 +1155,21 @@ impl ManagedCoreFundsAccount {
             self.utxos.remove(&input.previous_output);
         }
 
-        let (record, new_outputs) = if self.keys.transactions.contains_key(&txid) {
-            self.correct_kept_record(&txid, account_match, network)
-        } else {
-            self.correct_pruned_record(tx, &txid, account_match, context, transaction_type)
-        };
+        let (kept, kept_outputs) = self.correct_kept_record(&txid, account_match, network);
+        let (rebuilt, rebuilt_outputs) =
+            self.correct_pruned_record(tx, &txid, account_match, context, transaction_type);
         let owned_outputs = TransactionRecord::output_details_for(
             tx,
             network,
             false,
             &account_match.owned_addresses(),
         );
-        let new_outputs = match new_outputs {
+        let new_outputs = match last_known(kept_outputs, rebuilt_outputs) {
             Some(indices) => with_indices(&owned_outputs, &indices),
             None => with_addresses(&owned_outputs, &unused_addresses(account_match)),
         };
         self.take_in_mined_outputs(tx, context, &new_outputs, observed_spent, spent_claims);
-        record
+        last_known(kept, rebuilt)
     }
 
     /// Gives the kept record of `txid` the outputs `account_match` finds. Returns it when that
@@ -1960,6 +1958,13 @@ fn coin_at<'a>(coins: &'a [Utxo], outpoint: &OutPoint) -> Option<&'a Utxo> {
         index += 1;
     }
     coins.get(index)
+}
+
+fn last_known<T>(first: Option<T>, second: Option<T>) -> Option<T> {
+    match second {
+        Some(second) => Some(second),
+        None => first,
+    }
 }
 
 pub(super) fn check_same_type(record: &TransactionRecord, transaction_type: TransactionType) {

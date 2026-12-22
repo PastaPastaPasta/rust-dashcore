@@ -120,15 +120,6 @@ impl<'a> ManagedAccountRef<'a> {
             }
     }
 
-    /// Whether a transaction this account recorded spent `outpoint`. Keys-only accounts keep
-    /// no such marks.
-    pub(crate) fn is_outpoint_spent(self, outpoint: &OutPoint) -> bool {
-        match self {
-            ManagedAccountRef::Funds(a) => a.is_outpoint_spent(outpoint),
-            ManagedAccountRef::Keys(_) => false,
-        }
-    }
-
     /// Whether this account has already processed `txid`.
     pub fn has_transaction(self, txid: &Txid) -> bool {
         match self {

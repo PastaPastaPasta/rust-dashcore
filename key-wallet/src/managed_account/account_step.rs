@@ -6,6 +6,7 @@ use crate::managed_account::managed_account_collection::ManagedAccountCollection
 use crate::managed_account::{ManagedCoreFundsAccount, ManagedCoreKeysAccount};
 use crate::transaction_checking::account_checker::CoreAccountTypeMatch;
 use crate::ChildIndex;
+use dashcore::OutPoint;
 use std::collections::BTreeMap;
 
 /// What to do with each account. The step is passed on from one account to the next, and
@@ -117,6 +118,27 @@ impl ManagedAccountCollection {
         let step = step_funds(&mut self.coinjoin_accounts, step);
         step_funds(&mut self.dashpay_receival_accounts, step)
     }
+
+    /// Whether an account marks `outpoint` spent.
+    pub(crate) fn marks_spent(&self, outpoint: &OutPoint) -> bool {
+        any_marks_spent(&self.standard_bip44_accounts, outpoint)
+            || any_marks_spent(&self.standard_bip32_accounts, outpoint)
+            || any_marks_spent(&self.coinjoin_accounts, outpoint)
+            || any_marks_spent(&self.dashpay_receival_accounts, outpoint)
+            || any_marks_spent(&self.dashpay_external_accounts, outpoint)
+    }
+}
+
+fn any_marks_spent<K: Ord>(
+    accounts: &BTreeMap<K, ManagedCoreFundsAccount>,
+    outpoint: &OutPoint,
+) -> bool {
+    for account in accounts.values() {
+        if account.is_outpoint_spent(outpoint) {
+            return true;
+        }
+    }
+    false
 }
 
 fn keys_of<K: Copy, V>(map: &BTreeMap<K, V>) -> Vec<K> {
@@ -142,12 +164,8 @@ fn step_funds_at<K: Ord + Copy, S: AccountStep>(
     key: &K,
     step: S,
 ) -> S {
-    match accounts.remove(key) {
-        Some(mut account) => {
-            let step = step.on_funds(&mut account);
-            accounts.insert(*key, account);
-            step
-        }
+    match accounts.get_mut(key) {
+        Some(account) => step.on_funds(account),
         None => step,
     }
 }
@@ -182,17 +200,13 @@ pub(super) fn receiving_contact(
     index: &ChildIndex,
     involved: &[AddressInfo],
 ) -> Option<DashpayAccountKey> {
-    let mut found = None;
     for (key, account) in accounts {
         let account_type = &account.keys().managed_account_type;
-        let matches = found.is_none()
-            && account_type.is_receiving_contact(index)
-            && account_type.contains_any(involved);
-        if matches {
-            found = Some(*key);
+        if account_type.is_receiving_contact(index) && account_type.contains_any(involved) {
+            return Some(*key);
         }
     }
-    found
+    None
 }
 
 /// The key of the first watch-only contact account with `index` that has one of `involved`.
@@ -201,17 +215,13 @@ pub(super) fn external_contact(
     index: &ChildIndex,
     involved: &[AddressInfo],
 ) -> Option<DashpayAccountKey> {
-    let mut found = None;
     for (key, account) in accounts {
         let account_type = &account.keys().managed_account_type;
-        let matches = found.is_none()
-            && account_type.is_external_contact(index)
-            && account_type.contains_any(involved);
-        if matches {
-            found = Some(*key);
+        if account_type.is_external_contact(index) && account_type.contains_any(involved) {
+            return Some(*key);
         }
     }
-    found
+    None
 }
 
 fn step_keys<K: Ord + Copy, S: AccountStep>(
@@ -229,12 +239,8 @@ fn step_keys_at<K: Ord + Copy, S: AccountStep>(
     key: &K,
     step: S,
 ) -> S {
-    match accounts.remove(key) {
-        Some(mut account) => {
-            let step = step.on_keys(&mut account);
-            accounts.insert(*key, account);
-            step
-        }
+    match accounts.get_mut(key) {
+        Some(account) => step.on_keys(account),
         None => step,
     }
 }
