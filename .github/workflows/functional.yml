@@ -1,0 +1,216 @@
+# functional: Dash Core's Python functional tests against a release rdashd, on the personal fork (DEC-3536).
+#
+# CI-S0's request worker dispatches this file from the default branch for a checked snapshot of a
+# lane's head, as it does suites.yml. It never gates a merge.
+#
+# Core's tests come from the public tag that contrib/node/func-compat/func-compat.py pins. Our changes
+# to them, the passlist and the expected failures are the snapshot's core-tests.patch beside it.
+#
+# `tests` is `passlist`, or test_runner.py names separated by commas. Each shard is a job of its own;
+# the variants of one test stay together. The run fails when a test fails that isn't an expected
+# failure, or passes without starting rdashd, and when an expected failure passes.
+name: functional
+run-name: functional ${{ inputs.snapshot }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      snapshot:
+        description: "wip/ci-s0/<name>-<12-hex> or ci/<12-hex> snapshot branch"
+        required: true
+        type: string
+      source:
+        description: "Full SHA the snapshot was made from (checked against its message)"
+        required: true
+        type: string
+      tests:
+        description: "passlist, or runner names separated by commas"
+        required: true
+        type: string
+      phase:
+        description: "phases.toml phase: its node mask, and whether the tests have a wallet (M6)"
+        required: false
+        type: string
+        default: "M5"
+      shards:
+        description: "Jobs to spread the tests over (1 to 8)"
+        required: false
+        type: string
+        default: "4"
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Plan
+        id: plan
+        shell: python3 {0}
+        env:
+          SNAPSHOT: ${{ inputs.snapshot }}
+          SOURCE: ${{ inputs.source }}
+          TESTS: ${{ inputs.tests }}
+          PHASE: ${{ inputs.phase }}
+          SHARDS: ${{ inputs.shards }}
+        run: |
+          import json, os, re
+          e = os.environ
+          def need(ok, what):
+              if not ok:
+                  raise SystemExit(f"::error::{what}")
+          need(re.fullmatch(r"[0-9a-f]{40}", e["SOURCE"]), "source is not a full SHA")
+          m = re.fullmatch(r"(?:ci/|wip/ci-s0/[a-z0-9][a-z0-9._-]*-)([0-9a-f]{12})", e["SNAPSHOT"])
+          need(m and m[1] == e["SOURCE"][:12], "snapshot is not a snapshot branch of source")
+          need(re.fullmatch(r"M[0-9]", e["PHASE"]), "phase is not M0 to M9")
+          need(re.fullmatch(r"[1-8]", e["SHARDS"]), "shards is not 1 to 8")
+          name = r" *[a-z0-9_]+\.py(?: +--[a-z0-9=_-]+)* *"
+          need(e["TESTS"] == "passlist" or re.fullmatch(f"{name}(?:,{name})*", e["TESTS"]), "tests is neither passlist nor runner names")
+          with open(e["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"matrix={json.dumps({'shard': list(range(int(e['SHARDS'])))})}\n")
+
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: refs/heads/${{ inputs.snapshot }}
+          persist-credentials: false
+
+      - name: Release rdashd and rdash-cli
+        env:
+          SOURCE: ${{ inputs.source }}
+        run: |
+          [[ "$(git log -1 --format=%B)" =~ ^ci\ snapshot\ of\ [A-Za-z0-9._/-]+\ $SOURCE$ ]] || { echo "::error::the snapshot is not source's"; exit 1; }
+          [ -f contrib/node/func-compat/core-tests.patch ] || { echo "::error::this head has no core-tests.patch"; exit 1; }
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal
+          cargo build --locked --release -p rdashd -p rdash-cli
+          mkdir bin && cp target/release/rdashd target/release/rdash-cli bin/
+
+      - name: Keep the binaries for the shards
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bin
+          path: bin/
+          retention-days: 1
+
+  run:
+    name: functional ${{ matrix.shard }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.build.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: refs/heads/${{ inputs.snapshot }}
+          persist-credentials: false
+
+      - name: Download the binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bin
+          path: bin
+
+      - name: Restore the dashd releases
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          key: node-dashd-v1-${{ runner.os }}-newest
+          restore-keys: node-dashd-v1-${{ runner.os }}-
+          path: ~/.rust-dashcore-test
+
+      - name: Core's tag
+        run: |
+          chmod +x bin/rdashd bin/rdash-cli
+          python3 - >> "$GITHUB_ENV" <<'PY'
+          import sys
+          sys.path.insert(0, "contrib/node/func-compat")
+          fc = __import__("func-compat")
+          pin = fc.PINS["v24.0"]
+          print(f"CORE_TAG={pin.tag}\nCORE_BRANCH={pin.branch}")
+          PY
+          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          # interface_zmq.py's module, where func-compat.py keeps its own.
+          python3 -m pip install --quiet --target "$RUNNER_TEMP/func-compat/pylib" pyzmq==26.2.0 dash_hash==1.5.1
+
+      - name: Core's tests with the patch
+        run: |
+          git clone --quiet --depth 1 --branch "$CORE_TAG" https://github.com/dashpay/dash "$RUNNER_TEMP/core"
+          cd "$RUNNER_TEMP/core"
+          git switch --quiet -c "$CORE_BRANCH"
+          git apply --index "$GITHUB_WORKSPACE/contrib/node/func-compat/core-tests.patch"
+          git -c user.name=ci -c user.email=ci@localhost commit --quiet -m "func-compat patch set"
+
+      - name: functional
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTS: ${{ inputs.tests }}
+          PHASE: ${{ inputs.phase }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ inputs.shards }}
+        shell: python3 {0}
+        run: |
+          import json, os, pathlib, subprocess, sys, time
+          sys.path.insert(0, "contrib/node/func-compat")
+          fc = __import__("func-compat")
+          e, tmp = os.environ, pathlib.Path(os.environ["RUNNER_TEMP"])
+          core, out, program = tmp / "core", tmp / "out", tmp / "program"
+          passlist, xfail = fc.read_lists(core, fc.PINS["v24.0"].branch)
+          tests = passlist if e["TESTS"] == "passlist" else [" ".join(t.split()) for t in e["TESTS"].split(",")]
+          stems = sorted({fc.stem(t) for t in tests})
+          mine = set(stems[int(e["SHARD"])::int(e["SHARDS"])])
+          tests = [t for t in tests if fc.stem(t) in mine]
+          if not tests:
+              print("SUITE no test for this shard")
+              sys.exit(0)
+          # The ratchet looks an owner up in BACKLOG.md, which no snapshot has: the local run checks that.
+          program.mkdir()
+          (program / "PLAN.md").write_text("")
+          (program / "BACKLOG.md").write_text("".join(f"| {i} |\n" for _, owner in xfail.values() for i in fc.owner_ids(owner)))
+          t0 = time.time()
+          rc = subprocess.run([sys.executable, "contrib/node/func-compat/func-compat.py", "run", "--core", core, "--pin", "v24.0",
+                               "--phase", e["PHASE"], "--rdashd", "bin/rdashd", "--rdash-cli", "bin/rdash-cli", "--jobs", "4",
+                               "--program", program, "--out", out, *tests]).returncode
+          matrix = out / "matrix-v24.0.json"
+          status, starts = {}, {}
+          if matrix.exists():
+              m = json.loads(matrix.read_text())
+              status, starts = m["status"], m["rdashd_starts"]
+          else:
+              print(f"::error::the runner wrote no result (exit {rc})")
+          bad = [f"{n}: {s}" for n, s in sorted(status.items()) if s in ("fail", "expected-fail", "skip")]
+          bad += [f"{n}: passed without starting rdashd" for n, s in sorted(status.items()) if s == "pass" and not starts.get(n)]
+          bad += [f"{n}: on the expected failures, but passed" for n, s in sorted(status.items()) if s == "pass" and n in xfail]
+          count = {s: list(status.values()).count(s) for s in fc.STATUSES}
+          print(f"SUITE rc={rc} passed={count['pass']} failed={count['fail']} expected-fail={count['expected-fail']} "
+                f"skipped={count['skip']} wall_s={time.time() - t0:.0f} phase={e['PHASE']}")
+          for line in bad:
+              print("SUITE", line)
+          if count["fail"] or any(s == "pass" and not starts.get(n) for n, s in status.items()):
+              rc = rc or 1
+          sys.exit(rc)
+
+      - name: Upload the runner's log
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: functional-${{ matrix.shard }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 7
+          if-no-files-found: ignore
