@@ -16,7 +16,7 @@ use crate::account::BLSAccount;
 use crate::account::EdDSAAccount;
 use crate::account::TransactionRecord;
 use crate::error::Error;
-use crate::managed_account::address_pool::{self, AddressInfo};
+use crate::managed_account::address_pool;
 use crate::managed_account::managed_account_trait::ManagedAccountTrait;
 use crate::managed_account::managed_account_type::ManagedAccountType;
 use crate::managed_account::managed_core_keys_account::ManagedCoreKeysAccount;
@@ -24,6 +24,7 @@ use crate::managed_account::reservation::{ReservationSet, ReservationToken};
 #[cfg(not(feature = "keep-finalized-transactions"))]
 use crate::managed_account::transaction_record::TransactionDirection;
 use crate::managed_account::transaction_record::{InputDetail, OutputDetail};
+use crate::transaction_checking::account_checker::address_set;
 use crate::transaction_checking::transaction_router::TransactionType;
 use crate::transaction_checking::{AccountMatch, TransactionContext};
 use crate::utxo::Utxo;
@@ -734,12 +735,12 @@ impl ManagedCoreFundsAccount {
     ) -> (BTreeSet<Txid>, BTreeSet<Txid>) {
         let mut locked = BTreeSet::new();
         let mut others = BTreeSet::new();
-        for (txid, record) in &self.keys.transactions {
+        for record in self.keys.transactions.values() {
             if record.context.is_above(height) {
-                if instant_locked.contains(txid) {
-                    locked.insert(*txid);
+                if instant_locked.contains(&record.txid) {
+                    locked.insert(record.txid);
                 } else {
-                    others.insert(*txid);
+                    others.insert(record.txid);
                 }
             }
         }
@@ -994,7 +995,7 @@ impl ManagedCoreFundsAccount {
         // Already finalized via a chainlock: no context update and no
         // refresh of the coins it already credited. Only outputs paying
         // addresses derived since it was recorded are taken in.
-        if self.keys.transaction_is_finalized(&txid) {
+        if self.keys.is_finalized(&txid) {
             return self.adopt_finalized_outputs(
                 tx,
                 account_match,
@@ -1005,7 +1006,7 @@ impl ManagedCoreFundsAccount {
             );
         }
 
-        if !self.keys.has_transaction(&txid) {
+        if !self.keys.knows_transaction(&txid) {
             // Genuinely new sighting — delegate to record_transaction
             // (which handles finalize-on-record itself).
             let record = self.record_transaction(
@@ -1020,41 +1021,7 @@ impl ManagedCoreFundsAccount {
             return Some(record);
         }
 
-        let mut changed = false;
-        let network = self.keys.network;
-        if let Some(tx_record) = self.keys.transactions.get_mut(&txid) {
-            debug_assert_eq!(
-                tx_record.transaction_type,
-                transaction_type,
-                "transaction_type changed between recordings for {}",
-                tx.txid()
-            );
-            if tx_record.context != context {
-                let was_confirmed = tx_record.context.confirmed();
-                tx_record.update_context(context.clone());
-                // Confirm-time upgrades within the confirmed state (e.g.
-                // InBlock → InChainLockedBlock) are not signaled here.
-                // Chainlock-driven promotions go through the dedicated
-                // `apply_chain_lock` path which emits a single batched
-                // ChainLockProcessed event.
-                changed = !was_confirmed;
-            }
-            // A re-applied transaction can own outputs its first recording
-            // could not see: their addresses were derived since, by a later
-            // transaction's gap-window extension whose filter rescan
-            // re-delivers this block. `update_utxos` below
-            // credits them, so the record must own them too
-            // (dashpay/rust-dashcore#714).
-            changed |= adopt_owned_outputs(tx_record, account_match, network);
-        }
-
-        // Capture the (possibly updated) record before any pruning so the
-        // caller can still emit it in an event.
-        let record_after = if changed {
-            self.keys.transactions.get(&txid).cloned()
-        } else {
-            None
-        };
+        let record_after = self.update_record(&txid, account_match, &context, transaction_type);
 
         // The chainlock is the trigger for dropping the full record under
         // the default feature configuration; an IS-lock alone is *not*
@@ -1076,6 +1043,45 @@ impl ManagedCoreFundsAccount {
             self.keys.drop_finalized_transaction(&txid);
         }
         record_after
+    }
+
+    /// Brings the record of `txid` to `context` and to the outputs `account_match` finds, and
+    /// returns a copy when the caller should surface it.
+    fn update_record(
+        &mut self,
+        txid: &Txid,
+        account_match: &AccountMatch,
+        context: &TransactionContext,
+        transaction_type: TransactionType,
+    ) -> Option<TransactionRecord> {
+        let network = self.keys.network;
+        let mut record = self.keys.transactions.remove(txid)?;
+        check_same_type(&record, transaction_type);
+        let mut changed = false;
+        if record.context != *context {
+            // Confirm-time upgrades within the confirmed state (e.g.
+            // InBlock → InChainLockedBlock) are not signaled here.
+            // Chainlock-driven promotions go through the dedicated
+            // `apply_chain_lock` path which emits a single batched
+            // ChainLockProcessed event.
+            changed = !record.context.confirmed();
+            record.context = context.clone();
+        }
+        // A re-applied transaction can own outputs its first recording
+        // could not see: their addresses were derived since, by a later
+        // transaction's gap-window extension whose filter rescan
+        // re-delivers this block. `update_utxos`
+        // credits them, so the record must own them too
+        // (dashpay/rust-dashcore#714).
+        let adopted = adopt_owned_outputs(&mut record, account_match, network);
+        // Captured before any pruning so the caller can still emit it in an event.
+        let surfaced = if changed || adopted {
+            Some(record.clone())
+        } else {
+            None
+        };
+        self.keys.transactions.insert(*txid, record);
+        surfaced
     }
 
     /// Credit the outputs of the finalized `tx` that pay addresses derived
@@ -1108,117 +1114,143 @@ impl ManagedCoreFundsAccount {
             self.utxos.remove(&input.previous_output);
         }
 
-        let owned = TransactionRecord::owned_indices;
-        let mut record = None;
-        let mut new_outputs = None;
-        if let Some(held) = self.keys.transactions.get_mut(&txid) {
-            let before = owned(&held.output_details);
-            if adopt_owned_outputs(held, account_match, network) {
-                record = Some(held.clone());
-            }
-            new_outputs = Some(&owned(&held.output_details) - &before);
-        }
-        #[cfg(not(feature = "keep-finalized-transactions"))]
-        if let Some(summary) = self.keys.finalized_summary_mut(&txid) {
-            let input_details = summary.input_details.to_vec();
-            let output_details = TransactionRecord::output_details_for(
-                tx,
-                network,
-                !input_details.is_empty(),
-                account_match.output_role_lookup(),
-            );
-            let now = owned(&output_details);
-            let adopted: BTreeSet<u32> = now
-                .iter()
-                .filter(|index| !summary.owned_outputs.contains(index))
-                .copied()
-                .collect();
-            if !adopted.is_empty() {
-                summary.owned_outputs = now.into_iter().collect();
-                // A block delivery below another wallet's ChainLock comes
-                // as `InBlock`, but this transaction is chainlocked.
-                let context = context.block_info().map_or_else(
-                    || context.clone(),
-                    |info| TransactionContext::InChainLockedBlock(*info),
-                );
-                let mut rebuilt = TransactionRecord::new(
-                    tx.clone(),
-                    self.keys.managed_account_type().to_account_type(),
-                    context,
-                    transaction_type,
-                    TransactionDirection::Incoming,
-                    input_details,
-                    output_details,
-                    0,
-                );
-                rebuilt.recompute_net_and_direction();
-                record = Some(rebuilt);
-            }
-            new_outputs = Some(adopted);
-        }
-        #[cfg(feature = "keep-finalized-transactions")]
-        let _ = transaction_type;
-
+        let (record, new_outputs) = if self.keys.transactions.contains_key(&txid) {
+            self.correct_kept_record(&txid, account_match, network)
+        } else {
+            self.correct_pruned_record(tx, &txid, account_match, context, transaction_type)
+        };
         let owned_outputs = TransactionRecord::output_details_for(
             tx,
             network,
             false,
-            account_match.output_role_lookup(),
+            &account_match.owned_addresses(),
         );
-        let new_outputs = new_outputs.unwrap_or_else(|| {
-            let unused: HashSet<Address> = account_match
-                .account_type_match
-                .all_involved_addresses()
-                .into_iter()
-                .filter(|info| !info.is_used())
-                .map(|info| info.address)
-                .collect();
-            owned_outputs
-                .iter()
-                .filter(|d| d.address.as_ref().is_some_and(|address| unused.contains(address)))
-                .map(|d| d.index)
-                .collect()
-        });
-        self.take_in_mined_outputs(
-            tx,
-            context,
-            owned_outputs.iter().filter(|d| new_outputs.contains(&d.index)),
-            observed_spent,
-            spent_claims,
-        );
+        let new_outputs = match new_outputs {
+            Some(indices) => with_indices(&owned_outputs, &indices),
+            None => with_addresses(&owned_outputs, &unused_addresses(account_match)),
+        };
+        self.take_in_mined_outputs(tx, context, &new_outputs, observed_spent, spent_claims);
         record
+    }
+
+    /// Gives the kept record of `txid` the outputs `account_match` finds. Returns it when that
+    /// changed it, and the outputs it did not own before.
+    fn correct_kept_record(
+        &mut self,
+        txid: &Txid,
+        account_match: &AccountMatch,
+        network: Network,
+    ) -> (Option<TransactionRecord>, Option<BTreeSet<u32>>) {
+        let Some(mut held) = self.keys.transactions.remove(txid) else {
+            return (None, None);
+        };
+        let before = TransactionRecord::owned_indices(&held.output_details);
+        let changed = adopt_owned_outputs(&mut held, account_match, network);
+        let now = TransactionRecord::owned_indices(&held.output_details);
+        let surfaced = if changed {
+            Some(held.clone())
+        } else {
+            None
+        };
+        self.keys.transactions.insert(*txid, held);
+        (surfaced, Some(indices_not_in(&now, &before)))
+    }
+
+    /// Rebuilds the pruned record of `tx` from its summary when the account owns more of its
+    /// outputs now. Returns it, and the outputs the summary does not own.
+    #[cfg(not(feature = "keep-finalized-transactions"))]
+    fn correct_pruned_record(
+        &mut self,
+        tx: &Transaction,
+        txid: &Txid,
+        account_match: &AccountMatch,
+        context: &TransactionContext,
+        transaction_type: TransactionType,
+    ) -> (Option<TransactionRecord>, Option<BTreeSet<u32>>) {
+        let Some(summary) = self.keys.take_summary(txid) else {
+            return (None, None);
+        };
+        let output_details = TransactionRecord::output_details_for(
+            tx,
+            self.keys.network,
+            !summary.input_details.is_empty(),
+            &account_match.owned_addresses(),
+        );
+        let now = TransactionRecord::owned_indices(&output_details);
+        let adopted = indices_not_in(&now, &summary.owned_set());
+        if adopted.is_empty() {
+            self.keys.put_summary(*txid, summary);
+            return (None, Some(adopted));
+        }
+        let input_details = summary.input_details.to_vec();
+        self.keys.put_summary(*txid, summary.owning(&now));
+        // A block delivery below another wallet's ChainLock comes
+        // as `InBlock`, but this transaction is chainlocked.
+        let mut rebuilt = TransactionRecord::new(
+            tx.clone(),
+            self.keys.managed_account_type.to_account_type(),
+            context.chain_locked(),
+            transaction_type,
+            TransactionDirection::Incoming,
+            input_details,
+            output_details,
+            0,
+        );
+        rebuilt.recompute_net_and_direction();
+        (Some(rebuilt), Some(adopted))
+    }
+
+    /// Finalized records are never pruned with the feature on.
+    #[cfg(feature = "keep-finalized-transactions")]
+    fn correct_pruned_record(
+        &mut self,
+        _tx: &Transaction,
+        _txid: &Txid,
+        _account_match: &AccountMatch,
+        _context: &TransactionContext,
+        _transaction_type: TransactionType,
+    ) -> (Option<TransactionRecord>, Option<BTreeSet<u32>>) {
+        (None, None)
     }
 
     /// Take in the coins of the mined `tx`'s `outputs`, owned outputs not
     /// yet in `utxos`. A coin a recorded
     /// transaction already spends is held under that spend while it is
     /// unsettled, so a fork dropping the spend gives it back.
-    pub(crate) fn take_in_mined_outputs<'a>(
+    pub(crate) fn take_in_mined_outputs(
         &mut self,
         tx: &Transaction,
         context: &TransactionContext,
-        outputs: impl IntoIterator<Item = &'a OutputDetail>,
+        outputs: &[OutputDetail],
         observed_spent: &BTreeMap<OutPoint, CoreBlockHeight>,
         spent_claims: &BTreeMap<OutPoint, Option<Txid>>,
     ) {
         let txid = tx.txid();
         let height = context.height_or_zero();
+        let is_coinbase = tx.is_coin_base();
         for detail in outputs {
-            let Some(address) = detail.address.clone() else {
-                continue;
+            let outpoint = OutPoint {
+                txid,
+                vout: detail.index,
             };
-            let outpoint = OutPoint::new(txid, detail.index);
-            if self.utxos.contains_key(&outpoint) {
-                continue;
+            if let Some(address) = detail.address.clone() {
+                if !self.utxos.contains_key(&outpoint) {
+                    let output = tx.output[detail.index as usize].clone();
+                    let coin = Utxo::new(outpoint, output, address, height, is_coinbase);
+                    let mined = CreditContext {
+                        confirmed: true,
+                        instant_locked: false,
+                        trusted: false,
+                    };
+                    self.take_in_output(
+                        coin,
+                        Vec::new(),
+                        observed_spent,
+                        Some(spent_claims),
+                        Some(mined),
+                    );
+                }
             }
-            let output = tx.output[detail.index as usize].clone();
-            let utxo = Utxo::new(outpoint, output, address, height, tx.is_coin_base());
-            let mined = CreditContext {
-                confirmed: true,
-                instant_locked: false,
-                trusted: false,
-            };
-            self.take_in_output(utxo, Vec::new(), observed_spent, Some(spent_claims), Some(mined));
         }
     }
 
@@ -1253,23 +1285,7 @@ impl ManagedCoreFundsAccount {
 
         // Input details must be built before `update_utxos` removes spent UTXOs
         // and drops the `spent_before_funded` or `claim_guarded_outputs` entry for that outpoint.
-        let mut input_details = Vec::new();
-        if !tx.is_coin_base() {
-            for (idx, input) in tx.input.iter().enumerate() {
-                if let Some(utxo) = self
-                    .utxos
-                    .get(&input.previous_output)
-                    .or_else(|| self.spent_before_funded.get(&input.previous_output))
-                    .or_else(|| self.claim_guarded_outputs.get(&input.previous_output))
-                {
-                    input_details.push(InputDetail {
-                        index: idx as u32,
-                        value: utxo.txout.value,
-                        address: utxo.address.clone(),
-                    });
-                }
-            }
-        }
+        let input_details = self.input_details_of(tx);
 
         // Marks a transaction that spends our coins. `input_details` (built
         // above) and `account_match.sent` (built in `check_transaction_for_match`)
@@ -1286,7 +1302,7 @@ impl ManagedCoreFundsAccount {
             tx,
             self.keys.network,
             has_inputs,
-            account_match.output_role_lookup(),
+            &account_match.owned_addresses(),
         );
 
         let direction =
@@ -1327,6 +1343,51 @@ impl ManagedCoreFundsAccount {
         }
 
         record
+    }
+
+    /// The inputs of `tx` that spend a coin this account holds or keeps aside.
+    fn input_details_of(&self, tx: &Transaction) -> Vec<InputDetail> {
+        let mut input_details = Vec::new();
+        if tx.is_coin_base() {
+            return input_details;
+        }
+        let mut index = 0;
+        while index < tx.input.len() {
+            let coin = self.coin_or_kept_aside(&tx.input[index].previous_output).cloned();
+            if let Some(coin) = coin {
+                input_details.push(InputDetail {
+                    index: index as u32,
+                    value: coin.txout.value,
+                    address: coin.address,
+                });
+            }
+            index += 1;
+        }
+        input_details
+    }
+
+    /// The coin at `outpoint`, or the one kept aside because its spend came first or a claim
+    /// guards it.
+    pub(crate) fn coin_or_kept_aside(&self, outpoint: &OutPoint) -> Option<&Utxo> {
+        match self.utxos.get(outpoint) {
+            Some(coin) => Some(coin),
+            None => match self.spent_before_funded.get(outpoint) {
+                Some(coin) => Some(coin),
+                None => self.claim_guarded_outputs.get(outpoint),
+            },
+        }
+    }
+
+    /// The coin at `outpoint` that `txid` spends or would spend, from anywhere the account keeps
+    /// coins.
+    pub(crate) fn coin_spent_by(&self, txid: &Txid, outpoint: &OutPoint) -> Option<&Utxo> {
+        match self.coin_or_kept_aside(outpoint) {
+            Some(coin) => Some(coin),
+            None => match self.unsettled_spends.get(txid) {
+                Some(spent) => coin_at(spent, outpoint),
+                None => None,
+            },
+        }
     }
 
     /// Mark all UTXOs belonging to a transaction as InstantSend-locked.
@@ -1641,12 +1702,65 @@ fn spends_any_of(inputs: &[TxIn], spent: &BTreeMap<OutPoint, CoreBlockHeight>) -
     index < inputs.len()
 }
 
-fn address_set(infos: &[AddressInfo]) -> BTreeSet<Address> {
-    let mut addresses = BTreeSet::new();
-    for info in infos {
-        addresses.insert(info.address.clone());
+/// The addresses `account_match` involves that were never used.
+fn unused_addresses(account_match: &AccountMatch) -> BTreeSet<Address> {
+    let mut unused = BTreeSet::new();
+    for info in &account_match.account_type_match.all_involved_addresses() {
+        if !info.is_used() {
+            unused.insert(info.address.clone());
+        }
     }
-    addresses
+    unused
+}
+
+fn with_addresses(outputs: &[OutputDetail], addresses: &BTreeSet<Address>) -> Vec<OutputDetail> {
+    let mut kept = Vec::new();
+    for detail in outputs {
+        let wanted = match &detail.address {
+            Some(address) => addresses.contains(address),
+            None => false,
+        };
+        if wanted {
+            kept.push(detail.clone());
+        }
+    }
+    kept
+}
+
+fn with_indices(outputs: &[OutputDetail], indices: &BTreeSet<u32>) -> Vec<OutputDetail> {
+    let mut kept = Vec::new();
+    for detail in outputs {
+        if indices.contains(&detail.index) {
+            kept.push(detail.clone());
+        }
+    }
+    kept
+}
+
+fn indices_not_in(indices: &BTreeSet<u32>, excluded: &BTreeSet<u32>) -> BTreeSet<u32> {
+    let mut kept = BTreeSet::new();
+    for index in indices {
+        if !excluded.contains(index) {
+            kept.insert(*index);
+        }
+    }
+    kept
+}
+
+fn coin_at<'a>(coins: &'a [Utxo], outpoint: &OutPoint) -> Option<&'a Utxo> {
+    let mut index = 0;
+    while index < coins.len() && coins[index].outpoint != *outpoint {
+        index += 1;
+    }
+    coins.get(index)
+}
+
+fn check_same_type(record: &TransactionRecord, transaction_type: TransactionType) {
+    debug_assert_eq!(
+        record.transaction_type, transaction_type,
+        "transaction_type changed between recordings for {}",
+        record.txid
+    );
 }
 
 fn log_skipped_output(outpoint: &OutPoint, reason: &str) {
@@ -1827,7 +1941,7 @@ fn adopt_owned_outputs(
         &record.transaction,
         network,
         !record.input_details.is_empty(),
-        account_match.output_role_lookup(),
+        &account_match.owned_addresses(),
     );
     let adopted = record.replace_output_details(output_details);
     if adopted {

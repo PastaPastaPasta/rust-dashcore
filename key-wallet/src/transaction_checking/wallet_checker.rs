@@ -94,12 +94,15 @@ impl ManagedWalletInfo {
                         // re-delivery finds the same roles.
                         let account_match =
                             funds.check_transaction_for_match(&record.transaction, None);
-                        let lookup = account_match.as_ref().map(AccountMatch::output_role_lookup);
+                        let owned = account_match
+                            .as_ref()
+                            .map(AccountMatch::owned_addresses)
+                            .unwrap_or_default();
                         let outputs = TransactionRecord::output_details_for(
                             &record.transaction,
                             self.network,
                             true,
-                            |address| lookup.as_ref().and_then(|role_of| role_of(address)),
+                            &owned,
                         );
                         Some((record.txid, index as u32, outputs))
                     })
@@ -130,11 +133,15 @@ impl ManagedWalletInfo {
                     if record.context.confirmed() {
                         let adopted_indices =
                             &TransactionRecord::owned_indices(&record.output_details) - &before;
-                        let adopted = outputs.iter().filter(|d| adopted_indices.contains(&d.index));
+                        let adopted: Vec<_> = outputs
+                            .iter()
+                            .filter(|d| adopted_indices.contains(&d.index))
+                            .cloned()
+                            .collect();
                         funds.take_in_mined_outputs(
                             &record.transaction,
                             &record.context,
-                            adopted,
+                            &adopted,
                             &self.observed_spent_outpoints,
                             &self.spent_claims,
                         );

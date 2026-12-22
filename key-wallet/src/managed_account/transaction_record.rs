@@ -5,6 +5,7 @@
 
 use crate::account::AccountType;
 use crate::error::Error;
+use crate::transaction_checking::account_checker::OwnedAddresses;
 use crate::transaction_checking::transaction_router::TransactionType;
 use crate::transaction_checking::{BlockInfo, TransactionContext};
 use crate::{Address, Network};
@@ -13,7 +14,7 @@ use core::str::FromStr;
 #[cfg(feature = "serde")]
 use dashcore::address::NetworkUnchecked;
 use dashcore::blockdata::transaction::Transaction;
-use dashcore::Txid;
+use dashcore::{TxOut, Txid};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -110,6 +111,13 @@ pub enum OutputRole {
     Unspendable,
 }
 
+impl OutputRole {
+    /// Whether the output pays the account.
+    pub(crate) fn is_owned(&self) -> bool {
+        matches!(self, OutputRole::Received | OutputRole::Change)
+    }
+}
+
 /// Direction of a transaction from the wallet's perspective
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -142,10 +150,28 @@ pub(crate) struct FinalizedSummary {
 impl FinalizedSummary {
     pub(crate) fn of(record: &TransactionRecord) -> Self {
         Self {
-            owned_outputs: TransactionRecord::owned_indices(&record.output_details)
-                .into_iter()
-                .collect(),
-            input_details: record.input_details.iter().cloned().collect(),
+            owned_outputs: TransactionRecord::owned_list(&record.output_details).into_boxed_slice(),
+            input_details: record.input_details.clone().into_boxed_slice(),
+        }
+    }
+
+    pub(crate) fn owned_set(&self) -> BTreeSet<u32> {
+        let mut owned = BTreeSet::new();
+        for index in &*self.owned_outputs {
+            owned.insert(*index);
+        }
+        owned
+    }
+
+    /// This summary, owning the outputs in `owned`.
+    pub(crate) fn owning(self, owned: &BTreeSet<u32>) -> Self {
+        let mut owned_outputs = Vec::new();
+        for index in owned {
+            owned_outputs.push(*index);
+        }
+        Self {
+            owned_outputs: owned_outputs.into_boxed_slice(),
+            input_details: self.input_details,
         }
     }
 }
@@ -211,13 +237,16 @@ impl TransactionRecord {
 
     /// Derive account-local flow from attributed inputs and owned outputs.
     pub(crate) fn recompute_net_and_direction(&mut self) {
-        let owned: i64 = self
-            .output_details
-            .iter()
-            .filter(|o| matches!(o.role, OutputRole::Received | OutputRole::Change))
-            .map(|o| o.value as i64)
-            .sum();
-        let spent: i64 = self.input_details.iter().map(|i| i.value as i64).sum();
+        let mut owned: i64 = 0;
+        for output in &self.output_details {
+            if output.role.is_owned() {
+                owned += output.value as i64;
+            }
+        }
+        let mut spent: i64 = 0;
+        for input in &self.input_details {
+            spent += input.value as i64;
+        }
         self.net_amount = owned - spent;
         self.direction = Self::direction_for(
             self.transaction_type,
@@ -232,11 +261,13 @@ impl TransactionRecord {
         has_inputs: bool,
         output_details: &[OutputDetail],
     ) -> TransactionDirection {
-        let has_sent = output_details.iter().any(|d| d.role == OutputRole::Sent);
-        let has_our_outputs = output_details
-            .iter()
-            .any(|d| matches!(d.role, OutputRole::Received | OutputRole::Change));
-        if transaction_type == TransactionType::CoinJoin {
+        let mut has_sent = false;
+        let mut has_our_outputs = false;
+        for detail in output_details {
+            has_sent = has_sent || matches!(detail.role, OutputRole::Sent);
+            has_our_outputs = has_our_outputs || detail.role.is_owned();
+        }
+        if matches!(transaction_type, TransactionType::CoinJoin) {
             TransactionDirection::CoinJoin
         } else if !has_sent && has_inputs && has_our_outputs {
             TransactionDirection::Internal
@@ -247,56 +278,60 @@ impl TransactionRecord {
         }
     }
 
-    /// Every output's role for one account. `owned` names the role of an
-    /// output paying one of the account's addresses. `has_inputs` says
+    /// Every output's role for one account. `owned` holds the account's
+    /// addresses the transaction involves. `has_inputs` says
     /// whether the transaction spends the account's coins, which makes every
     /// other output a payment out. Outputs that are neither are left out.
     pub(crate) fn output_details_for(
         transaction: &Transaction,
         network: Network,
         has_inputs: bool,
-        owned: impl Fn(&Address) -> Option<OutputRole>,
+        owned: &OwnedAddresses,
     ) -> Vec<OutputDetail> {
         let mut output_details = Vec::new();
-        for (index, output) in transaction.output.iter().enumerate() {
-            let address = Address::from_script(&output.script_pubkey, network).ok();
-            let role = match &address {
-                Some(address) => match owned(address) {
-                    Some(role) => role,
-                    None if has_inputs => OutputRole::Sent,
-                    None => continue,
-                },
-                None if output.script_pubkey.is_provably_unspendable() => OutputRole::Unspendable,
-                None if has_inputs => OutputRole::Sent,
-                None => continue,
-            };
-            output_details.push(OutputDetail {
-                index: index as u32,
-                role,
-                address,
-                value: output.value,
-            });
+        let mut index = 0;
+        while index < transaction.output.len() {
+            let output = &transaction.output[index];
+            let address = output_address(output, network);
+            if let Some(role) = output_role(output, &address, has_inputs, owned) {
+                output_details.push(OutputDetail {
+                    index: index as u32,
+                    role,
+                    address,
+                    value: output.value,
+                });
+            }
+            index += 1;
         }
         output_details
     }
 
     /// Indices of the outputs among `output_details` that pay the account.
     pub(crate) fn owned_indices(output_details: &[OutputDetail]) -> BTreeSet<u32> {
-        output_details
-            .iter()
-            .filter(|d| matches!(d.role, OutputRole::Received | OutputRole::Change))
-            .map(|d| d.index)
-            .collect()
+        let mut owned = BTreeSet::new();
+        for detail in output_details {
+            if detail.role.is_owned() {
+                owned.insert(detail.index);
+            }
+        }
+        owned
+    }
+
+    /// [`Self::owned_indices`] as an ascending list.
+    #[cfg(not(feature = "keep-finalized-transactions"))]
+    fn owned_list(output_details: &[OutputDetail]) -> Vec<u32> {
+        let mut owned = Vec::new();
+        for index in &Self::owned_indices(output_details) {
+            owned.push(*index);
+        }
+        owned
     }
 
     /// Take `output_details`, built by [`Self::output_details_for`], as this
     /// record's outputs and return whether any role changed. The net amount
     /// and direction are left to the caller.
     pub(crate) fn replace_output_details(&mut self, output_details: Vec<OutputDetail>) -> bool {
-        let roles = |details: &[OutputDetail]| -> Vec<(u32, OutputRole)> {
-            details.iter().map(|d| (d.index, d.role)).collect()
-        };
-        if roles(&self.output_details) == roles(&output_details) {
+        if same_roles(&self.output_details, &output_details) {
             return false;
         }
         self.output_details = output_details;
@@ -369,6 +404,48 @@ impl TransactionRecord {
     pub fn amount(&self) -> u64 {
         self.net_amount.unsigned_abs()
     }
+}
+
+/// The address `output` pays, `None` for a script without one.
+fn output_address(output: &TxOut, network: Network) -> Option<Address> {
+    Address::from_script(&output.script_pubkey, network).ok()
+}
+
+/// The role of `output`, `None` when it does not concern the account.
+fn output_role(
+    output: &TxOut,
+    address: &Option<Address>,
+    has_inputs: bool,
+    owned: &OwnedAddresses,
+) -> Option<OutputRole> {
+    let other = if has_inputs {
+        Some(OutputRole::Sent)
+    } else {
+        None
+    };
+    match address {
+        Some(address) => match owned.role_of(address) {
+            Some(role) => Some(role),
+            None => other,
+        },
+        None if output.script_pubkey.is_provably_unspendable() => Some(OutputRole::Unspendable),
+        None => other,
+    }
+}
+
+/// Whether both lists give the same outputs the same roles.
+fn same_roles(before: &[OutputDetail], after: &[OutputDetail]) -> bool {
+    if before.len() != after.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < before.len()
+        && before[index].index == after[index].index
+        && before[index].role == after[index].role
+    {
+        index += 1;
+    }
+    index == before.len()
 }
 
 #[cfg(test)]

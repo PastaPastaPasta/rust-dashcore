@@ -116,6 +116,14 @@ impl TransactionContext {
         self.height_or(0)
     }
 
+    /// This context with its block made final. Unchanged outside a block.
+    pub(crate) fn chain_locked(&self) -> Self {
+        match self {
+            TransactionContext::InBlock(info) => TransactionContext::InChainLockedBlock(*info),
+            other => other.clone(),
+        }
+    }
+
     /// Whether the block is above `height`. False outside a block.
     pub(crate) fn is_above(&self, height: CoreBlockHeight) -> bool {
         self.confirmed() && self.height_or_zero() > height

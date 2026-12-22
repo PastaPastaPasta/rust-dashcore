@@ -21,7 +21,7 @@ use crate::managed_account::transaction_record::FinalizedSummary;
 use crate::managed_account::transaction_record::TransactionDirection;
 use crate::transaction_checking::account_checker::AccountMatch;
 use crate::transaction_checking::transaction_router::TransactionType;
-use crate::transaction_checking::{BlockInfo, TransactionContext};
+use crate::transaction_checking::TransactionContext;
 use crate::Network;
 use dashcore::prelude::CoreBlockHeight;
 use dashcore::{Transaction, Txid};
@@ -45,9 +45,9 @@ use std::collections::{HashMap, HashSet};
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ManagedCoreKeysAccount {
     /// Account type with embedded address pools and index
-    pub(super) managed_account_type: ManagedAccountType,
+    pub(crate) managed_account_type: ManagedAccountType,
     /// Network this account belongs to
-    pub(super) network: Network,
+    pub(crate) network: Network,
     /// Transaction history for this account.
     ///
     /// With the `keep-finalized-transactions` Cargo feature ON, every
@@ -147,10 +147,15 @@ impl ManagedCoreKeysAccount {
         )
     }
 
-    /// The summary kept for the pruned record of `txid`.
+    /// Takes out the summary kept for the pruned record of `txid`.
     #[cfg(not(feature = "keep-finalized-transactions"))]
-    pub(crate) fn finalized_summary_mut(&mut self, txid: &Txid) -> Option<&mut FinalizedSummary> {
-        self.finalized_summaries.get_mut(txid)
+    pub(super) fn take_summary(&mut self, txid: &Txid) -> Option<FinalizedSummary> {
+        self.finalized_summaries.remove(txid)
+    }
+
+    #[cfg(not(feature = "keep-finalized-transactions"))]
+    pub(super) fn put_summary(&mut self, txid: Txid, summary: FinalizedSummary) {
+        self.finalized_summaries.insert(txid, summary);
     }
 
     /// Whether `txid` is finalized with neither its record nor a summary of it.
@@ -185,8 +190,9 @@ impl ManagedCoreKeysAccount {
             return false;
         }
 
-        self.transactions.get(txid).is_some_and(|record| {
-            matches!(
+        match self.transactions.get(txid) {
+            None => false,
+            Some(record) => matches!(
                 record.transaction.special_transaction_payload,
                 Some(
                     TransactionPayload::ProviderRegistrationPayloadType(_)
@@ -194,8 +200,8 @@ impl ManagedCoreKeysAccount {
                         | TransactionPayload::ProviderUpdateRegistrarPayloadType(_)
                         | TransactionPayload::ProviderUpdateRevocationPayloadType(_)
                 )
-            )
-        })
+            ),
+        }
     }
 
     /// Promote any `InBlock` records at height `<= cl_height` to
@@ -213,22 +219,11 @@ impl ManagedCoreKeysAccount {
     /// context are intentionally skipped, since chainlock-driven
     /// promotion only applies to records that have already been mined.
     pub(crate) fn apply_chain_lock(&mut self, cl_height: CoreBlockHeight) -> Vec<Txid> {
-        let candidates: Vec<(Txid, BlockInfo)> = self
-            .transactions
-            .iter()
-            .filter_map(|(txid, record)| match &record.context {
-                TransactionContext::InBlock(info) if info.height() <= cl_height => {
-                    Some((*txid, *info))
-                }
-                _ => None,
-            })
-            .collect();
-
-        let mut promoted = Vec::with_capacity(candidates.len());
-        for (txid, info) in candidates {
-            if let Some(record) = self.transactions.get_mut(&txid) {
-                record.update_context(TransactionContext::InChainLockedBlock(info));
-                promoted.push(txid);
+        let promoted = self.mined_up_to(cl_height);
+        for txid in &promoted {
+            if let Some(mut record) = self.transactions.remove(txid) {
+                record.context = record.context.chain_locked();
+                self.transactions.insert(*txid, record);
             }
         }
 
@@ -238,6 +233,47 @@ impl ManagedCoreKeysAccount {
         }
 
         promoted
+    }
+
+    /// The records in blocks at or below `height` that no ChainLock made final yet.
+    fn mined_up_to(&self, height: CoreBlockHeight) -> Vec<Txid> {
+        let mut mined = Vec::new();
+        for (txid, record) in &self.transactions {
+            let candidate = record.context.confirmed()
+                && !record.context.is_chain_locked()
+                && !record.context.is_above(height);
+            if candidate {
+                mined.push(*txid);
+            }
+        }
+        mined
+    }
+
+    /// [`ManagedAccountTrait::has_transaction`].
+    #[cfg(feature = "keep-finalized-transactions")]
+    pub(super) fn knows_transaction(&self, txid: &Txid) -> bool {
+        self.transactions.contains_key(txid)
+    }
+
+    /// [`ManagedAccountTrait::has_transaction`].
+    #[cfg(not(feature = "keep-finalized-transactions"))]
+    pub(super) fn knows_transaction(&self, txid: &Txid) -> bool {
+        self.transactions.contains_key(txid) || self.finalized_txids.contains(txid)
+    }
+
+    /// [`ManagedAccountTrait::transaction_is_finalized`].
+    #[cfg(feature = "keep-finalized-transactions")]
+    pub(super) fn is_finalized(&self, txid: &Txid) -> bool {
+        match self.transactions.get(txid) {
+            Some(record) => record.context.is_chain_locked(),
+            None => false,
+        }
+    }
+
+    /// [`ManagedAccountTrait::transaction_is_finalized`].
+    #[cfg(not(feature = "keep-finalized-transactions"))]
+    pub(super) fn is_finalized(&self, txid: &Txid) -> bool {
+        self.finalized_txids.contains(txid)
     }
 
     /// Create a `ManagedCoreKeysAccount` from an [`Account`](super::super::Account).
@@ -425,7 +461,7 @@ impl ManagedAccountTrait for ManagedCoreKeysAccount {
     /// authoritative dedup set.
     #[cfg(feature = "keep-finalized-transactions")]
     fn has_transaction(&self, txid: &Txid) -> bool {
-        self.transactions.contains_key(txid)
+        self.knows_transaction(txid)
     }
 
     /// With the feature OFF (the default), chainlocked records are
@@ -433,7 +469,7 @@ impl ManagedAccountTrait for ManagedCoreKeysAccount {
     /// `finalized_txids`. Both sets need to be consulted.
     #[cfg(not(feature = "keep-finalized-transactions"))]
     fn has_transaction(&self, txid: &Txid) -> bool {
-        self.transactions.contains_key(txid) || self.finalized_txids.contains(txid)
+        self.knows_transaction(txid)
     }
 
     #[cfg(feature = "keep-finalized-transactions")]
@@ -454,7 +490,7 @@ impl ManagedAccountTrait for ManagedCoreKeysAccount {
     /// so we resolve the answer purely off the live record's context.
     #[cfg(feature = "keep-finalized-transactions")]
     fn transaction_is_finalized(&self, txid: &Txid) -> bool {
-        self.transactions.get(txid).is_some_and(|r| r.context.is_chain_locked())
+        self.is_finalized(txid)
     }
 
     /// With the feature OFF, chainlocked records are dropped from
@@ -464,6 +500,6 @@ impl ManagedAccountTrait for ManagedCoreKeysAccount {
     /// `transactions` have their txid added to the set at finalization.
     #[cfg(not(feature = "keep-finalized-transactions"))]
     fn transaction_is_finalized(&self, txid: &Txid) -> bool {
-        self.finalized_txids.contains(txid)
+        self.is_finalized(txid)
     }
 }

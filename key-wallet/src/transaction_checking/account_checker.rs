@@ -4,9 +4,10 @@
 //! specific accounts within a ManagedAccountCollection.
 
 use crate::ChildIndex;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::transaction_router::AccountTypeToCheck;
+use crate::account::account_type::StandardAccountType;
 use crate::account::{AccountType, ManagedAccountCollection, ManagedCoreFundsAccount};
 use crate::managed_account::address_pool::{AddressInfo, AddressPoolType, PublicKeyType};
 use crate::managed_account::managed_account_trait::ManagedAccountTrait;
@@ -14,6 +15,7 @@ use crate::managed_account::managed_account_type::ManagedAccountType;
 use crate::managed_account::transaction_record::{OutputRole, TransactionRecord};
 use crate::Address;
 use dashcore::address::Payload;
+use dashcore::blockdata::transaction::special_transaction::provider_registration::MasternodePayoutShare;
 use dashcore::blockdata::transaction::{OutPoint, Transaction};
 use dashcore::transaction::TransactionPayload;
 use dashcore::ScriptBuf;
@@ -409,32 +411,43 @@ pub struct AccountMatch {
 }
 
 impl AccountMatch {
-    /// The role of an output paying `address` for this account: `Received`
-    /// on a receive address, `Change` on a change address, `None` when the
-    /// address is not one this match found.
-    pub(crate) fn output_role_lookup(&self) -> impl Fn(&Address) -> Option<OutputRole> + '_ {
-        let receive: HashSet<_> = self
-            .account_type_match
-            .involved_receive_addresses()
-            .iter()
-            .map(|info| &info.address)
-            .collect();
-        let change: HashSet<_> = self
-            .account_type_match
-            .involved_change_addresses()
-            .iter()
-            .map(|info| &info.address)
-            .collect();
-        move |address| {
-            if receive.contains(address) {
-                Some(OutputRole::Received)
-            } else if change.contains(address) {
-                Some(OutputRole::Change)
-            } else {
-                None
-            }
+    /// The addresses this match found, by the role of an output paying them.
+    pub(crate) fn owned_addresses(&self) -> OwnedAddresses {
+        OwnedAddresses {
+            receive: address_set(self.account_type_match.involved_receive_addresses()),
+            change: address_set(self.account_type_match.involved_change_addresses()),
         }
     }
+}
+
+/// Addresses of one account that a transaction involves.
+#[derive(Debug, Default)]
+pub(crate) struct OwnedAddresses {
+    receive: BTreeSet<Address>,
+    change: BTreeSet<Address>,
+}
+
+impl OwnedAddresses {
+    /// The role of an output paying `address` for this account: `Received`
+    /// on a receive address, `Change` on a change address, `None` when the
+    /// address is not one of these.
+    pub(crate) fn role_of(&self, address: &Address) -> Option<OutputRole> {
+        if self.receive.contains(address) {
+            Some(OutputRole::Received)
+        } else if self.change.contains(address) {
+            Some(OutputRole::Change)
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) fn address_set(infos: &[AddressInfo]) -> BTreeSet<Address> {
+    let mut addresses = BTreeSet::new();
+    for info in infos {
+        addresses.insert(info.address.clone());
+    }
+    addresses
 }
 
 impl ManagedAccountCollection {
@@ -590,41 +603,83 @@ impl ManagedAccountCollection {
 /// (`script_payout` before version 3, the DIP-0026 `payouts` from version 3), the refund and
 /// reward scripts of a shared collateral's shares, the operator payout of a ProUpServTx and the
 /// reward script of a ProUpShareTx.
-fn provider_payout_scripts(tx: &Transaction) -> Vec<&ScriptBuf> {
-    let mut scripts = Vec::new();
+///
+/// Version 3 leaves `script_payout` empty, and an empty share reward script means the refund
+/// script.
+fn provider_payout_scripts(tx: &Transaction) -> BTreeSet<ScriptBuf> {
+    let mut scripts = BTreeSet::new();
     match &tx.special_transaction_payload {
         Some(TransactionPayload::ProviderRegistrationPayloadType(reg)) => {
-            scripts.push(&reg.script_payout);
-            scripts.extend(reg.payouts.iter().flatten().map(|payout| &payout.script_payout));
-            for share in reg.shared_collateral.iter().flat_map(|shared| &shared.shares) {
-                scripts.push(&share.script_refund);
-                scripts.push(&share.script_reward);
+            scripts.insert(reg.script_payout.clone());
+            add_payouts(&mut scripts, &reg.payouts);
+            if let Some(shared) = &reg.shared_collateral {
+                for share in &shared.shares {
+                    scripts.insert(share.script_refund.clone());
+                    scripts.insert(share.script_reward.clone());
+                }
             }
         }
         Some(TransactionPayload::ProviderUpdateRegistrarPayloadType(update)) => {
-            scripts.push(&update.script_payout);
-            scripts.extend(update.payouts.iter().flatten().map(|payout| &payout.script_payout));
+            scripts.insert(update.script_payout.clone());
+            add_payouts(&mut scripts, &update.payouts);
         }
         Some(TransactionPayload::ProviderUpdateServicePayloadType(update)) => {
-            scripts.push(&update.script_payout);
+            scripts.insert(update.script_payout.clone());
         }
         Some(TransactionPayload::ProviderUpdateSharePayloadType(update)) => {
-            scripts.push(&update.script_reward);
+            scripts.insert(update.script_reward.clone());
         }
         _ => {}
     }
-    // Version 3 leaves `script_payout` empty, and an empty share reward script means the
-    // refund script.
-    scripts.retain(|script| !script.is_empty());
-    scripts.sort();
-    scripts.dedup();
+    scripts.remove(&ScriptBuf::new());
     scripts
+}
+
+fn add_payouts(scripts: &mut BTreeSet<ScriptBuf>, payouts: &Option<Vec<MasternodePayoutShare>>) {
+    if let Some(payouts) = payouts {
+        for payout in payouts {
+            scripts.insert(payout.script_payout.clone());
+        }
+    }
+}
+
+/// Addresses of one account that a transaction involves, by the pool they are in.
+#[derive(Default)]
+struct InvolvedAddresses {
+    receive: Vec<AddressInfo>,
+    change: Vec<AddressInfo>,
+    other: Vec<AddressInfo>,
+}
+
+impl InvolvedAddresses {
+    fn add(&mut self, info: AddressInfo, class: AddressClassification) {
+        match class {
+            AddressClassification::External => self.receive.push(info),
+            AddressClassification::Internal => self.change.push(info),
+            AddressClassification::Other => self.other.push(info),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.receive.is_empty() && self.change.is_empty() && self.other.is_empty()
+    }
+
+    fn all(self) -> Vec<AddressInfo> {
+        let mut all = self.receive;
+        for info in self.change {
+            all.push(info);
+        }
+        for info in self.other {
+            all.push(info);
+        }
+        all
+    }
 }
 
 impl ManagedCoreFundsAccount {
     /// Classify an address within this account
     pub fn classify_address(&self, address: &Address) -> AddressClassification {
-        match self.managed_account_type() {
+        match &self.keys().managed_account_type {
             ManagedAccountType::Standard {
                 external_addresses,
                 internal_addresses,
@@ -650,229 +705,188 @@ impl ManagedCoreFundsAccount {
         }
     }
 
-    /// Check if a script pubkey is a provider payout that belongs to this account
-    fn check_provider_payout(&self, script_pubkey: &ScriptBuf) -> Option<AddressInfo> {
-        // Check if this script pubkey belongs to any address in this account
-        if self.contains_script_pub_key(script_pubkey) {
-            // Try to create an address from the script pubkey and get its info
-            if let Ok(address) = Address::from_script(script_pubkey, self.network()) {
-                return self.get_address_info(&address);
-            }
-        }
-        None
-    }
-
     /// Check a single account for transaction involvement
     pub fn check_transaction_for_match(
         &self,
         tx: &Transaction,
         index: Option<ChildIndex>,
     ) -> Option<AccountMatch> {
-        // Check regular outputs
-        let mut involved_receive_addresses = Vec::new();
-        let mut involved_change_addresses = Vec::new();
-        let mut involved_other_addresses = Vec::new(); // For non-standard accounts
-        let mut received = 0u64;
-        let mut sent = 0u64;
-        let mut provider_payout_involved = false;
+        let mut involved = InvolvedAddresses::default();
+        let pays_provider = self.involve_payouts(&mut involved, tx);
+        let received = self.involve_outputs(&mut involved, tx);
+        let sent = self.involve_inputs(&mut involved, tx);
+        if involved.is_empty() && !pays_provider && sent == 0 {
+            return None;
+        }
+        let account_type_match = self.match_of(involved, index)?;
+        Some(AccountMatch {
+            account_type_match,
+            received,
+            sent,
+        })
+    }
 
-        // Check provider payouts in special transactions
-        for payout_script in provider_payout_scripts(tx) {
-            // Check if the provider payout script belongs to this account
-            if let Some(payout_info) = self.check_provider_payout(payout_script) {
-                provider_payout_involved = true;
-                // Classify the payout address
-                if let Ok(payout_address) = Address::from_script(payout_script, self.network()) {
-                    match self.classify_address(&payout_address) {
-                        AddressClassification::External => {
-                            involved_receive_addresses.push(payout_info);
-                        }
-                        AddressClassification::Internal => {
-                            involved_change_addresses.push(payout_info);
-                        }
-                        AddressClassification::Other => {
-                            involved_other_addresses.push(payout_info);
-                        }
-                    }
-                }
+    fn watches(&self, script_pubkey: &ScriptBuf) -> bool {
+        self.keys().managed_account_type.contains_script_pub_key(script_pubkey)
+    }
+
+    /// Adds `address` when it is in one of the account's pools. Returns whether it is.
+    fn involve(&self, involved: &mut InvolvedAddresses, address: &Address) -> bool {
+        match self.keys().managed_account_type.get_address_info(address) {
+            Some(info) => {
+                involved.add(info, self.classify_address(address));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Adds the address `script_pubkey` pays. Returns whether it is in one of the account's pools.
+    fn involve_script(&self, involved: &mut InvolvedAddresses, script_pubkey: &ScriptBuf) -> bool {
+        match Address::from_script(script_pubkey, self.keys().network) {
+            Ok(address) => self.involve(involved, &address),
+            Err(_) => false,
+        }
+    }
+
+    /// Adds the provider payouts of `tx` that belong to this account. Returns whether any does.
+    fn involve_payouts(&self, involved: &mut InvolvedAddresses, tx: &Transaction) -> bool {
+        let mut found = false;
+        for script in &provider_payout_scripts(tx) {
+            if self.watches(script) {
+                found |= self.involve_script(involved, script);
             }
         }
+        found
+    }
 
-        // Check outputs (received)
+    /// Adds the addresses of the outputs of `tx` that pay this account, and returns their sum.
+    fn involve_outputs(&self, involved: &mut InvolvedAddresses, tx: &Transaction) -> u64 {
+        let mut received = 0;
         for output in &tx.output {
-            if self.contains_script_pub_key(&output.script_pubkey) {
-                if let Ok(address) = Address::from_script(&output.script_pubkey, self.network()) {
-                    // Try to find the address info from the account
-                    if let Some(address_info) = self.get_address_info(&address) {
-                        // Use the new classification method
-                        match self.classify_address(&address) {
-                            AddressClassification::External => {
-                                involved_receive_addresses.push(address_info.clone());
-                            }
-                            AddressClassification::Internal => {
-                                involved_change_addresses.push(address_info.clone());
-                            }
-                            AddressClassification::Other => {
-                                involved_other_addresses.push(address_info.clone());
-                            }
-                        }
-                    }
-                }
+            if self.watches(&output.script_pubkey) {
+                self.involve_script(involved, &output.script_pubkey);
                 received += output.value;
             }
         }
+        received
+    }
 
-        // Check inputs (sent) - rely on tracked UTXOs to determine spends
-        if !tx.is_coin_base() {
-            let spent_by_tx = self.unsettled_spends.get(&tx.txid());
-            for input in &tx.input {
-                if let Some(utxo) = self
-                    .utxos
-                    .get(&input.previous_output)
-                    .or_else(|| self.spent_before_funded.get(&input.previous_output))
-                    .or_else(|| self.claim_guarded_outputs.get(&input.previous_output))
-                    .or_else(|| {
-                        spent_by_tx?.iter().find(|utxo| utxo.outpoint == input.previous_output)
-                    })
-                {
-                    sent = sent.saturating_add(utxo.txout.value);
-
-                    if let Some(address_info) = self.get_address_info(&utxo.address) {
-                        match self.classify_address(&utxo.address) {
-                            AddressClassification::External => {
-                                involved_receive_addresses.push(address_info);
-                            }
-                            AddressClassification::Internal => {
-                                involved_change_addresses.push(address_info);
-                            }
-                            AddressClassification::Other => {
-                                involved_other_addresses.push(address_info);
-                            }
-                        }
-                    }
-                }
+    /// Adds the addresses of the coins `tx` spends, found among the tracked ones, and returns
+    /// their sum.
+    fn involve_inputs(&self, involved: &mut InvolvedAddresses, tx: &Transaction) -> u64 {
+        let mut sent: u64 = 0;
+        if tx.is_coin_base() {
+            return sent;
+        }
+        let txid = tx.txid();
+        for input in &tx.input {
+            if let Some(coin) = self.coin_spent_by(&txid, &input.previous_output).cloned() {
+                sent = sent.saturating_add(coin.txout.value);
+                self.involve(involved, &coin.address);
             }
         }
+        sent
+    }
 
-        // Create the appropriate CoreAccountTypeMatch based on account type
-        let has_addresses = !involved_receive_addresses.is_empty()
-            || !involved_change_addresses.is_empty()
-            || !involved_other_addresses.is_empty()
-            || provider_payout_involved
-            || sent > 0;
-
-        if has_addresses {
-            let account_type_match = match self.managed_account_type() {
-                ManagedAccountType::Standard {
-                    standard_account_type,
-                    ..
-                } => match standard_account_type {
-                    crate::account::account_type::StandardAccountType::BIP44Account => {
-                        CoreAccountTypeMatch::StandardBIP44 {
-                            account_index: index.unwrap_or_default(),
-                            involved_receive_addresses,
-                            involved_change_addresses,
-                        }
-                    }
-                    crate::account::account_type::StandardAccountType::BIP32Account => {
-                        CoreAccountTypeMatch::StandardBIP32 {
-                            account_index: index.unwrap_or_default(),
-                            involved_receive_addresses,
-                            involved_change_addresses,
-                        }
-                    }
+    /// The match for this account's type. `None` for Platform Payment accounts (DIP-17): they
+    /// operate on Dash Platform, not Core chain.
+    fn match_of(
+        &self,
+        involved: InvolvedAddresses,
+        index: Option<ChildIndex>,
+    ) -> Option<CoreAccountTypeMatch> {
+        let account_index = index.unwrap_or_default();
+        let account_type_match = match &self.keys().managed_account_type {
+            ManagedAccountType::Standard {
+                standard_account_type,
+                ..
+            } => match standard_account_type {
+                StandardAccountType::BIP44Account => CoreAccountTypeMatch::StandardBIP44 {
+                    account_index,
+                    involved_receive_addresses: involved.receive,
+                    involved_change_addresses: involved.change,
                 },
-                ManagedAccountType::CoinJoin {
-                    ..
-                } => CoreAccountTypeMatch::CoinJoin {
-                    account_index: index.unwrap_or_default(),
-                    involved_addresses: {
-                        let mut all_addresses = involved_receive_addresses.clone();
-                        all_addresses.extend(involved_change_addresses.clone());
-                        all_addresses.extend(involved_other_addresses.clone());
-                        all_addresses
-                    },
+                StandardAccountType::BIP32Account => CoreAccountTypeMatch::StandardBIP32 {
+                    account_index,
+                    involved_receive_addresses: involved.receive,
+                    involved_change_addresses: involved.change,
                 },
-                ManagedAccountType::IdentityRegistration {
-                    ..
-                } => CoreAccountTypeMatch::IdentityRegistration {
-                    involved_addresses: involved_other_addresses,
-                },
-                ManagedAccountType::IdentityTopUp {
-                    ..
-                } => CoreAccountTypeMatch::IdentityTopUp {
-                    account_index: index.unwrap_or_default(),
-                    involved_addresses: involved_other_addresses,
-                },
-                ManagedAccountType::IdentityTopUpNotBoundToIdentity {
-                    ..
-                } => CoreAccountTypeMatch::IdentityTopUpNotBound {
-                    involved_addresses: involved_other_addresses,
-                },
-                ManagedAccountType::IdentityInvitation {
-                    ..
-                } => CoreAccountTypeMatch::IdentityInvitation {
-                    involved_addresses: involved_other_addresses,
-                },
-                ManagedAccountType::AssetLockAddressTopUp {
-                    ..
-                } => CoreAccountTypeMatch::AssetLockAddressTopUp {
-                    involved_addresses: involved_other_addresses,
-                },
-                ManagedAccountType::AssetLockShieldedAddressTopUp {
-                    ..
-                } => CoreAccountTypeMatch::AssetLockShieldedAddressTopUp {
-                    involved_addresses: involved_other_addresses,
-                },
-                ManagedAccountType::ProviderVotingKeys {
-                    ..
-                } => CoreAccountTypeMatch::ProviderVotingKeys {
-                    involved_addresses: involved_other_addresses,
-                },
-                ManagedAccountType::ProviderOwnerKeys {
-                    ..
-                } => CoreAccountTypeMatch::ProviderOwnerKeys {
-                    involved_addresses: involved_other_addresses,
-                },
-                ManagedAccountType::ProviderOperatorKeys {
-                    ..
-                } => CoreAccountTypeMatch::ProviderOperatorKeys {
-                    involved_addresses: involved_other_addresses,
-                },
-                ManagedAccountType::ProviderPlatformKeys {
-                    ..
-                } => CoreAccountTypeMatch::ProviderPlatformKeys {
-                    involved_addresses: involved_other_addresses,
-                },
-                ManagedAccountType::DashpayReceivingFunds {
-                    ..
-                } => CoreAccountTypeMatch::DashpayReceivingFunds {
-                    account_index: index.unwrap_or_default(),
-                    involved_addresses: involved_other_addresses,
-                },
-                ManagedAccountType::DashpayExternalAccount {
-                    ..
-                } => CoreAccountTypeMatch::DashpayExternalAccount {
-                    account_index: index.unwrap_or_default(),
-                    involved_addresses: involved_other_addresses,
-                },
-                ManagedAccountType::PlatformPayment {
-                    ..
-                } => {
-                    // Platform Payment accounts (DIP-17) operate on Dash Platform, not Core chain.
-                    // They should never be checked for Core chain transactions.
-                    return None;
-                }
-            };
-
-            Some(AccountMatch {
-                account_type_match,
-                received,
-                sent,
-            })
-        } else {
-            None
-        }
+            },
+            ManagedAccountType::CoinJoin {
+                ..
+            } => CoreAccountTypeMatch::CoinJoin {
+                account_index,
+                involved_addresses: involved.all(),
+            },
+            ManagedAccountType::IdentityRegistration {
+                ..
+            } => CoreAccountTypeMatch::IdentityRegistration {
+                involved_addresses: involved.other,
+            },
+            ManagedAccountType::IdentityTopUp {
+                ..
+            } => CoreAccountTypeMatch::IdentityTopUp {
+                account_index,
+                involved_addresses: involved.other,
+            },
+            ManagedAccountType::IdentityTopUpNotBoundToIdentity {
+                ..
+            } => CoreAccountTypeMatch::IdentityTopUpNotBound {
+                involved_addresses: involved.other,
+            },
+            ManagedAccountType::IdentityInvitation {
+                ..
+            } => CoreAccountTypeMatch::IdentityInvitation {
+                involved_addresses: involved.other,
+            },
+            ManagedAccountType::AssetLockAddressTopUp {
+                ..
+            } => CoreAccountTypeMatch::AssetLockAddressTopUp {
+                involved_addresses: involved.other,
+            },
+            ManagedAccountType::AssetLockShieldedAddressTopUp {
+                ..
+            } => CoreAccountTypeMatch::AssetLockShieldedAddressTopUp {
+                involved_addresses: involved.other,
+            },
+            ManagedAccountType::ProviderVotingKeys {
+                ..
+            } => CoreAccountTypeMatch::ProviderVotingKeys {
+                involved_addresses: involved.other,
+            },
+            ManagedAccountType::ProviderOwnerKeys {
+                ..
+            } => CoreAccountTypeMatch::ProviderOwnerKeys {
+                involved_addresses: involved.other,
+            },
+            ManagedAccountType::ProviderOperatorKeys {
+                ..
+            } => CoreAccountTypeMatch::ProviderOperatorKeys {
+                involved_addresses: involved.other,
+            },
+            ManagedAccountType::ProviderPlatformKeys {
+                ..
+            } => CoreAccountTypeMatch::ProviderPlatformKeys {
+                involved_addresses: involved.other,
+            },
+            ManagedAccountType::DashpayReceivingFunds {
+                ..
+            } => CoreAccountTypeMatch::DashpayReceivingFunds {
+                account_index,
+                involved_addresses: involved.other,
+            },
+            ManagedAccountType::DashpayExternalAccount {
+                ..
+            } => CoreAccountTypeMatch::DashpayExternalAccount {
+                account_index,
+                involved_addresses: involved.other,
+            },
+            ManagedAccountType::PlatformPayment {
+                ..
+            } => return None,
+        };
+        Some(account_type_match)
     }
 
     /// Check AssetLock transaction credit_outputs for account involvement
@@ -1139,7 +1153,7 @@ impl crate::managed_account::ManagedCoreKeysAccount {
         let mut provider_payout_involved = false;
 
         // Provider payouts in special transactions
-        for payout_script in provider_payout_scripts(tx) {
+        for payout_script in &provider_payout_scripts(tx) {
             if let Some(payout_info) = self.check_provider_payout(payout_script) {
                 provider_payout_involved = true;
                 if Address::from_script(payout_script, self.network()).is_ok() {
@@ -1560,6 +1574,6 @@ mod tests {
             )),
         };
 
-        assert_eq!(provider_payout_scripts(&tx), vec![&owner, &reward]);
+        assert_eq!(provider_payout_scripts(&tx), BTreeSet::from([owner, reward]));
     }
 }

@@ -803,7 +803,10 @@ impl AddressPool {
 
     /// Get address info by address
     pub fn address_info(&self, address: &Address) -> Option<&AddressInfo> {
-        self.address_index.get(address).and_then(|&index| self.addresses.get(&index))
+        match self.address_index.get(address) {
+            Some(index) => self.addresses.get(index),
+            None => None,
+        }
     }
 
     fn address_info_mut(&mut self, address: &Address) -> Option<&mut AddressInfo> {
