@@ -6,12 +6,12 @@
 //! special-purpose flows (identity registration, asset locks, masternode provider
 //! keys) rather than to hold and spend Dash directly.
 
-use crate::account::AccountType;
 #[cfg(feature = "bls")]
 use crate::account::BLSAccount;
 #[cfg(feature = "eddsa")]
 use crate::account::EdDSAAccount;
 use crate::account::TransactionRecord;
+use crate::account::{Account, AccountType};
 use crate::error::Result;
 use crate::managed_account::address_pool;
 use crate::managed_account::managed_account_trait::ManagedAccountTrait;
@@ -32,6 +32,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(feature = "keep-finalized-transactions"))]
 use std::collections::{HashMap, HashSet};
+
+/// The account's extended public key, if it can derive the addresses. It cannot derive the hardened
+/// pool of `ProviderPlatformKeys`.
+fn derivable_source(account: &Account) -> address_pool::KeySource {
+    if account.account_type == AccountType::ProviderPlatformKeys {
+        address_pool::KeySource::NoKeySource
+    } else {
+        address_pool::KeySource::Public(account.account_xpub)
+    }
+}
 
 /// Managed core keys account with mutable state but no funds tracking.
 ///
@@ -366,14 +376,9 @@ impl ManagedCoreKeysAccount {
         self.finalized_txids.contains(txid)
     }
 
-    /// Create a `ManagedCoreKeysAccount` from an [`Account`](super::super::Account).
-    pub fn from_account(account: &super::super::Account) -> Result<Self> {
-        // An xpub cannot derive the hardened pool of `ProviderPlatformKeys`.
-        let key_source = if account.account_type == AccountType::ProviderPlatformKeys {
-            address_pool::KeySource::NoKeySource
-        } else {
-            address_pool::KeySource::Public(account.account_xpub)
-        };
+    /// Create a `ManagedCoreKeysAccount` from an [`Account`].
+    pub fn from_account(account: &Account) -> Result<Self> {
+        let key_source = derivable_source(account);
         let managed_type = ManagedAccountType::from_account_type(
             account.account_type,
             account.network,

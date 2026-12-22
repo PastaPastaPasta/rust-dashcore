@@ -141,7 +141,8 @@ impl ManagedCoreFundsAccount {
 
     /// Create a `ManagedCoreFundsAccount` from an [`Account`](super::super::Account).
     pub fn from_account(account: &super::super::Account) -> Result<Self, Error> {
-        ManagedCoreKeysAccount::from_account(account).map(Self::wrap)
+        let keys = ManagedCoreKeysAccount::from_account(account)?;
+        Ok(Self::wrap(keys))
     }
 
     /// Create a `ManagedCoreFundsAccount` from a [`BLSAccount`].

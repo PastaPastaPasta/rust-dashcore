@@ -80,8 +80,8 @@ impl<'a> ManagedAccountRef<'a> {
     /// Get the managed account type.
     pub fn managed_account_type(self) -> &'a ManagedAccountType {
         match self {
-            ManagedAccountRef::Funds(a) => a.managed_account_type(),
-            ManagedAccountRef::Keys(a) => a.managed_account_type(),
+            ManagedAccountRef::Funds(a) => &a.keys().managed_account_type,
+            ManagedAccountRef::Keys(a) => &a.managed_account_type,
         }
     }
 

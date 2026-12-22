@@ -16,12 +16,13 @@ use crate::managed_account::managed_account_collection::ManagedAccountCollection
 use crate::managed_account::managed_account_trait::ManagedAccountTrait;
 use crate::managed_account::{ManagedCoreKeysAccount, OwnedManagedCoreAccount};
 use crate::wallet::Wallet;
+use crate::Network;
 
 /// Wrap an [`Account`] as the right [`OwnedManagedCoreAccount`] variant for
 /// its [`AccountType`] — funds-bearing for Standard / CoinJoin / DashPay,
 /// keys-only for identity / asset-lock / provider variants.
-fn owned_from_account(account: &Account) -> Result<OwnedManagedCoreAccount> {
-    match account.account_type {
+fn owned_from_account(source: &Account) -> Result<OwnedManagedCoreAccount> {
+    match source.account_type {
         AccountType::Standard {
             ..
         }
@@ -33,9 +34,15 @@ fn owned_from_account(account: &Account) -> Result<OwnedManagedCoreAccount> {
         }
         | AccountType::DashpayExternalAccount {
             ..
-        } => ManagedCoreFundsAccount::from_account(account).map(Into::into),
-        _ => ManagedCoreKeysAccount::from_account(account).map(Into::into),
+        } => Ok(OwnedManagedCoreAccount::Funds(ManagedCoreFundsAccount::from_account(source)?)),
+        _ => Ok(OwnedManagedCoreAccount::Keys(ManagedCoreKeysAccount::from_account(source)?)),
     }
+}
+
+fn already_exists(account_type: AccountType, network: Network) -> Error {
+    Error::InvalidParameter(format!(
+        "Managed account type {account_type:?} already exists for network {network:?}"
+    ))
 }
 
 impl ManagedAccountOperations for ManagedWalletInfo {
@@ -264,44 +271,45 @@ impl ManagedAccountOperations for ManagedWalletInfo {
 }
 
 impl ManagedWalletInfo {
-    /// Registers `account` as a managed account, refusing one the info already holds.
-    fn insert_managed_account(&mut self, account: &Account) -> Result<()> {
-        let account_type = account.account_type;
-        let network = self.network;
-        let already_exists = || {
-            Error::InvalidParameter(format!(
-                "Managed account type {:?} already exists for network {:?}",
-                account_type, network
-            ))
-        };
-
-        if let AccountType::PlatformPayment {
-            account: account_index,
-            key_class,
-        } = account_type
-        {
-            if self.has_platform_payment_account(account_index, key_class) {
-                return Err(already_exists());
-            }
-            let key = PlatformPaymentAccountKey {
+    /// Registers `source` as a managed account, refusing one the info already holds.
+    fn insert_managed_account(&mut self, source: &Account) -> Result<()> {
+        match source.account_type {
+            AccountType::PlatformPayment {
                 account: account_index,
                 key_class,
-            };
-            let platform_account =
-                ManagedAccountCollection::create_managed_platform_account_from_account(
-                    account, &key,
-                )?;
-            // Platform payment addresses are never matched against core blocks, so the
-            // sync checkpoint has nothing to rescan for them.
-            self.accounts.insert_platform_account(platform_account);
-            return Ok(());
+            } => self.insert_managed_platform_account(
+                source,
+                &PlatformPaymentAccountKey {
+                    account: account_index,
+                    key_class,
+                },
+            ),
+            _ => self.insert_managed_core_account(source),
         }
+    }
 
-        let managed_account = owned_from_account(account)?;
-        if self.accounts.contains_managed_account_type(managed_account.managed_account_type()) {
-            return Err(already_exists());
+    fn insert_managed_platform_account(
+        &mut self,
+        source: &Account,
+        key: &PlatformPaymentAccountKey,
+    ) -> Result<()> {
+        if self.has_platform_payment_account(key.account, key.key_class) {
+            return Err(already_exists(source.account_type, self.network));
         }
-        self.accounts.insert(managed_account)?;
+        let created =
+            ManagedAccountCollection::create_managed_platform_account_from_account(source, key)?;
+        // Platform payment addresses are never matched against core blocks, so the
+        // sync checkpoint has nothing to rescan for them.
+        self.accounts.insert_platform_account(created);
+        Ok(())
+    }
+
+    fn insert_managed_core_account(&mut self, source: &Account) -> Result<()> {
+        let created = owned_from_account(source)?;
+        if self.accounts.contains_managed_account_type(created.managed_account_type()) {
+            return Err(already_exists(source.account_type, self.network));
+        }
+        self.accounts.insert_owned(created)?;
         // A new core account has no filter coverage yet, so the synced height no longer
         // holds for the wallet and must not let pruning drop spends its coins still need.
         self.rewind_sync_checkpoint_for_new_account();

@@ -10,6 +10,7 @@ use dashcore::Transaction;
 
 use crate::account::account_collection::{DashpayAccountKey, PlatformPaymentAccountKey};
 use crate::account::StandardAccountType;
+use crate::error::Error;
 use crate::managed_account::account_step::{external_contact, receiving_contact, AccountStep};
 use crate::managed_account::address_pool::AddressPoolType;
 use crate::managed_account::address_pool::DIP17_GAP_LIMIT;
@@ -80,6 +81,24 @@ pub struct ManagedAccountCollection {
 /// The source of an account's addresses: its extended public key.
 fn public_source(account: &Account) -> KeySource {
     KeySource::Public(account.account_xpub)
+}
+
+fn is_platform_account() -> Error {
+    Error::InvalidParameter("Use insert_platform_account() for Platform Payment accounts".into())
+}
+
+fn bears_no_funds(managed_type: &ManagedAccountType) -> Error {
+    Error::InvalidParameter(format!(
+        "Account type {:?} cannot be stored as ManagedCoreFundsAccount; use insert_keys_bearing_account instead",
+        managed_type.to_account_type(),
+    ))
+}
+
+fn bears_funds(managed_type: &ManagedAccountType) -> Error {
+    Error::InvalidParameter(format!(
+        "Account type {:?} cannot be stored as ManagedCoreKeysAccount; use insert_funds_bearing_account instead",
+        managed_type.to_account_type(),
+    ))
 }
 
 /// Reclaims expired receive reservations and counts them.
@@ -231,12 +250,12 @@ impl ManagedAccountCollection {
                 self.dashpay_external_accounts.contains_key(&key)
             }
             ManagedAccountType::PlatformPayment {
-                account,
+                account: account_index,
                 key_class,
                 ..
             } => {
                 let key = PlatformPaymentAccountKey {
-                    account: *account,
+                    account: *account_index,
                     key_class: *key_class,
                 };
                 self.platform_payment_accounts.contains_key(&key)
@@ -257,7 +276,14 @@ impl ManagedAccountCollection {
         &mut self,
         account: impl Into<OwnedManagedCoreAccount>,
     ) -> Result<(), crate::error::Error> {
-        match account.into() {
+        self.insert_owned(account.into())
+    }
+
+    pub(crate) fn insert_owned(
+        &mut self,
+        owned: OwnedManagedCoreAccount,
+    ) -> Result<(), crate::error::Error> {
+        match owned {
             OwnedManagedCoreAccount::Funds(a) => self.insert_funds_bearing_account(a),
             OwnedManagedCoreAccount::Keys(a) => self.insert_keys_bearing_account(a),
         }
@@ -271,26 +297,26 @@ impl ManagedAccountCollection {
     /// [`ManagedCoreKeysAccount`] via [`Self::insert_keys_bearing_account`].
     pub fn insert_funds_bearing_account(
         &mut self,
-        account: ManagedCoreFundsAccount,
-    ) -> Result<(), crate::error::Error> {
-        match account.managed_account_type() {
+        funds: ManagedCoreFundsAccount,
+    ) -> Result<(), Error> {
+        match &funds.keys().managed_account_type {
             ManagedAccountType::Standard {
                 index,
                 standard_account_type,
                 ..
             } => match standard_account_type {
                 StandardAccountType::BIP44Account => {
-                    self.standard_bip44_accounts.insert(*index, account);
+                    self.standard_bip44_accounts.insert(*index, funds);
                 }
                 StandardAccountType::BIP32Account => {
-                    self.standard_bip32_accounts.insert(*index, account);
+                    self.standard_bip32_accounts.insert(*index, funds);
                 }
             },
             ManagedAccountType::CoinJoin {
                 index,
                 ..
             } => {
-                self.coinjoin_accounts.insert(*index, account);
+                self.coinjoin_accounts.insert(*index, funds);
             }
             ManagedAccountType::DashpayReceivingFunds {
                 index,
@@ -303,7 +329,7 @@ impl ManagedAccountCollection {
                     user_identity_id: *user_identity_id,
                     friend_identity_id: *friend_identity_id,
                 };
-                self.dashpay_receival_accounts.insert(key, account);
+                self.dashpay_receival_accounts.insert(key, funds);
             }
             ManagedAccountType::DashpayExternalAccount {
                 index,
@@ -316,20 +342,15 @@ impl ManagedAccountCollection {
                     user_identity_id: *user_identity_id,
                     friend_identity_id: *friend_identity_id,
                 };
-                self.dashpay_external_accounts.insert(key, account);
+                self.dashpay_external_accounts.insert(key, funds);
             }
             ManagedAccountType::PlatformPayment {
                 ..
             } => {
-                return Err(crate::error::Error::InvalidParameter(
-                    "Use insert_platform_account() for Platform Payment accounts".into(),
-                ));
+                return Err(is_platform_account());
             }
             other => {
-                return Err(crate::error::Error::InvalidParameter(format!(
-                    "Account type {:?} cannot be stored as ManagedCoreFundsAccount; use insert_keys_bearing_account instead",
-                    other.to_account_type(),
-                )));
+                return Err(bears_no_funds(other));
             }
         }
         Ok(())
@@ -343,77 +364,74 @@ impl ManagedAccountCollection {
     /// [`ManagedCoreFundsAccount`] via [`Self::insert_funds_bearing_account`].
     pub fn insert_keys_bearing_account(
         &mut self,
-        account: ManagedCoreKeysAccount,
-    ) -> Result<(), crate::error::Error> {
-        match account.managed_account_type() {
+        keys: ManagedCoreKeysAccount,
+    ) -> Result<(), Error> {
+        match &keys.managed_account_type {
             ManagedAccountType::IdentityRegistration {
                 ..
             } => {
-                self.identity_registration = Some(account);
+                self.identity_registration = Some(keys);
             }
             ManagedAccountType::IdentityTopUp {
                 registration_index,
                 ..
             } => {
-                self.identity_topup.insert(*registration_index, account);
+                self.identity_topup.insert(*registration_index, keys);
             }
             ManagedAccountType::IdentityTopUpNotBoundToIdentity {
                 ..
             } => {
-                self.identity_topup_not_bound = Some(account);
+                self.identity_topup_not_bound = Some(keys);
             }
             ManagedAccountType::IdentityInvitation {
                 ..
             } => {
-                self.identity_invitation = Some(account);
+                self.identity_invitation = Some(keys);
             }
             ManagedAccountType::AssetLockAddressTopUp {
                 ..
             } => {
-                self.asset_lock_address_topup = Some(account);
+                self.asset_lock_address_topup = Some(keys);
             }
             ManagedAccountType::AssetLockShieldedAddressTopUp {
                 ..
             } => {
-                self.asset_lock_shielded_address_topup = Some(account);
+                self.asset_lock_shielded_address_topup = Some(keys);
             }
             ManagedAccountType::ProviderVotingKeys {
                 ..
             } => {
-                self.provider_voting_keys = Some(account);
+                self.provider_voting_keys = Some(keys);
             }
             ManagedAccountType::ProviderOwnerKeys {
                 ..
             } => {
-                self.provider_owner_keys = Some(account);
+                self.provider_owner_keys = Some(keys);
             }
             ManagedAccountType::ProviderOperatorKeys {
                 ..
             } => {
-                self.provider_operator_keys = Some(account);
+                self.provider_operator_keys = Some(keys);
             }
             ManagedAccountType::ProviderPlatformKeys {
                 ..
             } => {
-                self.provider_platform_keys = Some(account);
+                self.provider_platform_keys = Some(keys);
             }
             other => {
-                return Err(crate::error::Error::InvalidParameter(format!(
-                    "Account type {:?} cannot be stored as ManagedCoreKeysAccount; use insert_funds_bearing_account instead",
-                    other.to_account_type(),
-                )));
+                return Err(bears_funds(other));
             }
         }
         Ok(())
     }
 
     /// Insert a managed platform account into the collection
-    pub fn insert_platform_account(&mut self, account: ManagedPlatformAccount) {
+    pub fn insert_platform_account(&mut self, platform: ManagedPlatformAccount) {
         let key = PlatformPaymentAccountKey {
-            account: account.account,
-            key_class: account.key_class,
+            account: platform.account,
+            key_class: platform.key_class,
         };
-        self.platform_payment_accounts.insert(key, account);
+        self.platform_payment_accounts.insert(key, platform);
     }
 
     /// Create a ManagedAccountCollection from an AccountCollection
