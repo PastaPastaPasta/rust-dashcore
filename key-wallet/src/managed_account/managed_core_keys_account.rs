@@ -47,7 +47,7 @@ pub struct ManagedCoreKeysAccount {
     /// Account type with embedded address pools and index
     managed_account_type: ManagedAccountType,
     /// Network this account belongs to
-    network: Network,
+    pub(super) network: Network,
     /// Transaction history for this account.
     ///
     /// With the `keep-finalized-transactions` Cargo feature ON, every
@@ -59,7 +59,7 @@ pub struct ManagedCoreKeysAccount {
     /// `finalized_summaries` — except provider-payload records on
     /// provider-key accounts, which are always retained (see
     /// `Self::drop_finalized_transaction`).
-    transactions: BTreeMap<Txid, TransactionRecord>,
+    pub(super) transactions: BTreeMap<Txid, TransactionRecord>,
     /// Txids of transactions that have been finalized in a chainlocked
     /// block and whose full records have been dropped from
     /// `transactions` to save memory.

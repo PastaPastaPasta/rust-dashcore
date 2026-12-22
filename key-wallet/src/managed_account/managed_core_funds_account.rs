@@ -238,13 +238,13 @@ impl ManagedCoreFundsAccount {
         if self.utxos.contains_key(outpoint) || self.spent_outpoints.contains(outpoint) {
             return;
         }
-        let Some(record) = self.keys.transactions().get(&outpoint.txid) else {
+        let Some(record) = self.keys.transactions.get(&outpoint.txid) else {
             return;
         };
         let Some(output) = record.transaction.output.get(outpoint.vout as usize) else {
             return;
         };
-        let Ok(address) = Address::from_script(&output.script_pubkey, self.keys.network()) else {
+        let Ok(address) = Address::from_script(&output.script_pubkey, self.keys.network) else {
             return;
         };
         if !self.keys.contains_address(&address) {
@@ -263,17 +263,15 @@ impl ManagedCoreFundsAccount {
     /// The recorded transaction spending `outpoint`, unless a ChainLock made it
     /// final and no fork can drop it.
     fn unsettled_spender_of(&self, outpoint: &OutPoint) -> Option<Txid> {
-        let mut found = false;
-        let mut unsettled = None;
-        for record in self.keys.transactions().values() {
-            if !found && spends_outpoint(&record.transaction.input, outpoint) {
-                found = true;
-                if !record.context.is_chain_locked() {
-                    unsettled = Some(record.txid);
-                }
-            }
+        let mut records = self.keys.transactions.values();
+        let mut record = records.next();
+        while passes_over(record, outpoint) {
+            record = records.next();
         }
-        unsettled
+        match record {
+            Some(record) if !record.context.is_chain_locked() => Some(record.txid),
+            _ => None,
+        }
     }
 
     /// Collect the outpoints among `tx`'s inputs that this account holds as a
@@ -481,6 +479,13 @@ impl ManagedCoreFundsAccount {
         }
     }
 
+    fn holds_final_coin(&self, outpoint: &OutPoint) -> bool {
+        match self.utxos.get(outpoint) {
+            Some(coin) => coin.is_confirmed || coin.is_instantlocked || coin.is_trusted,
+            None => false,
+        }
+    }
+
     /// Whether every input spends a final coin of this wallet: one this account
     /// holds, or one of `external_final_parents`.
     fn spends_only_final_coins(
@@ -488,15 +493,14 @@ impl ManagedCoreFundsAccount {
         inputs: &[TxIn],
         external_final_parents: &BTreeSet<OutPoint>,
     ) -> bool {
-        let mut all = true;
-        for input in inputs {
-            let held = match self.utxos.get(&input.previous_output) {
-                Some(parent) => parent.is_confirmed || parent.is_instantlocked || parent.is_trusted,
-                None => false,
-            };
-            all = all && (held || external_final_parents.contains(&input.previous_output));
+        let mut index = 0;
+        while index < inputs.len()
+            && (self.holds_final_coin(&inputs[index].previous_output)
+                || external_final_parents.contains(&inputs[index].previous_output))
+        {
+            index += 1;
         }
-        all
+        index == inputs.len()
     }
 
     /// Takes in each output of `tx` that pays an address `account_match` involves.
@@ -511,7 +515,7 @@ impl ManagedCoreFundsAccount {
         observed_spent: &BTreeMap<OutPoint, CoreBlockHeight>,
         spent_claims: &BTreeMap<OutPoint, Option<Txid>>,
     ) {
-        let network = self.keys.network();
+        let network = self.keys.network;
         let involved = account_match.account_type_match.all_involved_addresses();
         let involved_addrs = address_set(&involved);
         let change_addrs =
@@ -645,7 +649,7 @@ impl ManagedCoreFundsAccount {
         let mut freed: HashSet<OutPoint> = HashSet::new();
         for txid in abandoned {
             self.unsettled_spends.remove(txid);
-            if let Some(record) = self.keys.transactions_mut().remove(txid) {
+            if let Some(record) = self.keys.transactions.remove(txid) {
                 records += 1;
                 freed.extend(record.transaction.input.iter().map(|input| input.previous_output));
             }
@@ -681,13 +685,13 @@ impl ManagedCoreFundsAccount {
     ) -> Truncation {
         let (unconfirmed, dropped): (BTreeSet<Txid>, BTreeSet<Txid>) = self
             .keys
-            .transactions()
+            .transactions
             .values()
             .filter(|record| record.height().is_some_and(|block| block > height))
             .map(|record| record.txid)
             .partition(|txid| instant_locked.contains(txid));
         for txid in &unconfirmed {
-            if let Some(record) = self.keys.transactions_mut().get_mut(txid) {
+            if let Some(record) = self.keys.transactions.get_mut(txid) {
                 record.update_context(TransactionContext::Mempool);
             }
         }
@@ -721,7 +725,7 @@ impl ManagedCoreFundsAccount {
                 // Spent in a block, so funded in one the fork keeps.
                 utxo.is_confirmed = true;
                 if let Some(height) =
-                    self.keys.transactions().get(&outpoint.txid).and_then(|parent| parent.height())
+                    self.keys.transactions.get(&outpoint.txid).and_then(|parent| parent.height())
                 {
                     utxo.height = height;
                 }
@@ -801,7 +805,7 @@ impl ManagedCoreFundsAccount {
         // can never be a loser here — and must not be, since it is settled.
         let mut losers: BTreeSet<Txid> = self
             .keys
-            .transactions()
+            .transactions
             .iter()
             .filter(|(txid, record)| {
                 // Precedence, per DIP-10: a chainlock is final over
@@ -846,7 +850,7 @@ impl ManagedCoreFundsAccount {
         // while the account is held mutably and before the sweep can reach
         // persistence.
         let mut children: HashMap<Txid, Vec<Txid>> = HashMap::new();
-        for (txid, record) in self.keys.transactions() {
+        for (txid, record) in &self.keys.transactions {
             note_descendant_walk_visit();
             if record.is_confirmed() || record.context.is_instant_send() || *txid == winner {
                 continue;
@@ -876,7 +880,7 @@ impl ManagedCoreFundsAccount {
             self.spent_before_funded.retain(|outpoint, _| outpoint.txid != *loser);
             self.claim_guarded_outputs.retain(|outpoint, _| outpoint.txid != *loser);
             taken.extend(self.unsettled_spends.remove(loser).unwrap_or_default());
-            if let Some(record) = self.keys.transactions_mut().remove(loser) {
+            if let Some(record) = self.keys.transactions.remove(loser) {
                 freed.extend(record.transaction.input.iter().map(|input| input.previous_output));
             }
             tracing::info!(
@@ -977,8 +981,8 @@ impl ManagedCoreFundsAccount {
         }
 
         let mut changed = false;
-        let network = self.keys.network();
-        if let Some(tx_record) = self.keys.transactions_mut().get_mut(&txid) {
+        let network = self.keys.network;
+        if let Some(tx_record) = self.keys.transactions.get_mut(&txid) {
             debug_assert_eq!(
                 tx_record.transaction_type,
                 transaction_type,
@@ -1007,7 +1011,7 @@ impl ManagedCoreFundsAccount {
         // Capture the (possibly updated) record before any pruning so the
         // caller can still emit it in an event.
         let record_after = if changed {
-            self.keys.transactions().get(&txid).cloned()
+            self.keys.transactions.get(&txid).cloned()
         } else {
             None
         };
@@ -1058,7 +1062,7 @@ impl ManagedCoreFundsAccount {
         spent_claims: &BTreeMap<OutPoint, Option<Txid>>,
     ) -> Option<TransactionRecord> {
         let txid = tx.txid();
-        let network = self.keys.network();
+        let network = self.keys.network;
         for input in &tx.input {
             self.spent_outpoints.insert(input.previous_output);
             self.utxos.remove(&input.previous_output);
@@ -1067,7 +1071,7 @@ impl ManagedCoreFundsAccount {
         let owned = TransactionRecord::owned_indices;
         let mut record = None;
         let mut new_outputs = None;
-        if let Some(held) = self.keys.transactions_mut().get_mut(&txid) {
+        if let Some(held) = self.keys.transactions.get_mut(&txid) {
             let before = owned(&held.output_details);
             if adopt_owned_outputs(held, account_match, network) {
                 record = Some(held.clone());
@@ -1240,7 +1244,7 @@ impl ManagedCoreFundsAccount {
 
         let output_details = TransactionRecord::output_details_for(
             tx,
-            self.keys.network(),
+            self.keys.network,
             has_inputs,
             account_match.output_role_lookup(),
         );
@@ -1261,7 +1265,7 @@ impl ManagedCoreFundsAccount {
 
         let record = tx_record.clone();
         let txid = tx.txid();
-        self.keys.transactions_mut().insert(txid, tx_record);
+        self.keys.transactions.insert(txid, tx_record);
 
         // If the very first sighting is already chainlocked (e.g.
         // a wallet rescan from storage), drop the full record now and
@@ -1351,13 +1355,13 @@ impl ManagedCoreFundsAccount {
         let mut unconfirmed = 0;
         let mut immature = 0;
         let mut locked = 0;
-        for utxo in self.utxos.values() {
-            let value = utxo.txout.value;
-            if utxo.is_locked {
+        for coin in self.utxos.values() {
+            let value = coin.txout.value;
+            if coin.is_locked {
                 locked += value;
-            } else if !utxo.is_mature(last_processed_height) {
+            } else if !coin.is_mature(last_processed_height) {
                 immature += value;
-            } else if utxo.is_confirmed || utxo.is_instantlocked || utxo.is_trusted {
+            } else if coin.is_confirmed || coin.is_instantlocked || coin.is_trusted {
                 confirmed += value;
             } else {
                 unconfirmed += value;
@@ -1571,22 +1575,30 @@ fn carry_forward_flags(output: &mut Utxo, copies: &[Utxo]) {
     output.is_locked = is_locked;
 }
 
+/// Whether a search for the spender of `outpoint` goes on past `record`.
+fn passes_over(record: Option<&TransactionRecord>, outpoint: &OutPoint) -> bool {
+    match record {
+        Some(record) => !spends_outpoint(&record.transaction.input, outpoint),
+        None => false,
+    }
+}
+
 /// Whether any of `inputs` spends `outpoint`.
 fn spends_outpoint(inputs: &[TxIn], outpoint: &OutPoint) -> bool {
-    let mut any = false;
-    for input in inputs {
-        any = any || input.previous_output == *outpoint;
+    let mut index = 0;
+    while index < inputs.len() && inputs[index].previous_output != *outpoint {
+        index += 1;
     }
-    any
+    index < inputs.len()
 }
 
 /// Whether any of `inputs` spends an outpoint in `spent`.
 fn spends_any_of(inputs: &[TxIn], spent: &BTreeMap<OutPoint, CoreBlockHeight>) -> bool {
-    let mut any = false;
-    for input in inputs {
-        any = any || spent.contains_key(&input.previous_output);
+    let mut index = 0;
+    while index < inputs.len() && !spent.contains_key(&inputs[index].previous_output) {
+        index += 1;
     }
-    any
+    index < inputs.len()
 }
 
 fn address_set(infos: &[AddressInfo]) -> BTreeSet<Address> {
