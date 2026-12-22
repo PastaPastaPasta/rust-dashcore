@@ -1,0 +1,565 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::{self, ThreadId};
+
+use dash_consensus::primitives::{BlockHash, BlockHeader, OutPoint, TxHash};
+use dash_consensus::{Block, Header, TxRef};
+
+use super::{Listeners, lock};
+use crate::chain::*;
+use crate::events::Subscription;
+use crate::no_chain::NoChain;
+use crate::{Amount, Script};
+
+type Event = Box<dyn Fn(&dyn ChainNotifications) + Send>;
+
+/// A chain that starts with its genesis block and grows when a test says so. Each change reaches
+/// the sinks, in order, before the call that made it returns; a change a sink makes itself
+/// follows once that sink returns. Fees, limits and filters are [`NoChain`]'s.
+pub struct FakeChain {
+    state: Mutex<State>,
+    sinks: Listeners<dyn ChainNotifications>,
+    events: Mutex<VecDeque<Event>>,
+    /// The thread that is delivering `events`.
+    deliverer: Mutex<Option<ThreadId>>,
+    delivered: Condvar,
+}
+
+struct State {
+    blocks: BTreeMap<BlockHash, BlockInfo>,
+    /// The active chain by height.
+    active: Vec<BlockHash>,
+    mempool: Vec<TxRef>,
+    sequence: u64,
+    time: i64,
+    timers: BTreeMap<String, Timer>,
+    broadcasts: Vec<TxRef>,
+    broadcast_error: Option<String>,
+    instant_locked: BTreeSet<TxHash>,
+    chain_lock: Option<BlockKey>,
+    mn_collaterals: BTreeSet<OutPoint>,
+    settings: BTreeMap<String, String>,
+    settings_read_only: bool,
+    scans_for_wallets: bool,
+}
+
+struct Timer {
+    due: i64,
+    run: Box<dyn FnOnce() + Send>,
+}
+
+struct FakeHandler(#[expect(dead_code, reason = "its drop unsubscribes")] Subscription);
+
+impl Handler for FakeHandler {
+    fn disconnect(self: Box<Self>) {}
+}
+
+fn spends(tx: &TxRef) -> impl Iterator<Item = OutPoint> {
+    tx.raw().inputs().iter().map(|input| input.prevout())
+}
+
+impl State {
+    fn tip(&self) -> BlockKey {
+        self.blocks[&self.active[self.active.len() - 1]].key
+    }
+
+    fn at(&self, height: i32) -> Option<&BlockInfo> {
+        self.blocks.get(self.active.get(usize::try_from(height).ok()?)?)
+    }
+
+    fn is_active(&self, key: &BlockKey) -> bool {
+        self.at(key.height).is_some_and(|block| block.key == *key)
+    }
+
+    /// `hash` and its ancestors, down to the genesis block.
+    fn ancestors(&self, hash: &BlockHash) -> impl Iterator<Item = &BlockInfo> {
+        std::iter::successors(self.blocks.get(hash), move |block| self.blocks.get(&block.prev))
+    }
+
+    fn active_txs(&self) -> impl Iterator<Item = (i32, &TxRef)> {
+        self.active.iter().zip(0..).flat_map(move |(hash, height)| {
+            self.blocks[hash].data.txs().iter().map(move |tx| (height, tx))
+        })
+    }
+
+    fn is_spent(&self, outpoint: &OutPoint) -> bool {
+        self.active_txs().any(|(_, tx)| spends(tx).any(|spent| spent == *outpoint))
+    }
+
+    fn connect(&mut self, txs: Vec<TxRef>, events: &mut VecDeque<Event>) -> BlockKey {
+        let mined: BTreeSet<TxHash> = txs.iter().map(|tx| tx.txid()).collect();
+        let spent: BTreeSet<OutPoint> = txs.iter().flat_map(spends).collect();
+        self.mempool.retain(|tx| !mined.contains(&tx.txid()));
+        self.remove(events, MempoolRemovalReason::Conflict, |tx| {
+            spends(tx).any(|input| spent.contains(&input))
+        });
+
+        let prev = self.active.last().copied().unwrap_or_default();
+        let merkle_root = Block::new(Header::new(BlockHeader::default()), txs.clone()).merkle().0;
+        // The nonce tells apart two blocks with one parent and the same transactions.
+        let nonce = u32::try_from(self.blocks.len()).expect("a small chain");
+        let time = u32::try_from(self.time).expect("a time a block can carry");
+        let raw = BlockHeader::new(0x2000_0000, prev, merkle_root, time, 0x207f_ffff, nonce);
+        let data = Arc::new(Block::new(Header::new(raw), txs));
+        let key = BlockKey {
+            hash: data.hash(),
+            height: i32::try_from(self.active.len()).expect("a small chain"),
+        };
+        let max_time =
+            self.blocks.get(&prev).map_or(self.time, |prev| prev.max_time.max(self.time));
+        let block = BlockInfo {
+            key,
+            prev,
+            time: self.time,
+            max_time,
+            data,
+        };
+        self.blocks.insert(key.hash, block.clone());
+        self.active.push(key.hash);
+        events.push_back(Box::new(move |sink| sink.block_connected(&block)));
+        key
+    }
+
+    fn add(&mut self, tx: TxRef, events: &mut VecDeque<Event>) {
+        if self.mempool.iter().any(|other| other.txid() == tx.txid()) {
+            return;
+        }
+        self.mempool.push(tx.clone());
+        self.sequence += 1;
+        let (time, sequence) = (self.time, self.sequence);
+        events.push_back(Box::new(move |sink| {
+            sink.transaction_added_to_mempool(&tx, time, sequence);
+        }));
+    }
+
+    fn remove(
+        &mut self,
+        events: &mut VecDeque<Event>,
+        reason: MempoolRemovalReason,
+        which: impl Fn(&TxRef) -> bool,
+    ) {
+        let (gone, kept): (Vec<TxRef>, _) =
+            std::mem::take(&mut self.mempool).into_iter().partition(|tx| which(tx));
+        self.mempool = kept;
+        for tx in gone {
+            self.sequence += 1;
+            let sequence = self.sequence;
+            events.push_back(Box::new(move |sink| {
+                sink.transaction_removed_from_mempool(&tx, reason, sequence);
+            }));
+        }
+    }
+}
+
+/// Ends a delivery, also when a sink panics.
+struct EndOfDelivery<'a>(&'a FakeChain);
+
+impl Drop for EndOfDelivery<'_> {
+    fn drop(&mut self) {
+        *lock(&self.0.deliverer) = None;
+        self.0.delivered.notify_all();
+    }
+}
+
+impl FakeChain {
+    pub fn new() -> Arc<FakeChain> {
+        let mut state = State {
+            blocks: BTreeMap::new(),
+            active: Vec::new(),
+            mempool: Vec::new(),
+            sequence: 0,
+            time: 1_700_000_000,
+            timers: BTreeMap::new(),
+            broadcasts: Vec::new(),
+            broadcast_error: None,
+            instant_locked: BTreeSet::new(),
+            chain_lock: None,
+            mn_collaterals: BTreeSet::new(),
+            settings: BTreeMap::new(),
+            settings_read_only: false,
+            scans_for_wallets: false,
+        };
+        state.connect(Vec::new(), &mut VecDeque::new());
+        Arc::new(FakeChain {
+            state: Mutex::new(state),
+            sinks: Listeners::new(),
+            events: Mutex::default(),
+            deliverer: Mutex::new(None),
+            delivered: Condvar::new(),
+        })
+    }
+
+    /// Connects a block of exactly `txs` at the current time. Its transactions leave the mempool
+    /// without an event, as in Core, and what conflicts with them leaves it with one.
+    pub fn mine(&self, txs: Vec<TxRef>) -> BlockKey {
+        self.change(|state, events| {
+            let key = state.connect(txs, events);
+            events.push_back(Box::new(|sink| sink.updated_block_tip()));
+            key
+        })
+    }
+
+    /// Disconnects `depth` blocks, then connects one block for each entry of `txs`. A
+    /// disconnected transaction goes back to the mempool when the new chain allows it.
+    pub fn reorg(&self, depth: u32, txs: Vec<Vec<TxRef>>) {
+        self.change(|state, events| {
+            let height = state.active.len() - depth as usize;
+            assert!(height > 0, "the genesis block stays");
+            let gone = state.active.split_off(height);
+            let gone: Vec<BlockInfo> = gone.iter().map(|hash| state.blocks[hash].clone()).collect();
+            let txs_back: Vec<TxRef> =
+                gone.iter().flat_map(|block| block.data.txs()).cloned().collect();
+            for block in gone.into_iter().rev() {
+                events.push_back(Box::new(move |sink| sink.block_disconnected(&block)));
+            }
+            for txs in txs {
+                state.connect(txs, events);
+            }
+            for tx in txs_back {
+                let mined = state.active_txs().any(|(_, other)| other.txid() == tx.txid());
+                if !tx.is_coinbase() && !mined && !spends(&tx).any(|input| state.is_spent(&input)) {
+                    state.add(tx, events);
+                }
+            }
+            events.push_back(Box::new(|sink| sink.updated_block_tip()));
+        });
+    }
+
+    pub fn add_to_mempool(&self, tx: TxRef) {
+        self.change(|state, events| state.add(tx, events));
+    }
+
+    pub fn remove_from_mempool(&self, txid: &TxHash, reason: MempoolRemovalReason) {
+        self.change(|state, events| state.remove(events, reason, |tx| tx.txid() == *txid));
+    }
+
+    /// `setmocktime`: what [`WalletChain::now`] returns and the next block carries.
+    pub fn set_time(&self, time: i64) {
+        lock(&self.state).time = time;
+    }
+
+    /// Runs the timers that are due, on this thread.
+    pub fn fire_timers(&self) {
+        let due: Vec<Timer> = {
+            let mut state = lock(&self.state);
+            let now = state.time;
+            let timers = std::mem::take(&mut state.timers).into_iter();
+            let (due, later): (BTreeMap<_, _>, _) = timers.partition(|(_, timer)| timer.due <= now);
+            state.timers = later;
+            due.into_values().collect()
+        };
+        for timer in due {
+            (timer.run)();
+        }
+    }
+
+    /// Gives `tx` an InstantSend lock.
+    pub fn lock_transaction(&self, tx: TxRef) {
+        self.change(|state, events| {
+            state.instant_locked.insert(tx.txid());
+            events.push_back(Box::new(move |sink| sink.notify_transaction_lock(&tx)));
+        });
+    }
+
+    /// Gives the tip a ChainLock.
+    pub fn lock_tip(&self) {
+        self.change(|state, events| {
+            let tip = state.tip();
+            state.chain_lock = Some(tip);
+            events.push_back(Box::new(move |sink| sink.notify_chain_lock(&tip)));
+        });
+    }
+
+    /// Makes `outpoint` a masternode's collateral.
+    pub fn add_mn_collateral(&self, outpoint: OutPoint) {
+        lock(&self.state).mn_collaterals.insert(outpoint);
+    }
+
+    /// Every transaction that was broadcast, in order.
+    pub fn broadcasts(&self) -> Vec<TxRef> {
+        lock(&self.state).broadcasts.clone()
+    }
+
+    /// Refuses every broadcast with `error` until it is `None` again.
+    pub fn refuse_broadcasts(&self, error: Option<&str>) {
+        lock(&self.state).broadcast_error = error.map(str::to_owned);
+    }
+
+    /// Makes [`WalletChain::update_rw_setting`] fail.
+    pub fn set_settings_read_only(&self, read_only: bool) {
+        lock(&self.state).settings_read_only = read_only;
+    }
+
+    /// Makes it a light client's chain: see [`WalletChain::scans_for_wallets`].
+    pub fn set_scans_for_wallets(&self, scans: bool) {
+        lock(&self.state).scans_for_wallets = scans;
+    }
+
+    /// Applies `f` and delivers its events.
+    fn change<T>(&self, f: impl FnOnce(&mut State, &mut VecDeque<Event>) -> T) -> T {
+        let out = f(&mut lock(&self.state), &mut lock(&self.events));
+        self.deliver();
+        out
+    }
+
+    /// Delivers what is queued, after another thread's delivery. False when this thread is in one
+    /// already: that one delivers it.
+    fn deliver(&self) -> bool {
+        let me = thread::current().id();
+        let mut deliverer = lock(&self.deliverer);
+        while let Some(thread) = *deliverer {
+            if thread == me {
+                return false;
+            }
+            deliverer = self.delivered.wait(deliverer).unwrap_or_else(PoisonError::into_inner);
+        }
+        *deliverer = Some(me);
+        drop(deliverer);
+        let _end = EndOfDelivery(self);
+        loop {
+            let event = lock(&self.events).pop_front();
+            let Some(event) = event else {
+                return true;
+            };
+            self.sinks.each(|sink| event(sink));
+        }
+    }
+}
+
+impl WalletChain for FakeChain {
+    fn tip(&self) -> Option<BlockKey> {
+        Some(lock(&self.state).tip())
+    }
+    fn block_hash(&self, height: i32) -> Option<BlockHash> {
+        lock(&self.state).at(height).map(|block| block.key.hash)
+    }
+    fn find_block(&self, hash: &BlockHash) -> Option<BlockMeta> {
+        let state = lock(&self.state);
+        let block = state.blocks.get(hash)?;
+        let mut times: Vec<i64> = state.ancestors(hash).take(11).map(|block| block.time).collect();
+        times.sort_unstable();
+        let in_active_chain = state.is_active(&block.key);
+        Some(BlockMeta {
+            key: block.key,
+            time: block.time,
+            max_time: block.max_time,
+            mtp: times[times.len() / 2],
+            in_active_chain,
+            next: state
+                .at(block.key.height + 1)
+                .filter(|_| in_active_chain)
+                .map(|next| next.key.hash),
+            has_data: true,
+        })
+    }
+    fn read_block(&self, hash: &BlockHash) -> Result<Option<Arc<Block>>, ChainError> {
+        Ok(lock(&self.state).blocks.get(hash).map(|block| block.data.clone()))
+    }
+    fn have_block_on_disk(&self, height: i32) -> bool {
+        lock(&self.state).at(height).is_some()
+    }
+    fn has_blocks(&self, hash: &BlockHash, _min_height: i32, _max_height: Option<i32>) -> bool {
+        lock(&self.state).blocks.contains_key(hash)
+    }
+    fn have_pruned(&self) -> bool {
+        false
+    }
+    fn tip_locator(&self) -> Vec<BlockHash> {
+        let tip = lock(&self.state).tip();
+        self.active_chain_locator(&tip.hash)
+    }
+    /// Every block, where Core's leaves gaps.
+    fn active_chain_locator(&self, hash: &BlockHash) -> Vec<BlockHash> {
+        lock(&self.state).ancestors(hash).map(|block| block.key.hash).collect()
+    }
+    fn find_locator_fork(&self, locator: &[BlockHash]) -> Option<i32> {
+        let state = lock(&self.state);
+        let mut known = locator.iter().filter_map(|hash| state.blocks.get(hash));
+        Some(known.find(|block| state.is_active(&block.key)).map_or(0, |block| block.key.height))
+    }
+    fn find_first_block_with_time_and_height(
+        &self,
+        min_time: i64,
+        min_height: i32,
+    ) -> Option<BlockKey> {
+        let state = lock(&self.state);
+        let mut active = state.active.iter().map(|hash| &state.blocks[hash]);
+        active
+            .find(|block| block.max_time >= min_time && block.key.height >= min_height)
+            .map(|block| block.key)
+    }
+    fn find_ancestor_by_height(&self, hash: &BlockHash, height: i32) -> Option<BlockKey> {
+        let state = lock(&self.state);
+        state.ancestors(hash).map(|block| block.key).find(|key| key.height == height)
+    }
+    fn is_ancestor(&self, hash: &BlockHash, ancestor: &BlockHash) -> bool {
+        lock(&self.state).ancestors(hash).any(|block| block.key.hash == *ancestor)
+    }
+    fn find_common_ancestor(&self, a: &BlockHash, b: &BlockHash) -> Option<BlockKey> {
+        let state = lock(&self.state);
+        let of_a: BTreeSet<BlockHash> = state.ancestors(a).map(|block| block.key.hash).collect();
+        state.ancestors(b).map(|block| block.key).find(|key| of_a.contains(&key.hash))
+    }
+    fn guess_verification_progress(&self, _hash: &BlockHash) -> f64 {
+        1.0
+    }
+    fn is_initial_block_download(&self) -> bool {
+        false
+    }
+    fn is_ready_to_broadcast(&self) -> bool {
+        true
+    }
+    fn is_v24_active(&self) -> bool {
+        NoChain.is_v24_active()
+    }
+    fn has_block_filter_index(&self) -> bool {
+        NoChain.has_block_filter_index()
+    }
+    fn block_filter_matches_any(&self, hash: &BlockHash, elements: &[Script]) -> Option<bool> {
+        NoChain.block_filter_matches_any(hash, elements)
+    }
+    fn find_coins(&self, coins: &mut BTreeMap<OutPoint, Option<ChainCoin>>) {
+        // Core: txmempool.h MEMPOOL_HEIGHT
+        const MEMPOOL_HEIGHT: i32 = 0x7fff_ffff;
+        let state = lock(&self.state);
+        for (outpoint, coin) in coins {
+            let mut txs =
+                state.active_txs().chain(state.mempool.iter().map(|tx| (MEMPOOL_HEIGHT, tx)));
+            *coin = txs
+                .find(|(_, tx)| tx.txid() == outpoint.txid())
+                .filter(|_| !state.is_spent(outpoint))
+                .and_then(|(height, tx)| {
+                    let output = tx.raw().outputs().get(outpoint.index() as usize)?;
+                    Some(ChainCoin {
+                        value: output.value(),
+                        script: output.script_pubkey().as_bytes().to_vec(),
+                        height,
+                        coinbase: tx.is_coinbase(),
+                    })
+                });
+        }
+    }
+    fn is_in_mempool(&self, txid: &TxHash) -> bool {
+        lock(&self.state).mempool.iter().any(|tx| tx.txid() == *txid)
+    }
+    fn has_descendants_in_mempool(&self, txid: &TxHash) -> bool {
+        let state = lock(&self.state);
+        state.mempool.iter().any(|tx| spends(tx).any(|input| input.txid() == *txid))
+    }
+    fn transaction_ancestry(&self, txid: &TxHash) -> Ancestry {
+        NoChain.transaction_ancestry(txid)
+    }
+    fn package_limits(&self) -> (u32, u32) {
+        NoChain.package_limits()
+    }
+    fn check_chain_limits(&self, tx: &TxRef) -> Result<(), String> {
+        NoChain.check_chain_limits(tx)
+    }
+    fn broadcast_transaction(
+        &self,
+        tx: &TxRef,
+        _max_tx_fee: Amount,
+        _relay: bool,
+    ) -> Result<(), String> {
+        self.change(|state, events| match &state.broadcast_error {
+            Some(error) => Err(error.clone()),
+            None => {
+                state.broadcasts.push(tx.clone());
+                state.add(tx.clone(), events);
+                Ok(())
+            }
+        })
+    }
+    fn is_non_standard_special_tx(&self, tx: &TxRef) -> Option<String> {
+        NoChain.is_non_standard_special_tx(tx)
+    }
+    fn estimate_smart_fee(&self, blocks: u32, conservative: bool) -> FeeEstimate {
+        NoChain.estimate_smart_fee(blocks, conservative)
+    }
+    fn estimate_max_blocks(&self) -> u32 {
+        NoChain.estimate_max_blocks()
+    }
+    fn mempool_min_fee(&self) -> Amount {
+        NoChain.mempool_min_fee()
+    }
+    fn relay_min_fee(&self) -> Amount {
+        NoChain.relay_min_fee()
+    }
+    fn relay_incremental_fee(&self) -> Amount {
+        NoChain.relay_incremental_fee()
+    }
+    fn relay_dust_fee(&self) -> Amount {
+        NoChain.relay_dust_fee()
+    }
+    fn is_instant_send_locked(&self, txid: &TxHash) -> bool {
+        lock(&self.state).instant_locked.contains(txid)
+    }
+    fn has_chain_lock(&self, height: i32, hash: &BlockHash) -> bool {
+        let state = lock(&self.state);
+        let key = BlockKey {
+            hash: *hash,
+            height,
+        };
+        state.is_active(&key) && state.chain_lock.is_some_and(|locked| locked.height >= height)
+    }
+    fn list_mn_collaterals(&self, outputs: &[(TxRef, u32)]) -> Result<Vec<OutPoint>, ChainError> {
+        let state = lock(&self.state);
+        let outpoints = outputs.iter().map(|(tx, index)| OutPoint::new(tx.txid(), *index));
+        Ok(outpoints.filter(|outpoint| state.mn_collaterals.contains(outpoint)).collect())
+    }
+    fn handle_notifications(&self, sink: Arc<dyn ChainNotifications>) -> Box<dyn Handler> {
+        Box::new(FakeHandler(self.sinks.add(sink)))
+    }
+    fn sync_notifications(&self) -> Result<(), ChainError> {
+        self.deliver().then_some(()).ok_or(ChainError::NoWait)
+    }
+    fn request_mempool_transactions(&self, sink: &dyn ChainNotifications) {
+        let (mempool, time, sequence) = {
+            let state = lock(&self.state);
+            (state.mempool.clone(), state.time, state.sequence)
+        };
+        for tx in &mempool {
+            sink.transaction_added_to_mempool(tx, time, sequence);
+        }
+    }
+    fn scans_for_wallets(&self) -> bool {
+        lock(&self.state).scans_for_wallets
+    }
+    fn shutdown_requested(&self) -> bool {
+        false
+    }
+    fn init_message(&self, _message: &str) {}
+    fn init_warning(&self, _message: &str) {}
+    fn init_error(&self, _message: &str) {}
+    fn show_progress(&self, _title: &str, _progress: i32, _resume_possible: bool) {}
+    fn settings_list(&self, name: &str) -> Vec<String> {
+        NoChain.settings_list(name)
+    }
+    fn rw_setting(&self, name: &str) -> Option<String> {
+        lock(&self.state).settings.get(name).cloned()
+    }
+    fn update_rw_setting(&self, name: &str, value: Option<String>, _write: bool) -> bool {
+        let mut state = lock(&self.state);
+        if !state.settings_read_only {
+            match value {
+                Some(value) => state.settings.insert(name.to_owned(), value),
+                None => state.settings.remove(name),
+            };
+        }
+        !state.settings_read_only
+    }
+    fn run_later(&self, name: &str, delay_secs: i64, run: Box<dyn FnOnce() + Send>) {
+        let mut state = lock(&self.state);
+        let due = state.time + delay_secs;
+        state.timers.insert(
+            name.to_owned(),
+            Timer {
+                due,
+                run,
+            },
+        );
+    }
+    fn now(&self) -> i64 {
+        lock(&self.state).time
+    }
+}
