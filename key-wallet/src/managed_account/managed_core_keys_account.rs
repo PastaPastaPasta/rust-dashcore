@@ -16,18 +16,20 @@ use crate::error::Result;
 use crate::managed_account::address_pool;
 use crate::managed_account::managed_account_trait::ManagedAccountTrait;
 use crate::managed_account::managed_account_type::ManagedAccountType;
+use crate::managed_account::managed_core_funds_account::check_same_type;
 #[cfg(not(feature = "keep-finalized-transactions"))]
 use crate::managed_account::transaction_record::FinalizedSummary;
 use crate::managed_account::transaction_record::TransactionDirection;
 use crate::transaction_checking::account_checker::AccountMatch;
-use crate::transaction_checking::transaction_router::TransactionType;
+use crate::transaction_checking::transaction_router::{AccountTypeToCheck, TransactionType};
 use crate::transaction_checking::TransactionContext;
 use crate::Network;
+use dashcore::ephemerealdata::instant_lock::InstantLock;
 use dashcore::prelude::CoreBlockHeight;
 use dashcore::{Transaction, Txid};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(feature = "keep-finalized-transactions"))]
 use std::collections::{HashMap, HashSet};
 
@@ -59,7 +61,7 @@ pub struct ManagedCoreKeysAccount {
     /// `finalized_summaries` — except provider-payload records on
     /// provider-key accounts, which are always retained (see
     /// `Self::drop_finalized_transaction`).
-    pub(super) transactions: BTreeMap<Txid, TransactionRecord>,
+    pub(crate) transactions: BTreeMap<Txid, TransactionRecord>,
     /// Txids of transactions that have been finalized in a chainlocked
     /// block and whose full records have been dropped from
     /// `transactions` to save memory.
@@ -235,6 +237,100 @@ impl ManagedCoreKeysAccount {
         promoted
     }
 
+    /// The records in blocks above `height`.
+    pub(crate) fn recorded_above(&self, height: CoreBlockHeight) -> Vec<Txid> {
+        let mut above = Vec::new();
+        for (txid, record) in &self.transactions {
+            if record.context.is_above(height) {
+                above.push(*txid);
+            }
+        }
+        above
+    }
+
+    /// Drops the records of `txids`. Returns how many there were.
+    pub(crate) fn forget_records(&mut self, txids: &BTreeSet<Txid>) -> usize {
+        let mut forgotten = 0;
+        for txid in txids {
+            if self.transactions.remove(txid).is_some() {
+                forgotten += 1;
+            }
+        }
+        forgotten
+    }
+
+    /// Moves the record of `txid` out of its block.
+    pub(crate) fn unconfirm_record(&mut self, txid: &Txid) {
+        if let Some(mut record) = self.transactions.remove(txid) {
+            record.context = TransactionContext::Mempool;
+            self.transactions.insert(*txid, record);
+        }
+    }
+
+    /// Notes `lock` on the record of `txid` unless a block confirms it. Returns whether it did.
+    pub(crate) fn lock_record(&mut self, txid: &Txid, lock: &InstantLock) -> bool {
+        let Some(mut record) = self.transactions.remove(txid) else {
+            return false;
+        };
+        let unconfirmed = !record.context.confirmed();
+        if unconfirmed {
+            record.context = TransactionContext::InstantSend(lock.clone());
+        }
+        self.transactions.insert(*txid, record);
+        unconfirmed
+    }
+
+    /// Gives the record of `txid` this `context` and returns it.
+    pub(crate) fn set_context(
+        &mut self,
+        txid: &Txid,
+        context: &TransactionContext,
+    ) -> Option<TransactionRecord> {
+        let mut record = self.transactions.remove(txid)?;
+        record.context = context.clone();
+        let updated = record.clone();
+        self.transactions.insert(*txid, record);
+        Some(updated)
+    }
+
+    /// Gives the unconfirmed record of `txid` this block `context` and returns it, when the
+    /// account is of one of `relevant_types`.
+    pub(crate) fn promote(
+        &mut self,
+        txid: &Txid,
+        context: &TransactionContext,
+        relevant_types: &[AccountTypeToCheck],
+    ) -> Option<TransactionRecord> {
+        let account_type = checked_type(&self.managed_account_type)?;
+        if !is_one_of(&account_type, relevant_types) || self.is_finalized(txid) {
+            return None;
+        }
+        let unconfirmed = match self.transactions.get(txid) {
+            Some(record) => !record.context.confirmed(),
+            None => false,
+        };
+        if !unconfirmed {
+            return None;
+        }
+        self.set_context(txid, context)
+    }
+
+    /// Drops the record of `txid` when `context` is final, unless records are kept.
+    #[cfg(not(feature = "keep-finalized-transactions"))]
+    pub(crate) fn finalize_in(&mut self, txid: &Txid, context: &TransactionContext) {
+        if context.is_chain_locked() {
+            self.drop_finalized_transaction(txid);
+        }
+    }
+
+    #[cfg(feature = "keep-finalized-transactions")]
+    pub(crate) fn finalize_in(&mut self, _txid: &Txid, _context: &TransactionContext) {}
+
+    /// The recorded transaction `txid`.
+    pub(crate) fn transaction(&self, txid: &Txid) -> Option<Transaction> {
+        self.transactions.get(txid).map(|record| record.transaction.clone())
+    }
+
     /// The records in blocks at or below `height` that no ChainLock made final yet.
     fn mined_up_to(&self, height: CoreBlockHeight) -> Vec<Txid> {
         let mut mined = Vec::new();
@@ -248,19 +344,19 @@ impl ManagedCoreKeysAccount {
 
     /// [`ManagedAccountTrait::has_transaction`].
     #[cfg(feature = "keep-finalized-transactions")]
-    pub(super) fn knows_transaction(&self, txid: &Txid) -> bool {
+    pub(crate) fn knows_transaction(&self, txid: &Txid) -> bool {
         self.transactions.contains_key(txid)
     }
 
     /// [`ManagedAccountTrait::has_transaction`].
     #[cfg(not(feature = "keep-finalized-transactions"))]
-    pub(super) fn knows_transaction(&self, txid: &Txid) -> bool {
+    pub(crate) fn knows_transaction(&self, txid: &Txid) -> bool {
         self.transactions.contains_key(txid) || self.finalized_txids.contains(txid)
     }
 
     /// [`ManagedAccountTrait::transaction_is_finalized`].
     #[cfg(feature = "keep-finalized-transactions")]
-    pub(super) fn is_finalized(&self, txid: &Txid) -> bool {
+    pub(crate) fn is_finalized(&self, txid: &Txid) -> bool {
         match self.transactions.get(txid) {
             Some(record) => record.context.is_chain_locked(),
             None => false,
@@ -269,7 +365,7 @@ impl ManagedCoreKeysAccount {
 
     /// [`ManagedAccountTrait::transaction_is_finalized`].
     #[cfg(not(feature = "keep-finalized-transactions"))]
-    pub(super) fn is_finalized(&self, txid: &Txid) -> bool {
+    pub(crate) fn is_finalized(&self, txid: &Txid) -> bool {
         self.finalized_txids.contains(txid)
     }
 
@@ -363,10 +459,7 @@ impl ManagedCoreKeysAccount {
         // rescan from storage), drop the full record now and keep only the
         // txid in `finalized_txids`. No-op when the feature is on (we want
         // to keep the full record).
-        #[cfg(not(feature = "keep-finalized-transactions"))]
-        if context.is_chain_locked() {
-            self.drop_finalized_transaction(&txid);
-        }
+        self.finalize_in(&txid, &context);
 
         record
     }
@@ -387,49 +480,48 @@ impl ManagedCoreKeysAccount {
 
         // Already finalized via a chainlock: the tx is immutable —
         // no record update, no event needed.
-        if self.transaction_is_finalized(&txid) {
+        if self.is_finalized(&txid) {
             return None;
         }
 
-        if !self.has_transaction(&txid) {
+        if !self.knows_transaction(&txid) {
             // Genuinely new sighting — delegate to record_transaction
             // (which handles finalize-on-record itself).
             let record = self.record_transaction(tx, account_match, context, transaction_type);
             return Some(record);
         }
 
-        let mut changed = false;
-        if let Some(tx_record) = self.transactions.get_mut(&txid) {
-            debug_assert_eq!(
-                tx_record.transaction_type,
-                transaction_type,
-                "transaction_type changed between recordings for {}",
-                tx.txid()
-            );
-            if tx_record.context != context {
-                let was_confirmed = tx_record.context.confirmed();
-                tx_record.update_context(context.clone());
-                changed = !was_confirmed;
-            }
-        }
-
+        let mut record = self.transactions.remove(&txid)?;
+        check_same_type(&record, transaction_type);
+        let was_confirmed = record.context.confirmed();
+        let changed = !was_confirmed && record.context != context;
+        record.context = context.clone();
         let record_after = if changed {
-            self.transactions.get(&txid).cloned()
+            Some(record.clone())
         } else {
             None
         };
+        self.transactions.insert(txid, record);
 
-        // Drop the full record on chainlock when the feature is off; the
-        // surrounding block-confirmation event has already updated context.
-        #[cfg(not(feature = "keep-finalized-transactions"))]
-        if context.is_chain_locked() {
-            self.drop_finalized_transaction(&txid);
-        }
-
-        let _ = account_match;
+        // The surrounding block-confirmation event has already updated context.
+        self.finalize_in(&txid, &context);
 
         record_after
     }
+}
+
+/// The type an account is checked as. `None` for Platform payment accounts, which operate on
+/// Dash Platform.
+fn checked_type(account_type: &ManagedAccountType) -> Option<AccountTypeToCheck> {
+    AccountTypeToCheck::try_from(account_type).ok()
+}
+
+fn is_one_of(account_type: &AccountTypeToCheck, types: &[AccountTypeToCheck]) -> bool {
+    let mut index = 0;
+    while index < types.len() && types[index] != *account_type {
+        index += 1;
+    }
+    index < types.len()
 }
 
 impl ManagedAccountTrait for ManagedCoreKeysAccount {

@@ -6,20 +6,23 @@
 pub(crate) use super::account_checker::TransactionCheckResult;
 use super::account_checker::{AccountMatch, DerivedAddressInfo};
 use super::transaction_context::TransactionContext;
-use super::transaction_router::{AccountTypeToCheck, TransactionRouter};
+use super::transaction_router::{AccountTypeToCheck, TransactionRouter, TransactionType};
 use crate::account::AccountType;
-use crate::managed_account::managed_account_trait::ManagedAccountTrait;
-use crate::managed_account::transaction_record::{InputDetail, TransactionRecord};
-use crate::managed_account::ManagedAccountRef;
+use crate::managed_account::account_step::AccountStep;
+use crate::managed_account::address_pool::AddressInfo;
+use crate::managed_account::managed_account_type::ManagedAccountType;
+use crate::managed_account::transaction_record::{add_checked, in_range, TransactionRecord};
+use crate::managed_account::{ManagedAccountRef, ManagedCoreFundsAccount, ManagedCoreKeysAccount};
 use crate::wallet::managed_wallet_info::locked_outpoints::masternode_collateral;
-use crate::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
 use crate::wallet::managed_wallet_info::ManagedWalletInfo;
-use crate::{KeySource, Wallet};
+use crate::{Network, Wallet};
 use async_trait::async_trait;
 use dashcore::blockdata::transaction::Transaction;
 use dashcore::constants::MAX_MONEY;
+use dashcore::prelude::CoreBlockHeight;
 use dashcore::{Address, Amount, OutPoint, SignedAmount, Txid};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::mem;
 
 /// Extension trait for ManagedWalletInfo to add transaction checking capabilities
 #[async_trait]
@@ -59,128 +62,310 @@ pub trait WalletTransactionChecker {
     ) -> TransactionCheckResult;
 }
 
+/// Marks involved addresses as used and derives the addresses their pools need next.
+struct UseAddresses<'a> {
+    wallet: &'a Wallet,
+    involved: Vec<AddressInfo>,
+    new_addresses: Vec<DerivedAddressInfo>,
+}
+
+impl UseAddresses<'_> {
+    fn on_type(mut self, account_type: &mut ManagedAccountType) -> Self {
+        for info in &self.involved {
+            account_type.mark_address_used(&info.address);
+        }
+        let owner = account_type.to_account_type();
+        let key_source = self.wallet.key_source_for_account(owner);
+        if key_source.can_derive() {
+            let derived = account_type.maintain_gap_limits(&key_source);
+            for (pool_type, info) in derived {
+                self.new_addresses.push(DerivedAddressInfo {
+                    account_type: owner,
+                    pool_type,
+                    info,
+                });
+            }
+        }
+        self
+    }
+}
+
+impl AccountStep for UseAddresses<'_> {
+    fn on_funds(self, account: &mut ManagedCoreFundsAccount) -> Self {
+        self.on_type(&mut account.keys_mut().managed_account_type)
+    }
+
+    fn on_keys(self, account: &mut ManagedCoreKeysAccount) -> Self {
+        self.on_type(&mut account.managed_account_type)
+    }
+}
+
+/// A transaction the wallet was shown, with the wallet-level views its accounts need.
+#[derive(Clone, Copy)]
+struct Sighting<'a> {
+    tx: &'a Transaction,
+    txid: &'a Txid,
+    context: &'a TransactionContext,
+    transaction_type: TransactionType,
+    observed_spent: &'a BTreeMap<OutPoint, CoreBlockHeight>,
+    spent_claims: &'a BTreeMap<OutPoint, Option<Txid>>,
+    /// The transaction's inputs that some account holds as final coins.
+    final_parents: &'a BTreeSet<OutPoint>,
+}
+
+impl Sighting<'_> {
+    fn record_in_funds(
+        &self,
+        account: &mut ManagedCoreFundsAccount,
+        account_match: &AccountMatch,
+    ) -> TransactionRecord {
+        account.record_transaction(
+            self.tx,
+            account_match,
+            self.context.clone(),
+            self.transaction_type,
+            self.observed_spent,
+            self.spent_claims,
+            self.final_parents,
+        )
+    }
+
+    fn record_in_keys(
+        &self,
+        account: &mut ManagedCoreKeysAccount,
+        account_match: &AccountMatch,
+    ) -> TransactionRecord {
+        account.record_transaction(
+            self.tx,
+            account_match,
+            self.context.clone(),
+            self.transaction_type,
+        )
+    }
+}
+
+/// Records gathered by a step.
+struct Records {
+    new: Vec<TransactionRecord>,
+    updated: Vec<TransactionRecord>,
+}
+
+/// Records a transaction no account knows.
+struct RecordNew<'a> {
+    seen: Sighting<'a>,
+    account_match: AccountMatch,
+    records: Records,
+}
+
+impl AccountStep for RecordNew<'_> {
+    fn on_funds(mut self, account: &mut ManagedCoreFundsAccount) -> Self {
+        let record = self.seen.record_in_funds(account, &self.account_match);
+        self.records.new.push(record);
+        self
+    }
+
+    fn on_keys(mut self, account: &mut ManagedCoreKeysAccount) -> Self {
+        let record = self.seen.record_in_keys(account, &self.account_match);
+        self.records.new.push(record);
+        self
+    }
+}
+
+/// Notes an InstantSend lock on an unconfirmed transaction. An account can match without holding
+/// a record, so it is recorded first there: the new coins get the lock flag too.
+struct RecordLocked<'a> {
+    seen: Sighting<'a>,
+    account_match: AccountMatch,
+    records: Records,
+}
+
+impl AccountStep for RecordLocked<'_> {
+    fn on_funds(mut self, account: &mut ManagedCoreFundsAccount) -> Self {
+        let updated = account.keys_mut().set_context(self.seen.txid, self.seen.context);
+        match updated {
+            Some(record) => self.records.updated.push(record),
+            None => {
+                let record = self.seen.record_in_funds(account, &self.account_match);
+                self.records.new.push(record);
+            }
+        }
+        account.mark_utxos_instant_send(self.seen.txid);
+        self
+    }
+
+    fn on_keys(mut self, account: &mut ManagedCoreKeysAccount) -> Self {
+        let updated = account.set_context(self.seen.txid, self.seen.context);
+        match updated {
+            Some(record) => self.records.updated.push(record),
+            None => {
+                let record = self.seen.record_in_keys(account, &self.account_match);
+                self.records.new.push(record);
+            }
+        }
+        self
+    }
+}
+
+/// Confirms a transaction some account knows.
+struct Confirm<'a> {
+    seen: Sighting<'a>,
+    account_match: AccountMatch,
+    records: Records,
+}
+
+impl Confirm<'_> {
+    fn note(mut self, existed_before: bool, confirmed: Option<TransactionRecord>) -> Self {
+        if let Some(record) = confirmed {
+            if existed_before {
+                self.records.updated.push(record);
+            } else {
+                self.records.new.push(record);
+            }
+        }
+        self
+    }
+}
+
+impl AccountStep for Confirm<'_> {
+    fn on_funds(self, account: &mut ManagedCoreFundsAccount) -> Self {
+        let existed_before = account.keys().knows_transaction(self.seen.txid);
+        let confirmed = account.confirm_transaction(
+            self.seen.tx,
+            &self.account_match,
+            self.seen.context.clone(),
+            self.seen.transaction_type,
+            self.seen.observed_spent,
+            self.seen.spent_claims,
+            self.seen.final_parents,
+        );
+        self.note(existed_before, confirmed)
+    }
+
+    fn on_keys(self, account: &mut ManagedCoreKeysAccount) -> Self {
+        let existed_before = account.knows_transaction(self.seen.txid);
+        let confirmed = account.confirm_transaction(
+            self.seen.tx,
+            &self.account_match,
+            self.seen.context.clone(),
+            self.seen.transaction_type,
+        );
+        self.note(existed_before, confirmed)
+    }
+}
+
+/// Promotes the unconfirmed record of a transaction its accounts no longer match.
+struct Promote<'a> {
+    txid: &'a Txid,
+    context: &'a TransactionContext,
+    relevant_types: &'a [AccountTypeToCheck],
+    updated: Vec<TransactionRecord>,
+}
+
+impl AccountStep for Promote<'_> {
+    fn on_funds(mut self, account: &mut ManagedCoreFundsAccount) -> Self {
+        let promoted = account.keys_mut().promote(self.txid, self.context, self.relevant_types);
+        if let Some(record) = promoted {
+            if self.context.is_chain_locked() {
+                account.settle_spend(self.txid);
+            }
+            account.keys_mut().finalize_in(self.txid, self.context);
+            self.updated.push(record);
+        }
+        self
+    }
+
+    fn on_keys(mut self, account: &mut ManagedCoreKeysAccount) -> Self {
+        let promoted = account.promote(self.txid, self.context, self.relevant_types);
+        if let Some(record) = promoted {
+            account.finalize_in(self.txid, self.context);
+            self.updated.push(record);
+        }
+        self
+    }
+}
+
+/// Corrects the records that spend outputs of `tx` and were recorded before it.
+struct AttributeLateInputs<'a> {
+    tx: &'a Transaction,
+    txid: &'a Txid,
+    network: Network,
+    observed_spent: &'a BTreeMap<OutPoint, CoreBlockHeight>,
+    spent_claims: &'a BTreeMap<OutPoint, Option<Txid>>,
+    updated: Vec<TransactionRecord>,
+}
+
+impl AccountStep for AttributeLateInputs<'_> {
+    fn on_funds(mut self, account: &mut ManagedCoreFundsAccount) -> Self {
+        let mut index = 0;
+        while index < self.tx.output.len() {
+            let outpoint = OutPoint {
+                txid: *self.txid,
+                vout: index as u32,
+            };
+            let corrected = account.attribute_late_input(
+                &outpoint,
+                &self.tx.output[index],
+                self.network,
+                self.observed_spent,
+                self.spent_claims,
+            );
+            for record in corrected {
+                self.updated = with_updated(self.updated, record);
+            }
+            index += 1;
+        }
+        self
+    }
+}
+
+/// `records` with `record` in place of any earlier version of it.
+fn with_updated(
+    records: Vec<TransactionRecord>,
+    record: TransactionRecord,
+) -> Vec<TransactionRecord> {
+    let mut kept = Vec::new();
+    for other in records {
+        if other.txid != record.txid || other.account_type != record.account_type {
+            kept.push(other);
+        }
+    }
+    kept.push(record);
+    kept
+}
+
 impl ManagedWalletInfo {
     /// Correct late inputs in existing records; missing account slices use block replay.
     fn attribute_late_inputs(&mut self, tx: &Transaction, result: &mut TransactionCheckResult) {
         let txid = tx.txid();
-        for mut account in self.accounts.all_accounts_mut() {
-            let Some(funds) = account.as_funds_mut() else {
-                continue;
-            };
-            for (vout, output) in tx.output.iter().enumerate() {
-                let outpoint = OutPoint::new(txid, vout as u32);
-                if !funds.is_outpoint_spent(&outpoint) {
-                    continue;
-                }
-                let Ok(address) = Address::from_script(&output.script_pubkey, self.network) else {
-                    continue;
-                };
-                if !funds.contains_address(&address) {
-                    continue;
-                }
-                let spenders: Vec<_> = funds
-                    .transactions()
-                    .values()
-                    .filter_map(|record| {
-                        let index = record
-                            .transaction
-                            .input
-                            .iter()
-                            .position(|i| i.previous_output == outpoint)?;
-                        if record.input_details.iter().any(|d| d.index == index as u32) {
-                            return None;
-                        }
-                        // Classified the way recording it would now, so a
-                        // re-delivery finds the same roles.
-                        let account_match =
-                            funds.check_transaction_for_match(&record.transaction, None);
-                        let owned = account_match
-                            .as_ref()
-                            .map(AccountMatch::owned_addresses)
-                            .unwrap_or_default();
-                        let outputs = TransactionRecord::output_details_for(
-                            &record.transaction,
-                            self.network,
-                            true,
-                            &owned,
-                        );
-                        Some((record.txid, index as u32, outputs))
-                    })
-                    .collect();
-                for (spender_txid, index, outputs) in spenders {
-                    let Some(record) = funds.transactions_mut().get_mut(&spender_txid) else {
-                        continue;
-                    };
-                    let spent = record.input_details.iter().map(|d| d.value);
-                    if !within_money_range(spender_txid, spent.chain([output.value])) {
-                        continue;
-                    }
-                    record.input_details.push(InputDetail {
-                        index,
-                        value: output.value,
-                        address: address.clone(),
-                    });
-                    record.input_details.sort_by_key(|d| d.index);
-                    // Address pools may have expanded since this spender was recorded.
-                    let before = TransactionRecord::owned_indices(&record.output_details);
-                    record.replace_output_details(outputs.clone());
-                    record.recompute_net_and_direction();
-                    let record = record.clone();
-                    // A mined record owns only outputs whose coins were taken
-                    // in: a finalized re-delivery credits just the outputs it
-                    // does not own yet, and so does one after finality pruned
-                    // the record to its summary.
-                    if record.context.confirmed() {
-                        let adopted_indices =
-                            &TransactionRecord::owned_indices(&record.output_details) - &before;
-                        let adopted: Vec<_> = outputs
-                            .iter()
-                            .filter(|d| adopted_indices.contains(&d.index))
-                            .cloned()
-                            .collect();
-                        funds.take_in_mined_outputs(
-                            &record.transaction,
-                            &record.context,
-                            &adopted,
-                            &self.observed_spent_outpoints,
-                            &self.spent_claims,
-                        );
-                    }
-                    result
-                        .updated_records
-                        .retain(|r| r.txid != record.txid || r.account_type != record.account_type);
-                    result.updated_records.push(record);
-                }
+        let updated = mem::take(&mut result.updated_records);
+        let attributed = self.accounts.step_all(AttributeLateInputs {
+            tx,
+            txid: &txid,
+            network: self.network,
+            observed_spent: &self.observed_spent_outpoints,
+            spent_claims: &self.spent_claims,
+            updated,
+        });
+        result.updated_records = attributed.updated;
+    }
+
+    /// Whether the account of `account_match` takes part in a settle round for `txid`. Without
+    /// `include_recorded`, only accounts holding no record of it do. With it, a funds account
+    /// that holds it finalized without a record or a summary does not: such an account tells a
+    /// new output by its address being unused, so it must not settle before it confirms.
+    fn settles(&self, account_match: &AccountMatch, txid: &Txid, include_recorded: bool) -> bool {
+        let account = self.accounts.get_by_account_type_match(&account_match.account_type_match);
+        match account {
+            Some(ManagedAccountRef::Funds(account)) if include_recorded => {
+                !account.keys().finalized_without_summary(txid)
             }
+            Some(account) => include_recorded || !account.transactions().contains_key(txid),
+            None => include_recorded,
         }
     }
 
-    /// Returns the matches in `matches` whose account holds no record of `txid`.
-    fn matches_without_record(&self, matches: &[AccountMatch], txid: &Txid) -> Vec<AccountMatch> {
-        matches
-            .iter()
-            .filter(|m| {
-                self.accounts
-                    .get_by_account_type_match(&m.account_type_match)
-                    .is_some_and(|account| !account.transactions().contains_key(txid))
-            })
-            .cloned()
-            .collect()
-    }
-
-    /// Whether the funds account of `account_match` holds `txid` finalized without a record or a
-    /// summary. Such an account tells a new output by its address being unused, so it must not
-    /// settle before it confirms.
-    fn finalized_without_summary(&self, account_match: &AccountMatch, txid: &Txid) -> bool {
-        matches!(
-            self.accounts.get_by_account_type_match(&account_match.account_type_match),
-            Some(ManagedAccountRef::Funds(account)) if account.keys().finalized_without_summary(txid)
-        )
-    }
-
     /// Marks the addresses the matches in `result` involve as used and checks `tx` again until
-    /// nothing new is derived. Without `include_recorded`, only accounts holding no record of `tx`
-    /// take part. With it, funds accounts holding `tx` finalized without a summary are left out.
+    /// nothing new is derived. See [`Self::settles`] for the accounts that take part.
     /// Then reports each derived address as its pool now holds it.
     fn use_addresses_until_settled(
         &mut self,
@@ -191,44 +376,57 @@ impl ManagedWalletInfo {
         include_recorded: bool,
     ) {
         let txid = tx.txid();
-        loop {
-            let matches = if include_recorded {
-                let settles = |m: &&AccountMatch| !self.finalized_without_summary(m, &txid);
-                result.affected_accounts.iter().filter(settles).cloned().collect()
-            } else {
-                self.matches_without_record(&result.affected_accounts, &txid)
-            };
-            if !self.use_involved_addresses(wallet, &matches, &mut result.new_addresses) {
-                break;
-            }
+        while self.settle_round(wallet, &txid, result, include_recorded) {
             let rechecked = self.accounts.check_transaction(tx, relevant_types);
             result.affected_accounts = rechecked.affected_accounts;
             result.total_received = rechecked.total_received;
             result.total_sent = rechecked.total_sent;
         }
-        self.refresh_reported_addresses(&mut result.new_addresses);
+        let reported = mem::take(&mut result.new_addresses);
+        result.new_addresses = self.refreshed(reported);
     }
 
-    /// Replaces each entry of `new_addresses` with its account's current info, which a later
-    /// settle round may have marked used.
-    fn refresh_reported_addresses(&self, new_addresses: &mut [DerivedAddressInfo]) {
-        if new_addresses.is_empty() {
-            return;
-        }
-        let accounts: HashMap<AccountType, ManagedAccountRef<'_>> = self
-            .accounts
-            .all_accounts()
-            .into_iter()
-            .map(|account| (account.managed_account_type().to_account_type(), account))
-            .collect();
-        for reported in new_addresses {
-            let current = accounts.get(&reported.account_type).and_then(|account| {
-                account.managed_account_type().get_address_info(&reported.info.address)
-            });
-            if let Some(current) = current {
-                reported.info = current;
+    /// One round of [`Self::use_addresses_until_settled`]. Returns whether it derived any
+    /// address.
+    fn settle_round(
+        &mut self,
+        wallet: &Wallet,
+        txid: &Txid,
+        result: &mut TransactionCheckResult,
+        include_recorded: bool,
+    ) -> bool {
+        let mut matches = Vec::new();
+        for account_match in &result.affected_accounts {
+            if self.settles(account_match, txid, include_recorded) {
+                matches.push(account_match.clone());
             }
         }
+        self.use_involved_addresses(wallet, &matches, &mut result.new_addresses)
+    }
+
+    /// `reported` with each entry's current info, which a later settle round may have marked
+    /// used.
+    fn refreshed(&self, reported: Vec<DerivedAddressInfo>) -> Vec<DerivedAddressInfo> {
+        let mut refreshed = Vec::new();
+        for mut entry in reported {
+            if let Some(info) = self.current_info(&entry.account_type, &entry.info.address) {
+                entry.info = info;
+            }
+            refreshed.push(entry);
+        }
+        refreshed
+    }
+
+    /// What the account of `account_type` holds for `address`.
+    fn current_info(&self, account_type: &AccountType, address: &Address) -> Option<AddressInfo> {
+        let mut current = None;
+        for account in self.accounts.all_accounts() {
+            let managed_type = &account.keys_account().managed_account_type;
+            if managed_type.to_account_type() == *account_type {
+                current = managed_type.get_address_info(address);
+            }
+        }
+        current
     }
 
     /// Mark every address `affected` involves as used and extend the address
@@ -240,44 +438,20 @@ impl ManagedWalletInfo {
         affected: &[AccountMatch],
         new_addresses: &mut Vec<DerivedAddressInfo>,
     ) -> bool {
-        let derived_before = new_addresses.len();
+        let mut derived_any = false;
         for account_match in affected {
-            let Some(mut account) =
-                self.accounts.get_by_account_type_match_mut(&account_match.account_type_match)
-            else {
-                continue;
-            };
-            for address_info in account_match.account_type_match.all_involved_addresses() {
-                account.mark_address_used(&address_info.address);
-            }
-
-            let owning_account_type = account.managed_account_type().to_account_type();
-            let key_source = wallet.key_source_for_account(owning_account_type);
-            if matches!(key_source, KeySource::NoKeySource) {
-                continue;
-            }
-            for pool in account.managed_account_type_mut().address_pools_mut() {
-                let pool_type = pool.pool_type();
-                match pool.maintain_gap_limit(&key_source) {
-                    Ok(infos) => {
-                        new_addresses.extend(infos.into_iter().map(|info| DerivedAddressInfo {
-                            account_type: owning_account_type,
-                            pool_type,
-                            info,
-                        }))
-                    }
-                    Err(e) => {
-                        tracing::error!(
-                            account_index = ?account_match.account_type_match.account_index(),
-                            pool_type = ?pool_type,
-                            error = %e,
-                            "Failed to maintain gap limit for address pool"
-                        );
-                    }
-                }
-            }
+            let used = self.accounts.step_match(
+                &account_match.account_type_match,
+                UseAddresses {
+                    wallet,
+                    involved: account_match.account_type_match.all_involved_addresses(),
+                    new_addresses: Vec::new(),
+                },
+            );
+            derived_any = derived_any || !used.new_addresses.is_empty();
+            new_addresses.extend(used.new_addresses);
         }
-        new_addresses.len() > derived_before
+        derived_any
     }
 
     /// Promote records whose first sighting already consumed the live UTXO
@@ -290,59 +464,42 @@ impl ManagedWalletInfo {
     /// record's context is changed.
     fn promote_stored_transaction_context(
         &mut self,
-        txid: &dashcore::Txid,
+        txid: &Txid,
         context: &TransactionContext,
         relevant_types: &[AccountTypeToCheck],
         result: &mut TransactionCheckResult,
     ) {
-        debug_assert!(context.confirmed());
-
-        for mut account in self.accounts.all_accounts_mut() {
-            let Ok(account_type) = AccountTypeToCheck::try_from(account.managed_account_type())
-            else {
-                continue;
-            };
-            if !relevant_types.contains(&account_type) || account.transaction_is_finalized(txid) {
-                continue;
-            }
-
-            let Some(record) = account.transactions_mut().get_mut(txid) else {
-                continue;
-            };
-            if record.is_confirmed() {
-                continue;
-            }
-
-            record.update_context(context.clone());
-            let updated = record.clone();
-
-            if context.is_chain_locked() {
-                if let crate::managed_account::ManagedAccountRefMut::Funds(funds) = &mut account {
-                    funds.settle_spend(txid);
-                }
-            }
-
-            // Match the existing finalized-record retention policy after the
-            // event payload has captured the promoted context.
-            #[cfg(not(feature = "keep-finalized-transactions"))]
-            if context.is_chain_locked() {
-                match &mut account {
-                    crate::managed_account::ManagedAccountRefMut::Funds(funds) => {
-                        funds.keys_mut().drop_finalized_transaction(txid)
-                    }
-                    crate::managed_account::ManagedAccountRefMut::Keys(keys) => {
-                        keys.drop_finalized_transaction(txid)
-                    }
-                }
-            }
-
-            result.updated_records.push(updated);
-        }
-
+        let promoted = self.accounts.step_all(Promote {
+            txid,
+            context,
+            relevant_types,
+            updated: Vec::new(),
+        });
+        result.updated_records.extend(promoted.updated);
         if !result.updated_records.is_empty() {
             result.is_relevant = true;
             result.is_new_transaction = false;
         }
+    }
+
+    /// Whether any account knows `txid`.
+    fn knows_transaction(&self, txid: &Txid) -> bool {
+        let mut known = false;
+        for account in self.accounts.all_accounts() {
+            known = known || account.has_transaction(txid);
+        }
+        known
+    }
+
+    /// Whether any account holds `txid` in a block. Every account is asked, since an account
+    /// whose chainlocked spend has settled no longer matches it. A chainlocked transaction may
+    /// have had its full record dropped.
+    fn holds_confirmed(&self, txid: &Txid) -> bool {
+        let mut confirmed = false;
+        for account in self.accounts.all_accounts() {
+            confirmed = confirmed || account.holds_confirmed(txid);
+        }
+        confirmed
     }
 }
 
@@ -356,69 +513,81 @@ impl WalletTransactionChecker for ManagedWalletInfo {
         update_state: bool,
         update_balance: bool,
     ) -> TransactionCheckResult {
-        if !update_state {
-            return self
-                .check_core_transaction_inner(tx, context, wallet, update_state, update_balance)
-                .await
-                .unwrap_or_default();
-        }
-
-        let collateral = masternode_collateral(tx);
-        let held_before = collateral.is_some_and(|collateral| self.holds_coin(&collateral));
-        let confirmed = context.confirmed();
-
-        let Some(mut result) = self
-            .check_core_transaction_inner(tx, context, wallet, update_state, update_balance)
-            .await
-        else {
-            return TransactionCheckResult::default();
-        };
-
-        // After the accounts recorded `tx`: whether its collateral is this
-        // wallet's depends on what the check found.
-        let locked = collateral.filter(|collateral| {
-            self.lock_masternode_collateral(
-                tx,
-                *collateral,
-                confirmed,
-                held_before,
-                result.is_relevant,
-            )
-        });
-
-        // The balance refresh inside the check ran before the lock, and block
-        // processing passes `update_balance = false`: set the lock flags of
-        // the coins `tx` pays this wallet and of the collateral here.
-        let txid = tx.txid();
-        let outputs = (0..tx.output.len() as u32).map(|vout| OutPoint::new(txid, vout));
-        let flags_changed = self.refresh_lock_flags(outputs.chain(locked));
-
-        if let Some(collateral) = locked {
-            result.locked_outpoints.push(collateral);
-        }
-        if flags_changed && update_balance {
-            self.update_balance();
-        }
-
-        result
+        self.process_transaction(tx, context, wallet, update_state, update_balance)
     }
 }
 
 impl ManagedWalletInfo {
+    /// [`WalletTransactionChecker::check_core_transaction`], which never waits for anything.
+    fn process_transaction(
+        &mut self,
+        tx: &Transaction,
+        context: TransactionContext,
+        wallet: &Wallet,
+        update_state: bool,
+        update_balance: bool,
+    ) -> TransactionCheckResult {
+        if !update_state {
+            return self
+                .check_core_transaction_inner(tx, context, wallet, update_state, update_balance)
+                .unwrap_or_default();
+        }
+
+        let collateral = masternode_collateral(tx);
+        let held_before = match &collateral {
+            Some(collateral) => self.holds_coin(collateral),
+            None => false,
+        };
+        let confirmed = context.confirmed();
+
+        let Some(mut result) =
+            self.check_core_transaction_inner(tx, context, wallet, update_state, update_balance)
+        else {
+            return TransactionCheckResult::default();
+        };
+
+        // The balance refresh inside the check ran before the lock, and block
+        // processing passes `update_balance = false`: set the lock flags of
+        // the coins `tx` pays this wallet and of the collateral here.
+        let mut touched = outputs_of(tx);
+        if let Some(collateral) = collateral {
+            // After the accounts recorded `tx`: whether its collateral is this
+            // wallet's depends on what the check found.
+            let locked = self.lock_masternode_collateral(
+                tx,
+                collateral,
+                confirmed,
+                held_before,
+                result.is_relevant,
+            );
+            if locked {
+                touched.push(collateral);
+                result.locked_outpoints.push(collateral);
+            }
+        }
+        let flags_changed = self.refresh_lock_flags(&touched);
+        if flags_changed && update_balance {
+            self.recompute_balance();
+        }
+
+        result
+    }
+
     /// Everything [`WalletTransactionChecker::check_core_transaction`] does
     /// except keeping coin locks: the caller locks a ProRegTx's collateral and
     /// refreshes the lock flags around it. Returns `None` for a transaction whose
     /// outputs, or whose coins spent from one account, add up past `MAX_MONEY`.
-    async fn check_core_transaction_inner(
+    fn check_core_transaction_inner(
         &mut self,
         tx: &Transaction,
         context: TransactionContext,
-        wallet: &mut Wallet,
+        wallet: &Wallet,
         update_state: bool,
         update_balance: bool,
     ) -> Option<TransactionCheckResult> {
         let txid = tx.txid();
-        if !within_money_range(txid, tx.output.iter().map(|output| output.value)) {
+        if !outputs_in_range(tx) {
+            log_out_of_range(&txid);
             return None;
         }
 
@@ -430,7 +599,8 @@ impl ManagedWalletInfo {
 
         // Check only relevant account types
         let mut result = self.accounts.check_transaction(tx, &relevant_types);
-        if !result.affected_accounts.iter().all(|m| within_money_range(txid, [m.sent])) {
+        if !spends_in_range(&result.affected_accounts) {
+            log_out_of_range(&txid);
             return None;
         }
 
@@ -487,7 +657,7 @@ impl ManagedWalletInfo {
         // `unconfirmed` bucket.
         let external_final_parents = self.accounts.final_parents_of(tx);
 
-        let is_new = !self.accounts.all_accounts().into_iter().any(|a| a.has_transaction(&txid));
+        let is_new = !self.knows_transaction(&txid);
         result.is_new_transaction = is_new;
 
         if !is_new {
@@ -497,16 +667,7 @@ impl ManagedWalletInfo {
                     return Some(result);
                 }
                 // Only accept IS transitions for unconfirmed transactions.
-                // A chainlocked tx may have had its full record dropped
-                // under the default feature config — `transaction_is_finalized`
-                // catches that case via `finalized_txids` and the in-map
-                // record check covers `InBlock`. Every account is asked, since an
-                // account whose chainlocked spend has settled no longer matches it.
-                let already_confirmed = self.accounts.all_accounts().into_iter().any(|account| {
-                    account.transaction_is_finalized(&txid)
-                        || account.transactions().get(&txid).is_some_and(|r| r.is_confirmed())
-                });
-                if already_confirmed {
+                if self.holds_confirmed(&txid) {
                     return Some(result);
                 }
                 // A stale full delivery must leave the lock-only UTXO notification available.
@@ -515,41 +676,32 @@ impl ManagedWalletInfo {
                 // first sight, so its record holds every output. An account already holding the
                 // record only changes context; its derivations travel with the block's new record.
                 self.use_addresses_until_settled(wallet, tx, &relevant_types, &mut result, false);
-                // Mark UTXOs as IS-locked and update the transaction context.
-                // An account can match (its address pool detects the tx) without
-                // already holding a record — backfill via `record_transaction`
-                // before marking UTXOs so the freshly registered UTXOs get the
-                // IS-lock flag too.
-                for account_match in result.affected_accounts.clone() {
-                    let Some(mut account) = self
-                        .accounts
-                        .get_by_account_type_match_mut(&account_match.account_type_match)
-                    else {
-                        continue;
-                    };
-                    if account.transactions().contains_key(&txid) {
-                        account.mark_utxos_instant_send(&txid);
-                        if let Some(record) = account.transactions_mut().get_mut(&txid) {
-                            record.update_context(context.clone());
-                            result.updated_records.push(record.clone());
-                        }
-                    } else {
-                        let record = account.record_transaction_with_observed_spends(
-                            tx,
-                            &account_match,
-                            context.clone(),
-                            tx_type,
-                            &self.observed_spent_outpoints,
-                            &self.spent_claims,
-                            &external_final_parents,
-                        );
-                        account.mark_utxos_instant_send(&txid);
-                        result.new_records.push(record);
-                    }
+                for account_match in &result.affected_accounts {
+                    let locked = self.accounts.step_match(
+                        &account_match.account_type_match,
+                        RecordLocked {
+                            seen: Sighting {
+                                tx,
+                                txid: &txid,
+                                context: &context,
+                                transaction_type: tx_type,
+                                observed_spent: &self.observed_spent_outpoints,
+                                spent_claims: &self.spent_claims,
+                                final_parents: &external_final_parents,
+                            },
+                            account_match: account_match.clone(),
+                            records: Records {
+                                new: Vec::new(),
+                                updated: Vec::new(),
+                            },
+                        },
+                    );
+                    result.new_records.extend(locked.records.new);
+                    result.updated_records.extend(locked.records.updated);
                 }
                 self.attribute_late_inputs(tx, &mut result);
                 if update_balance {
-                    self.update_balance();
+                    self.recompute_balance();
                 }
                 return Some(result);
             }
@@ -565,43 +717,39 @@ impl ManagedWalletInfo {
         self.use_addresses_until_settled(wallet, tx, &relevant_types, &mut result, true);
 
         // Process each affected account
-        for account_match in result.affected_accounts.clone() {
-            let Some(mut account) =
-                self.accounts.get_by_account_type_match_mut(&account_match.account_type_match)
-            else {
-                continue;
+        for account_match in &result.affected_accounts {
+            let seen = Sighting {
+                tx,
+                txid: &txid,
+                context: &context,
+                transaction_type: tx_type,
+                observed_spent: &self.observed_spent_outpoints,
+                spent_claims: &self.spent_claims,
+                final_parents: &external_final_parents,
             };
-
-            if is_new {
-                let record = account.record_transaction_with_observed_spends(
-                    tx,
-                    &account_match,
-                    context.clone(),
-                    tx_type,
-                    &self.observed_spent_outpoints,
-                    &self.spent_claims,
-                    &external_final_parents,
-                );
-                result.new_records.push(record);
+            let records = Records {
+                new: Vec::new(),
+                updated: Vec::new(),
+            };
+            let account_type_match = &account_match.account_type_match;
+            let account_match = account_match.clone();
+            let records = if is_new {
+                let step = RecordNew {
+                    seen,
+                    account_match,
+                    records,
+                };
+                self.accounts.step_match(account_type_match, step).records
             } else {
-                let existed_before = account.has_transaction(&tx.txid());
-                let confirmed = account.confirm_transaction_with_observed_spends(
-                    tx,
-                    &account_match,
-                    context.clone(),
-                    tx_type,
-                    &self.observed_spent_outpoints,
-                    &self.spent_claims,
-                    &external_final_parents,
-                );
-                if let Some(record) = confirmed {
-                    if existed_before {
-                        result.updated_records.push(record);
-                    } else {
-                        result.new_records.push(record);
-                    }
-                }
-            }
+                let step = Confirm {
+                    seen,
+                    account_match,
+                    records,
+                };
+                self.accounts.step_match(account_type_match, step).records
+            };
+            result.new_records.extend(records.new);
+            result.updated_records.extend(records.updated);
         }
         self.use_involved_addresses(wallet, &result.affected_accounts, &mut result.new_addresses);
 
@@ -613,35 +761,64 @@ impl ManagedWalletInfo {
                 self.instant_send_locks.insert(txid);
             }
 
-            let wallet_net = result.total_received as i64 - result.total_sent as i64;
-            tracing::info!(
-                txid = %tx.txid(),
-                context = %context,
-                net_change = %SignedAmount::from_sat(wallet_net),
-                received = %Amount::from_sat(result.total_received),
-                sent = %Amount::from_sat(result.total_sent),
-                "New wallet transaction detected"
-            );
+            log_new_transaction(&txid, &context, &result);
         }
 
         if update_balance {
-            self.update_balance();
+            self.recompute_balance();
         }
 
         Some(result)
     }
 }
 
-/// Whether `amounts` add up to at most `MAX_MONEY`, warning for `txid` when not.
-/// Core's `CheckTransaction` and `CheckTxInputs` apply the same bound, so the
-/// amounts of a valid transaction fit an `i64`.
-fn within_money_range(txid: Txid, amounts: impl IntoIterator<Item = u64>) -> bool {
-    let sum = amounts.into_iter().try_fold(0, u64::checked_add);
-    let within = sum.is_some_and(|sum| sum <= MAX_MONEY);
-    if !within {
-        tracing::warn!(%txid, "Ignoring transaction amounts beyond MAX_MONEY");
+fn outputs_of(tx: &Transaction) -> Vec<OutPoint> {
+    let txid = tx.txid();
+    let mut outpoints = Vec::new();
+    let mut index = 0;
+    while index < tx.output.len() {
+        outpoints.push(OutPoint {
+            txid,
+            vout: index as u32,
+        });
+        index += 1;
+    }
+    outpoints
+}
+
+/// Whether the outputs of `tx` add up to at most `MAX_MONEY`. Core's `CheckTransaction` applies
+/// the same bound, so the amounts of a valid transaction fit an `i64`.
+fn outputs_in_range(tx: &Transaction) -> bool {
+    let mut sum = Some(0);
+    for output in &tx.output {
+        sum = add_checked(sum, output.value);
+    }
+    in_range(sum)
+}
+
+/// Whether what each match spends is at most `MAX_MONEY`, the bound of Core's `CheckTxInputs`.
+fn spends_in_range(matches: &[AccountMatch]) -> bool {
+    let mut within = true;
+    for account_match in matches {
+        within = within && account_match.sent <= MAX_MONEY;
     }
     within
+}
+
+fn log_out_of_range(txid: &Txid) {
+    tracing::warn!(%txid, "Ignoring transaction amounts beyond MAX_MONEY");
+}
+
+fn log_new_transaction(txid: &Txid, context: &TransactionContext, result: &TransactionCheckResult) {
+    let wallet_net = result.total_received as i64 - result.total_sent as i64;
+    tracing::info!(
+        txid = %txid,
+        context = %context,
+        net_change = %SignedAmount::from_sat(wallet_net),
+        received = %Amount::from_sat(result.total_received),
+        sent = %Amount::from_sat(result.total_sent),
+        "New wallet transaction detected"
+    );
 }
 
 #[cfg(test)]
@@ -667,6 +844,7 @@ mod tests {
     use crate::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
     use crate::wallet::{ManagedWalletInfo, Wallet};
     use crate::ChildIndex;
+    use crate::KeySource;
     use crate::{AccountType, Network};
     use dashcore::blockdata::script::ScriptBuf;
     use dashcore::blockdata::transaction::special_transaction::asset_lock::AssetLockPayload;

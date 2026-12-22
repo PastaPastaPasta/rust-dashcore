@@ -8,10 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::managed_account_operations::ManagedAccountOperations;
 use crate::account::{AccountType, ManagedAccountTrait};
 use crate::managed_account::managed_account_collection::ManagedAccountCollection;
-use crate::managed_account::managed_account_ref::ManagedAccountRefMut;
 use crate::managed_account::managed_account_type::ManagedAccountType;
 use crate::managed_account::ManagedCoreFundsAccount;
-use crate::transaction_checking::TransactionContext;
 use crate::transaction_checking::WalletTransactionChecker;
 use crate::wallet::managed_wallet_info::transaction_building::AccountTypePreference;
 use crate::wallet::managed_wallet_info::TransactionRecord;
@@ -366,57 +364,15 @@ impl WalletInfoInterface for ManagedWalletInfo {
     }
 
     fn apply_chain_lock(&mut self, chain_lock: ChainLock) -> ApplyChainLockOutcome {
-        let cl_height = chain_lock.block_height;
-        let mut locked_transactions: BTreeMap<AccountType, Vec<Txid>> = BTreeMap::new();
-
-        // Promote across every account: funds-bearing (Standard,
-        // CoinJoin, DashPay) and keys-only (identity, asset-lock,
-        // provider, platform-payment). Keys-only accounts hold
-        // transactions such as identity registrations and asset locks
-        // that under the default `keep-finalized-transactions=false`
-        // feature must be dropped to bound memory once chainlocked,
-        // exactly like funds-account txs.
-        for account in self.accounts.all_accounts_mut() {
-            let (account_type, finalized_txids) = match account {
-                ManagedAccountRefMut::Funds(funds) => (
-                    funds.managed_account_type().to_account_type(),
-                    funds.apply_chain_lock(cl_height),
-                ),
-                ManagedAccountRefMut::Keys(keys) => (
-                    keys.managed_account_type().to_account_type(),
-                    keys.apply_chain_lock(cl_height),
-                ),
-            };
-            if !finalized_txids.is_empty() {
-                locked_transactions.insert(account_type, finalized_txids);
-            }
-        }
-
-        let advance = self
-            .metadata
-            .last_applied_chain_lock
-            .as_ref()
-            .is_none_or(|existing| cl_height > existing.block_height);
-        if advance {
-            self.metadata.last_applied_chain_lock = Some(chain_lock);
-        }
-
-        // Evict observed-spent entries the promotion above just made final.
-        // Must run after both the per-account promotion and the metadata
-        // advance, so the finality boundary reflects this chainlock.
-        self.prune_finalized_observed_spends();
-
+        let (promoted, metadata_advanced) = self.finalize_up_to(chain_lock);
         ApplyChainLockOutcome {
-            locked_transactions,
-            metadata_advanced: advance,
+            locked_transactions: promoted.into_iter().collect(),
+            metadata_advanced,
         }
     }
 
     fn note_chain_lock_height(&mut self, height: CoreBlockHeight) {
-        if self.noted_chain_lock_height.is_none_or(|noted| height > noted) {
-            self.noted_chain_lock_height = Some(height);
-            self.prune_finalized_observed_spends();
-        }
+        self.note_final_height(height);
     }
 
     fn update_last_synced(&mut self, timestamp: u64) {
@@ -505,18 +461,7 @@ impl WalletInfoInterface for ManagedWalletInfo {
     }
 
     fn update_balance(&mut self) {
-        // The locked bucket is read from each coin's lock flag, which follows
-        // the wallet's lock set; bring every flag up to date first.
-        self.refresh_all_lock_flags();
-
-        // Only funds-bearing accounts contribute to the wallet balance.
-        let mut balance = WalletCoreBalance::default();
-        let last_processed_height = self.last_processed_height();
-        for funds in self.accounts.all_funding_accounts_mut() {
-            funds.update_balance(last_processed_height);
-            balance += funds.balance;
-        }
-        self.balance = balance;
+        self.recompute_balance();
     }
 
     fn transaction_history(&self) -> Vec<&TransactionRecord> {
@@ -559,84 +504,17 @@ impl WalletInfoInterface for ManagedWalletInfo {
     }
 
     fn update_last_processed_height(&mut self, current_height: u32) {
-        self.metadata.last_processed_height = current_height;
-        // Update cached balance
-        self.update_balance();
+        self.set_last_processed_height(current_height);
     }
 
     fn update_synced_height(&mut self, current_height: u32) {
-        if current_height < self.metadata.synced_height {
-            self.account_generation += 1;
-        }
-        self.metadata.synced_height = current_height;
-        // A newly committed checkpoint can lift the finality boundary when the
-        // chainlock was already ahead of the old synced_height.
-        self.prune_finalized_observed_spends();
+        self.set_synced_height(current_height);
     }
 
     fn truncate_above(&mut self, height: CoreBlockHeight) -> Result<Truncation, Error> {
-        if let Some(chain_lock) =
-            self.last_applied_chain_lock().filter(|chain_lock| height < chain_lock.block_height)
-        {
-            return Err(Error::TruncateBelowChainLock {
-                height,
-                chain_locked: chain_lock.block_height,
-            });
-        }
-
-        let dropped_spends: BTreeSet<OutPoint> = self
-            .observed_spent_outpoints
-            .iter()
-            .filter(|(_, spent_at)| **spent_at > height)
-            .map(|(outpoint, _)| *outpoint)
-            .collect();
-        self.observed_spent_outpoints.retain(|outpoint, _| !dropped_spends.contains(outpoint));
-
-        let mut txids = BTreeSet::new();
-        let mut unconfirmed_txids = BTreeSet::new();
-        let mut restored_outpoints = Vec::new();
-        for account in self.accounts.all_accounts_mut() {
-            match account {
-                ManagedAccountRefMut::Funds(funds) => {
-                    let truncation = funds.truncate_above(
-                        height,
-                        &dropped_spends,
-                        &self.instant_send_locks,
-                        &self.spent_claims,
-                    );
-                    txids.extend(truncation.txids);
-                    unconfirmed_txids.extend(truncation.unconfirmed_txids);
-                    restored_outpoints.extend(truncation.restored_outpoints);
-                }
-                ManagedAccountRefMut::Keys(keys) => {
-                    keys.transactions_mut().retain(|txid, record| {
-                        if record.height().is_none_or(|block| block <= height) {
-                            return true;
-                        }
-                        if self.instant_send_locks.contains(txid) {
-                            record.update_context(TransactionContext::Mempool);
-                            unconfirmed_txids.insert(*txid);
-                            return true;
-                        }
-                        txids.insert(*txid);
-                        false
-                    });
-                }
-            }
-        }
-
-        if height < self.metadata.synced_height {
-            self.account_generation += 1;
-            self.metadata.synced_height = height;
-        }
-        self.metadata.last_processed_height = self.metadata.last_processed_height.min(height);
-        self.update_balance();
-
-        restored_outpoints.sort_unstable();
-        Ok(Truncation {
-            txids: txids.into_iter().collect(),
-            unconfirmed_txids: unconfirmed_txids.into_iter().collect(),
-            restored_outpoints,
+        self.drop_blocks_above(height).map_err(|chain_locked| Error::TruncateBelowChainLock {
+            height,
+            chain_locked,
         })
     }
 
@@ -668,38 +546,7 @@ impl WalletInfoInterface for ManagedWalletInfo {
     }
 
     fn mark_instant_send_utxos(&mut self, txid: &Txid, lock: &InstantLock) -> bool {
-        if !self.instant_send_locks.insert(*txid) {
-            return false;
-        }
-        let mut any_changed = false;
-        // Kept for the sweep below: it needs the locked transaction's inputs,
-        // and this signature carries only its txid.
-        let mut locked_transaction = None;
-        for mut account in self.accounts.all_accounts_mut() {
-            if account.mark_utxos_instant_send(txid) {
-                any_changed = true;
-            }
-            if let Some(record) = account.transactions_mut().get_mut(txid) {
-                if !record.is_confirmed() {
-                    record.update_context(TransactionContext::InstantSend(lock.clone()));
-                    any_changed = true;
-                }
-                if locked_transaction.is_none() {
-                    locked_transaction = Some(record.transaction.clone());
-                }
-            }
-        }
-        // Lock-only callers still settle conflicts when full transaction checking
-        // cannot attribute the transaction, including spends with no owned outputs.
-        let swept = locked_transaction.is_some_and(|tx| {
-            !self.sweep_conflicts(&tx, &TransactionContext::InstantSend(lock.clone())).is_empty()
-        });
-        if any_changed && !swept {
-            // `sweep_conflicts` recomputes on its own when it removes
-            // something, so this only covers the marking-only case.
-            self.update_balance();
-        }
-        any_changed || swept
+        self.lock_transaction(txid, lock)
     }
 
     fn unrecorded_spend_heights(&self, tx: &Transaction) -> BTreeSet<CoreBlockHeight> {
@@ -722,7 +569,7 @@ impl WalletInfoInterface for ManagedWalletInfo {
 mod tests {
     use super::*;
     use crate::test_utils::TestWalletContext;
-    use crate::transaction_checking::BlockInfo;
+    use crate::transaction_checking::{BlockInfo, TransactionContext};
     use crate::wallet::initialization::WalletAccountCreationOptions;
     use dashcore::BlockHash;
 

@@ -4,6 +4,7 @@
 //! that is managed separately from the core wallet structure.
 
 pub mod asset_lock_builder;
+pub(crate) mod chain_events;
 pub mod coin_selection;
 pub mod fee;
 pub mod helpers;
@@ -28,7 +29,7 @@ use crate::ChildIndex;
 use crate::{Network, Wallet};
 use dashcore::blockdata::transaction::OutPoint;
 use dashcore::prelude::CoreBlockHeight;
-use dashcore::{Address, Transaction, Txid};
+use dashcore::{Address, Txid};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -535,50 +536,8 @@ impl ManagedWalletInfo {
             let account = &mut accounts[owner];
             account.take_in_output(utxo, copies, &self.observed_spent_outpoints, None, None);
         }
-        self.refresh_lock_flags(matched);
+        self.refresh_lock_flags(&matched);
         Ok(unmatched)
-    }
-
-    /// Record every outpoint `tx` spends into [`Self::observed_spent_outpoints`]
-    /// at `height`. Insert-only bookkeeping — it never touches account UTXO sets,
-    /// so it is safe to call before `record_transaction` builds a spend's
-    /// `input_details` from the still-present funding UTXO.
-    ///
-    /// A coinbase spends nothing real (its single input is the null prevout), so
-    /// it is skipped. Call this only for block-context transactions
-    /// (`InBlock` / `InChainLockedBlock`); mempool spends must never be recorded
-    /// (see the field doc — an unconfirmed spend may never be mined).
-    pub(crate) fn record_observed_spends(&mut self, tx: &Transaction, height: CoreBlockHeight) {
-        if tx.is_coin_base() {
-            return;
-        }
-        for input in &tx.input {
-            self.observed_spent_outpoints.insert(input.previous_output, height);
-        }
-    }
-
-    /// Evict [`Self::observed_spent_outpoints`] entries at or below the finality
-    /// boundary: `synced_height`, capped by the highest chainlock applied or noted.
-    ///
-    /// An entry `(outpoint, height)` with `height <= boundary` is safe to
-    /// forget: the spend at that height is chain-locked (never reorged out) and
-    /// any funding transaction for the outpoint has been delivered, so no
-    /// redelivery path can re-insert the coin for good
-    /// (dashpay/rust-dashcore#649). A finalized funding transaction can still
-    /// be credited with an output paying an address derived since; the
-    /// re-delivery of its finalized spender marks it spent again.
-    /// No-op until a chainlock has been applied or noted — without a finality
-    /// boundary nothing can be proven final.
-    ///
-    /// Called on chainlock application or noting and on sync-checkpoint commit;
-    /// not age- or recency-based.
-    pub(crate) fn prune_finalized_observed_spends(&mut self) {
-        let applied = self.metadata.last_applied_chain_lock.as_ref().map(|cl| cl.block_height);
-        let Some(final_height) = applied.max(self.noted_chain_lock_height) else {
-            return;
-        };
-        let boundary = final_height.min(self.metadata.synced_height);
-        self.observed_spent_outpoints.retain(|_, height| *height > boundary);
     }
 
     /// Invalidate the wallet's sync certificate when an account is added.

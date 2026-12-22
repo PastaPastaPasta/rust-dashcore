@@ -14,6 +14,7 @@ use core::str::FromStr;
 #[cfg(feature = "serde")]
 use dashcore::address::NetworkUnchecked;
 use dashcore::blockdata::transaction::Transaction;
+use dashcore::constants::MAX_MONEY;
 use dashcore::{TxOut, Txid};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -406,8 +407,21 @@ impl TransactionRecord {
     }
 }
 
+/// `sum` plus `amount`, `None` once a sum overflows.
+pub(crate) fn add_checked(sum: Option<u64>, amount: u64) -> Option<u64> {
+    sum?.checked_add(amount)
+}
+
+/// Whether a sum is at most `MAX_MONEY`.
+pub(crate) fn in_range(sum: Option<u64>) -> bool {
+    match sum {
+        Some(sum) => sum <= MAX_MONEY,
+        None => false,
+    }
+}
+
 /// The address `output` pays, `None` for a script without one.
-fn output_address(output: &TxOut, network: Network) -> Option<Address> {
+pub(crate) fn output_address(output: &TxOut, network: Network) -> Option<Address> {
     Address::from_script(&output.script_pubkey, network).ok()
 }
 

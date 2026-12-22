@@ -9,6 +9,7 @@ use dashcore::blockdata::transaction::OutPoint;
 use dashcore::Transaction;
 
 use crate::account::account_collection::{DashpayAccountKey, PlatformPaymentAccountKey};
+use crate::managed_account::account_step::{external_contact, receiving_contact};
 use crate::managed_account::address_pool::AddressPoolType;
 use crate::managed_account::address_pool::DIP17_GAP_LIMIT;
 use crate::managed_account::managed_account_ref::{
@@ -689,86 +690,66 @@ impl ManagedAccountCollection {
             CoreAccountTypeMatch::StandardBIP44 {
                 account_index,
                 ..
-            } => self.standard_bip44_accounts.get(account_index).map(ManagedAccountRef::Funds),
+            } => funds_ref(self.standard_bip44_accounts.get(account_index)),
             CoreAccountTypeMatch::StandardBIP32 {
                 account_index,
                 ..
-            } => self.standard_bip32_accounts.get(account_index).map(ManagedAccountRef::Funds),
+            } => funds_ref(self.standard_bip32_accounts.get(account_index)),
             CoreAccountTypeMatch::CoinJoin {
                 account_index,
                 ..
-            } => self.coinjoin_accounts.get(account_index).map(ManagedAccountRef::Funds),
+            } => funds_ref(self.coinjoin_accounts.get(account_index)),
             CoreAccountTypeMatch::IdentityRegistration {
                 ..
-            } => self.identity_registration.as_ref().map(ManagedAccountRef::Keys),
+            } => keys_ref(self.identity_registration.as_ref()),
             CoreAccountTypeMatch::IdentityTopUp {
                 account_index,
                 ..
-            } => self.identity_topup.get(account_index).map(ManagedAccountRef::Keys),
+            } => keys_ref(self.identity_topup.get(account_index)),
             CoreAccountTypeMatch::IdentityTopUpNotBound {
                 ..
-            } => self.identity_topup_not_bound.as_ref().map(ManagedAccountRef::Keys),
+            } => keys_ref(self.identity_topup_not_bound.as_ref()),
             CoreAccountTypeMatch::IdentityInvitation {
                 ..
-            } => self.identity_invitation.as_ref().map(ManagedAccountRef::Keys),
+            } => keys_ref(self.identity_invitation.as_ref()),
             CoreAccountTypeMatch::AssetLockAddressTopUp {
                 ..
-            } => self.asset_lock_address_topup.as_ref().map(ManagedAccountRef::Keys),
+            } => keys_ref(self.asset_lock_address_topup.as_ref()),
             CoreAccountTypeMatch::AssetLockShieldedAddressTopUp {
                 ..
-            } => self.asset_lock_shielded_address_topup.as_ref().map(ManagedAccountRef::Keys),
+            } => keys_ref(self.asset_lock_shielded_address_topup.as_ref()),
             CoreAccountTypeMatch::ProviderVotingKeys {
                 ..
-            } => self.provider_voting_keys.as_ref().map(ManagedAccountRef::Keys),
+            } => keys_ref(self.provider_voting_keys.as_ref()),
             CoreAccountTypeMatch::ProviderOwnerKeys {
                 ..
-            } => self.provider_owner_keys.as_ref().map(ManagedAccountRef::Keys),
+            } => keys_ref(self.provider_owner_keys.as_ref()),
             CoreAccountTypeMatch::ProviderOperatorKeys {
                 ..
-            } => self.provider_operator_keys.as_ref().map(ManagedAccountRef::Keys),
+            } => keys_ref(self.provider_operator_keys.as_ref()),
             CoreAccountTypeMatch::ProviderPlatformKeys {
                 ..
-            } => self.provider_platform_keys.as_ref().map(ManagedAccountRef::Keys),
+            } => keys_ref(self.provider_platform_keys.as_ref()),
             CoreAccountTypeMatch::DashpayReceivingFunds {
                 account_index,
                 involved_addresses,
-            } => self
-                .dashpay_receival_accounts
-                .values()
-                .find(|account| match account.managed_account_type() {
-                    ManagedAccountType::DashpayReceivingFunds {
-                        index,
-                        addresses,
-                        ..
-                    } => {
-                        *index == *account_index
-                            && involved_addresses
-                                .iter()
-                                .any(|addr| addresses.contains_address(&addr.address))
-                    }
-                    _ => false,
-                })
-                .map(ManagedAccountRef::Funds),
+            } => {
+                let accounts = &self.dashpay_receival_accounts;
+                match receiving_contact(accounts, account_index, involved_addresses) {
+                    Some(key) => funds_ref(accounts.get(&key)),
+                    None => None,
+                }
+            }
             CoreAccountTypeMatch::DashpayExternalAccount {
                 account_index,
                 involved_addresses,
-            } => self
-                .dashpay_external_accounts
-                .values()
-                .find(|account| match account.managed_account_type() {
-                    ManagedAccountType::DashpayExternalAccount {
-                        index,
-                        addresses,
-                        ..
-                    } => {
-                        *index == *account_index
-                            && involved_addresses
-                                .iter()
-                                .any(|addr| addresses.contains_address(&addr.address))
-                    }
-                    _ => false,
-                })
-                .map(ManagedAccountRef::Funds),
+            } => {
+                let accounts = &self.dashpay_external_accounts;
+                match external_contact(accounts, account_index, involved_addresses) {
+                    Some(key) => funds_ref(accounts.get(&key)),
+                    None => None,
+                }
+            }
         }
     }
 
@@ -896,45 +877,23 @@ impl ManagedAccountCollection {
 
     /// Get all accounts in the collection as [`ManagedAccountRef`] values.
     pub fn all_accounts(&self) -> Vec<ManagedAccountRef<'_>> {
-        let mut accounts = Vec::new();
+        let accounts = push_funds(Vec::new(), &self.standard_bip44_accounts);
+        let accounts = push_funds(accounts, &self.standard_bip32_accounts);
+        let accounts = push_funds(accounts, &self.coinjoin_accounts);
 
-        accounts.extend(self.standard_bip44_accounts.values().map(ManagedAccountRef::Funds));
-        accounts.extend(self.standard_bip32_accounts.values().map(ManagedAccountRef::Funds));
-        accounts.extend(self.coinjoin_accounts.values().map(ManagedAccountRef::Funds));
+        let accounts = push_key_account(accounts, &self.identity_registration);
+        let accounts = push_keys(accounts, &self.identity_topup);
+        let accounts = push_key_account(accounts, &self.identity_topup_not_bound);
+        let accounts = push_key_account(accounts, &self.identity_invitation);
+        let accounts = push_key_account(accounts, &self.asset_lock_address_topup);
+        let accounts = push_key_account(accounts, &self.asset_lock_shielded_address_topup);
+        let accounts = push_key_account(accounts, &self.provider_voting_keys);
+        let accounts = push_key_account(accounts, &self.provider_owner_keys);
+        let accounts = push_key_account(accounts, &self.provider_operator_keys);
+        let accounts = push_key_account(accounts, &self.provider_platform_keys);
 
-        if let Some(account) = &self.identity_registration {
-            accounts.push(ManagedAccountRef::Keys(account));
-        }
-        accounts.extend(self.identity_topup.values().map(ManagedAccountRef::Keys));
-        if let Some(account) = &self.identity_topup_not_bound {
-            accounts.push(ManagedAccountRef::Keys(account));
-        }
-        if let Some(account) = &self.identity_invitation {
-            accounts.push(ManagedAccountRef::Keys(account));
-        }
-        if let Some(account) = &self.asset_lock_address_topup {
-            accounts.push(ManagedAccountRef::Keys(account));
-        }
-        if let Some(account) = &self.asset_lock_shielded_address_topup {
-            accounts.push(ManagedAccountRef::Keys(account));
-        }
-        if let Some(account) = &self.provider_voting_keys {
-            accounts.push(ManagedAccountRef::Keys(account));
-        }
-        if let Some(account) = &self.provider_owner_keys {
-            accounts.push(ManagedAccountRef::Keys(account));
-        }
-        if let Some(account) = &self.provider_operator_keys {
-            accounts.push(ManagedAccountRef::Keys(account));
-        }
-        if let Some(account) = &self.provider_platform_keys {
-            accounts.push(ManagedAccountRef::Keys(account));
-        }
-
-        accounts.extend(self.dashpay_receival_accounts.values().map(ManagedAccountRef::Funds));
-        accounts.extend(self.dashpay_external_accounts.values().map(ManagedAccountRef::Funds));
-
-        accounts
+        let accounts = push_funds(accounts, &self.dashpay_receival_accounts);
+        push_funds(accounts, &self.dashpay_external_accounts)
     }
 
     /// Union, across every funds-bearing account, of the outpoints among
@@ -1035,10 +994,18 @@ impl ManagedAccountCollection {
     /// [`Self::all_accounts`], which also still includes it.
     pub fn all_funding_accounts(&self) -> Vec<&ManagedCoreFundsAccount> {
         let mut accounts = Vec::new();
-        accounts.extend(self.standard_bip44_accounts.values());
-        accounts.extend(self.standard_bip32_accounts.values());
-        accounts.extend(self.coinjoin_accounts.values());
-        accounts.extend(self.dashpay_receival_accounts.values());
+        for account in self.standard_bip44_accounts.values() {
+            accounts.push(account);
+        }
+        for account in self.standard_bip32_accounts.values() {
+            accounts.push(account);
+        }
+        for account in self.coinjoin_accounts.values() {
+            accounts.push(account);
+        }
+        for account in self.dashpay_receival_accounts.values() {
+            accounts.push(account);
+        }
         accounts
     }
 
@@ -1143,6 +1110,46 @@ impl ManagedAccountCollection {
     ) -> Option<&mut ManagedPlatformAccount> {
         self.platform_payment_accounts.get_mut(key)
     }
+}
+
+fn funds_ref(account: Option<&ManagedCoreFundsAccount>) -> Option<ManagedAccountRef<'_>> {
+    let account = account?;
+    Some(ManagedAccountRef::Funds(account))
+}
+
+fn keys_ref(account: Option<&ManagedCoreKeysAccount>) -> Option<ManagedAccountRef<'_>> {
+    let account = account?;
+    Some(ManagedAccountRef::Keys(account))
+}
+
+fn push_funds<'a, K>(
+    mut accounts: Vec<ManagedAccountRef<'a>>,
+    funds: &'a BTreeMap<K, ManagedCoreFundsAccount>,
+) -> Vec<ManagedAccountRef<'a>> {
+    for account in funds.values() {
+        accounts.push(ManagedAccountRef::Funds(account));
+    }
+    accounts
+}
+
+fn push_keys<'a, K>(
+    mut accounts: Vec<ManagedAccountRef<'a>>,
+    keys: &'a BTreeMap<K, ManagedCoreKeysAccount>,
+) -> Vec<ManagedAccountRef<'a>> {
+    for account in keys.values() {
+        accounts.push(ManagedAccountRef::Keys(account));
+    }
+    accounts
+}
+
+fn push_key_account<'a>(
+    mut accounts: Vec<ManagedAccountRef<'a>>,
+    account: &'a Option<ManagedCoreKeysAccount>,
+) -> Vec<ManagedAccountRef<'a>> {
+    if let Some(account) = account {
+        accounts.push(ManagedAccountRef::Keys(account));
+    }
+    accounts
 }
 
 #[cfg(test)]

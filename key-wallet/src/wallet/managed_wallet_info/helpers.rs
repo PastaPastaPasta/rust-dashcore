@@ -1,18 +1,17 @@
 //! Helper methods for ManagedWalletInfo
 
+use super::chain_events::listed;
 use super::ManagedWalletInfo;
 use crate::account::account_collection::PlatformPaymentAccountKey;
 use crate::account::ManagedCoreFundsAccount;
 use crate::account::TransactionRecord;
-use crate::managed_account::managed_account_ref::ManagedAccountRefMut;
-use crate::managed_account::managed_account_trait::ManagedAccountTrait;
+use crate::managed_account::account_step::AccountStep;
 use crate::managed_account::managed_platform_account::ManagedPlatformAccount;
 use crate::managed_account::ManagedCoreKeysAccount;
 use crate::transaction_checking::TransactionContext;
-use crate::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
 use crate::ChildIndex;
 use crate::Utxo;
-use dashcore::{OutPoint, Transaction, Txid};
+use dashcore::{OutPoint, Transaction, TxIn, Txid};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// What [`ManagedWalletInfo::abandon_transaction`] removed.
@@ -41,29 +40,219 @@ impl AbandonOutcome {
     }
 }
 
+/// Whether `record` can be abandoned: nothing settled it. An InstantSend lock settles a
+/// transaction against a double spend just as a block does.
+fn is_unsettled(record: &TransactionRecord) -> bool {
+    !record.context.confirmed() && !record.context.is_instant_send()
+}
+
+/// Whether one of `inputs` spends an output of a transaction in `txids`.
+fn spends_outputs_of(inputs: &[TxIn], txids: &BTreeSet<Txid>) -> bool {
+    let mut index = 0;
+    while index < inputs.len() && !txids.contains(&inputs[index].previous_output.txid) {
+        index += 1;
+    }
+    index < inputs.len()
+}
+
 /// Txids in `records` that spend an output of anything in `abandoned`.
 ///
-/// Settled records are never followed — what they spent was real. An
-/// InstantSend lock settles a transaction against a double spend just as a
-/// block does, and `is_confirmed()` does not cover it.
+/// Settled records are never followed — what they spent was real.
 fn collect_spenders_of_records(
-    records: &std::collections::BTreeMap<Txid, TransactionRecord>,
+    records: &BTreeMap<Txid, TransactionRecord>,
     abandoned: &BTreeSet<Txid>,
     into: &mut BTreeSet<Txid>,
 ) {
     for (txid, record) in records {
-        if record.is_confirmed() || record.context.is_instant_send() || abandoned.contains(txid) {
-            continue;
-        }
-        if record
-            .transaction
-            .input
-            .iter()
-            .any(|input| abandoned.contains(&input.previous_output.txid))
-        {
+        let follows = is_unsettled(record)
+            && !abandoned.contains(txid)
+            && spends_outputs_of(&record.transaction.input, abandoned);
+        if follows {
             into.insert(*txid);
         }
     }
+}
+
+/// Removes from every funds account what a final `tx` beat.
+struct DropLosers<'a> {
+    tx: &'a Transaction,
+    context: &'a TransactionContext,
+    txids: Vec<Txid>,
+    released: Vec<OutPoint>,
+    /// The coins the removed transactions had spent, one list per funds account.
+    taken: Vec<Vec<Utxo>>,
+}
+
+impl AccountStep for DropLosers<'_> {
+    fn on_funds(mut self, account: &mut ManagedCoreFundsAccount) -> Self {
+        let swept = account.drop_conflicted_transactions(self.tx, self.context);
+        self.txids.extend(swept.txids);
+        self.released.extend(swept.released_outpoints);
+        self.taken.push(swept.taken);
+        self
+    }
+}
+
+/// Removes records from keys-only accounts. An asset lock is recorded in its funding account
+/// and in the identity account it pays.
+struct ForgetKeyRecords<'a> {
+    txids: &'a BTreeSet<Txid>,
+}
+
+impl AccountStep for ForgetKeyRecords<'_> {
+    fn on_funds(self, _account: &mut ManagedCoreFundsAccount) -> Self {
+        self
+    }
+
+    fn on_keys(self, account: &mut ManagedCoreKeysAccount) -> Self {
+        account.forget_records(self.txids);
+        self
+    }
+}
+
+/// Abandons `txids` in every account.
+struct Abandon<'a> {
+    txids: &'a BTreeSet<Txid>,
+    utxos_removed: usize,
+    records_removed: usize,
+}
+
+impl AccountStep for Abandon<'_> {
+    fn on_funds(mut self, account: &mut ManagedCoreFundsAccount) -> Self {
+        let removed = account.apply_abandon(self.txids);
+        self.utxos_removed += removed.utxos;
+        self.records_removed += removed.records;
+        self
+    }
+
+    // A record left in a keys-only account makes `is_new` false on a later
+    // re-sighting, so the funds account never re-records the transaction and
+    // never re-marks its input spent.
+    fn on_keys(mut self, account: &mut ManagedCoreKeysAccount) -> Self {
+        self.records_removed += account.forget_records(self.txids);
+        self
+    }
+}
+
+/// Drops the outputs kept aside for claims on `outpoints`.
+struct DropGuarded<'a> {
+    outpoints: &'a [OutPoint],
+}
+
+impl AccountStep for DropGuarded<'_> {
+    fn on_funds(self, account: &mut ManagedCoreFundsAccount) -> Self {
+        for outpoint in self.outpoints {
+            account.claim_guarded_outputs.remove(outpoint);
+        }
+        self
+    }
+}
+
+/// Whether a transaction holding a coin's funding is confirmed, and its height when known.
+#[derive(Clone, Copy)]
+struct FundingState {
+    confirmed: bool,
+    height: Option<u32>,
+}
+
+/// Credits coins again in the accounts they were taken from.
+struct GiveBack<'a> {
+    taken: &'a [Vec<Utxo>],
+    /// The list in `taken` of the next funds account.
+    next: usize,
+    released: &'a BTreeSet<OutPoint>,
+    funding: &'a BTreeMap<Txid, FundingState>,
+    instant_send_locks: &'a HashSet<Txid>,
+    observed_spent: &'a BTreeMap<OutPoint, u32>,
+    spent_claims: &'a BTreeMap<OutPoint, Option<Txid>>,
+    credited: bool,
+}
+
+impl GiveBack<'_> {
+    /// `coin` as it is credited again, `None` when it stays out.
+    fn restored(&self, mut coin: Utxo) -> Option<Utxo> {
+        if !self.released.contains(&coin.outpoint) {
+            return None;
+        }
+        let funding = *self.funding.get(&coin.outpoint.txid)?;
+        coin.is_confirmed = funding.confirmed;
+        if let Some(height) = funding.height {
+            coin.height = height;
+        }
+        coin.is_instantlocked =
+            coin.is_instantlocked || self.instant_send_locks.contains(&coin.outpoint.txid);
+        Some(coin)
+    }
+}
+
+impl AccountStep for GiveBack<'_> {
+    fn on_funds(mut self, account: &mut ManagedCoreFundsAccount) -> Self {
+        if self.next < self.taken.len() {
+            // A funding processed again after its coin was taken left a newer copy under one of
+            // the coin's spenders. The highest copy goes in last, so it is the one kept.
+            for coin in by_height(&self.taken[self.next]) {
+                if let Some(coin) = self.restored(coin) {
+                    let credited = account.take_in_output(
+                        coin,
+                        Vec::new(),
+                        self.observed_spent,
+                        Some(self.spent_claims),
+                        None,
+                    );
+                    self.credited = self.credited || credited;
+                }
+            }
+            self.next += 1;
+        }
+        self
+    }
+}
+
+/// `coins` from the lowest height to the highest, in the same order within a height.
+fn by_height(coins: &[Utxo]) -> Vec<Utxo> {
+    let mut heights: BTreeMap<u32, Vec<Utxo>> = BTreeMap::new();
+    for coin in coins {
+        let mut same_height = heights.remove(&coin.height).unwrap_or_default();
+        same_height.push(coin.clone());
+        heights.insert(coin.height, same_height);
+    }
+    let mut sorted = Vec::new();
+    for same_height in heights.values() {
+        for coin in same_height {
+            sorted.push(coin.clone());
+        }
+    }
+    sorted
+}
+
+fn txid_set(txids: &[Txid]) -> BTreeSet<Txid> {
+    let mut set = BTreeSet::new();
+    for txid in txids {
+        set.insert(*txid);
+    }
+    set
+}
+
+fn outpoint_set(outpoints: &[OutPoint]) -> BTreeSet<OutPoint> {
+    let mut set = BTreeSet::new();
+    for outpoint in outpoints {
+        set.insert(*outpoint);
+    }
+    set
+}
+
+fn names_one_of(claimant: &Option<Txid>, txids: &BTreeSet<Txid>) -> bool {
+    match claimant {
+        Some(txid) => txids.contains(txid),
+        None => false,
+    }
+}
+
+fn log_refused_abandon(txid: &Txid) {
+    tracing::warn!(
+        txid = %txid,
+        "refusing to abandon a transaction the wallet holds as settled"
+    );
 }
 
 /// What [`ManagedWalletInfo::sweep_conflicts`] removed from the wallet: the
@@ -100,53 +289,6 @@ impl WalletConflictSweep {
     pub fn is_empty(&self) -> bool {
         self.txids.is_empty() && self.released_outpoints.is_empty()
     }
-
-    /// Drop outpoints some surviving record elsewhere in the wallet still
-    /// spends.
-    ///
-    /// Each account decides what it released from its own records alone
-    /// (`release_spent_marks` rebuilds the retained set from that account's
-    /// transactions), and a loser is removed from every account it was
-    /// recorded in. Pooled funding puts those accounts and the spender of a
-    /// given coin in different places: an account that removed a loser but
-    /// never recorded the transaction still claiming one of its inputs sees
-    /// nothing retaining that coin and reports it free. Unioning the
-    /// per-account answers then carries that mistake out of the wallet.
-    ///
-    /// Re-checking against every account's surviving records is the only
-    /// view that can settle it. Note this does not need to cover the winner
-    /// that triggered the sweep: `drop_conflicted_transactions` already
-    /// withholds the inputs it spends, which it must, since on the checker
-    /// path the sweep runs before the winner is recorded anywhere.
-    ///
-    /// The surviving inputs are collected once and probed by hash, rather
-    /// than rescanning the records per candidate. The released set is not
-    /// inherently small: a peer can hand the wallet a transaction whose
-    /// input vector is as large as it likes and whose output pays an address
-    /// the wallet owns, and a later final transaction need conflict with
-    /// only one of those inputs for the rest to become candidates. Scanning
-    /// per candidate is `O(released × retained history)` against a wallet
-    /// whose history the peer does not control either — tens of millions of
-    /// comparisons, run while the manager holds the winner mutably and
-    /// before the event can even reach persistence. Building the set is one
-    /// pass over that same history and is never the worse trade: a single
-    /// candidate already costs a full pass under the alternative.
-    fn retain_unclaimed(
-        &mut self,
-        accounts: &crate::managed_account::managed_account_collection::ManagedAccountCollection,
-    ) {
-        if self.released_outpoints.is_empty() {
-            return;
-        }
-        let claimed: HashSet<OutPoint> = accounts
-            .all_accounts()
-            .into_iter()
-            .flat_map(|account| account.transactions().values())
-            .flat_map(|record| record.transaction.input.iter())
-            .map(|input| input.previous_output)
-            .collect();
-        self.released_outpoints.retain(|outpoint| !claimed.contains(outpoint));
-    }
 }
 
 impl ManagedWalletInfo {
@@ -182,118 +324,175 @@ impl ManagedWalletInfo {
         tx: &Transaction,
         context: &TransactionContext,
     ) -> WalletConflictSweep {
-        let mut result = WalletConflictSweep::default();
         if context.confirmed() || context.is_instant_send() {
-            for input in &tx.input {
-                if let Some(claimant) = self.spent_claims.get_mut(&input.previous_output) {
-                    *claimant = None;
+            self.settle_claims(tx);
+        }
+        let DropLosers {
+            txids,
+            mut released,
+            taken,
+            ..
+        } = self.accounts.step_all(DropLosers {
+            tx,
+            context,
+            txids: Vec::new(),
+            released: Vec::new(),
+            taken: Vec::new(),
+        });
+        if txids.is_empty() {
+            return WalletConflictSweep {
+                txids,
+                released_outpoints: released,
+            };
+        }
+        // One transaction can be recorded in several accounts, so the
+        // per-account results overlap.
+        let removed = txid_set(&txids);
+        // Left behind, a record in a keys-only account keeps claiming the
+        // loser's inputs in `unclaimed` below.
+        self.accounts.step_all(ForgetKeyRecords {
+            txids: &removed,
+        });
+        self.recompute_balance();
+        released.extend(self.release_spent_claims(&removed));
+        released.sort_unstable();
+        released.dedup();
+        let released = self.unclaimed(released, &removed);
+        self.give_back(&taken, &released);
+        WalletConflictSweep {
+            txids: listed(&removed),
+            released_outpoints: released,
+        }
+    }
+
+    /// Makes the spent-output claims on the inputs of the final `tx` permanent.
+    fn settle_claims(&mut self, tx: &Transaction) {
+        for input in &tx.input {
+            if self.spent_claims.contains_key(&input.previous_output) {
+                self.spent_claims.insert(input.previous_output, None);
+            }
+        }
+    }
+
+    /// The outpoints among `released` that nothing in the wallet guards or spends any more.
+    /// `removed` are the transactions a sweep removed: their outputs are no coins.
+    ///
+    /// Each account decides what it released from its own records alone. Pooled funding puts
+    /// the spender of a coin in other accounts than the coin, so only every account's records,
+    /// marks and the claims together can tell that a coin came free. The winner that triggered
+    /// the sweep needs no check: `drop_conflicted_transactions` already withholds its inputs.
+    ///
+    /// The surviving inputs are collected once and probed by hash. A peer can hand the wallet a
+    /// transaction with as many inputs as it likes, so scanning the records per candidate would
+    /// cost `O(released × retained history)`.
+    fn unclaimed(&self, released: Vec<OutPoint>, removed: &BTreeSet<Txid>) -> Vec<OutPoint> {
+        if released.is_empty() {
+            return released;
+        }
+        let spent = self.recorded_spends();
+        let mut unclaimed = Vec::new();
+        for outpoint in released {
+            let free = !spent.contains(&outpoint)
+                && !removed.contains(&outpoint.txid)
+                && !self.is_guarded(&outpoint);
+            if free {
+                unclaimed.push(outpoint);
+            }
+        }
+        unclaimed
+    }
+
+    /// What the records of every account spend.
+    fn recorded_spends(&self) -> HashSet<OutPoint> {
+        let mut spent = HashSet::new();
+        for account in self.accounts.all_accounts() {
+            for record in account.transactions().values() {
+                for input in &record.transaction.input {
+                    spent.insert(input.previous_output);
                 }
             }
         }
-        let mut taken = Vec::new();
-        for account in self.accounts.all_accounts_mut() {
-            if let ManagedAccountRefMut::Funds(funds) = account {
-                let swept = funds.drop_conflicted_transactions(tx, context);
-                result.txids.extend(swept.txids);
-                result.released_outpoints.extend(swept.released_outpoints);
-                taken.push(swept.taken);
-            }
+        spent
+    }
+
+    /// Whether a claim or an account's spent mark keeps `outpoint` from being a coin.
+    fn is_guarded(&self, outpoint: &OutPoint) -> bool {
+        let mut guarded = self.spent_claims.contains_key(outpoint);
+        for account in self.accounts.all_accounts() {
+            guarded = guarded || account.is_outpoint_spent(outpoint);
         }
-        if !result.txids.is_empty() {
-            // Keys-only accounts hold no UTXOs, but they do hold records — an
-            // asset lock is recorded in its funding account and in the identity
-            // account it pays. Left behind, such a record keeps claiming the
-            // loser's inputs in `retain_unclaimed` below.
-            for account in self.accounts.all_accounts_mut() {
-                if let ManagedAccountRefMut::Keys(keys) = account {
-                    for txid in &result.txids {
-                        keys.transactions_mut().remove(txid);
-                    }
-                }
-            }
-            self.update_balance();
-            // One transaction can be recorded in several accounts, so the
-            // per-account results overlap.
-            result.txids.sort_unstable();
-            result.txids.dedup();
-            let removed = result.txids.iter().copied().collect();
-            result.released_outpoints.extend(self.release_spent_claims(&removed));
-            result.released_outpoints.sort_unstable();
-            result.released_outpoints.dedup();
-            result.retain_unclaimed(&self.accounts);
-            // An account answers for its own marks only, so an outpoint one
-            // account let go can still be guarded by another, or by a claim.
-            let funds: Vec<_> =
-                self.accounts.all_accounts().into_iter().filter_map(|a| a.as_funds()).collect();
-            result.released_outpoints.retain(|outpoint| {
-                !self.spent_claims.contains_key(outpoint)
-                    && !funds.iter().any(|account| account.is_outpoint_spent(outpoint))
-                    && result.txids.binary_search(&outpoint.txid).is_err()
-            });
-            self.give_back(taken, &result.released_outpoints);
-        }
-        result
+        guarded
     }
 
     /// Credits again each coin in `taken`, one list per funds account in order, that `released`
     /// names, while an account holds its funding as confirmed, InstantSend-locked or finalized.
     /// Its confirmation and lock come from that funding as it is now.
-    fn give_back(&mut self, taken: Vec<Vec<Utxo>>, released: &[OutPoint]) {
-        let mut funding: BTreeMap<Txid, Option<(bool, Option<u32>)>> = BTreeMap::new();
-        for txid in taken.iter().flatten().map(|utxo| utxo.outpoint.txid) {
-            funding.entry(txid).or_insert_with(|| self.funding_state(&txid));
-        }
-        let mut credited = false;
-        let funds: Vec<_> = self
-            .accounts
-            .all_accounts_mut()
-            .into_iter()
-            .filter_map(|account| match account {
-                ManagedAccountRefMut::Funds(funds) => Some(funds),
-                ManagedAccountRefMut::Keys(_) => None,
-            })
-            .collect();
-        debug_assert_eq!(funds.len(), taken.len());
-        for (funds, mut taken) in funds.into_iter().zip(taken) {
-            // A funding processed again after its coin was taken left a newer copy under one of
-            // the coin's spenders. The highest copy goes in last, so it is the one kept.
-            taken.sort_by_key(|utxo| utxo.height);
-            for mut utxo in taken {
-                if released.binary_search(&utxo.outpoint).is_err() {
-                    continue;
-                }
-                let Some(Some((confirmed, height))) = funding.get(&utxo.outpoint.txid) else {
-                    continue;
-                };
-                utxo.is_confirmed = *confirmed;
-                if let Some(height) = height {
-                    utxo.height = *height;
-                }
-                utxo.is_instantlocked |= self.instant_send_locks.contains(&utxo.outpoint.txid);
-                credited |= funds.take_in_output(
-                    utxo,
-                    Vec::new(),
-                    &self.observed_spent_outpoints,
-                    Some(&self.spent_claims),
-                    None,
-                );
-            }
-        }
-        if credited {
-            self.update_balance();
+    fn give_back(&mut self, taken: &[Vec<Utxo>], released: &[OutPoint]) {
+        let funding = self.funding_states(taken);
+        let released = outpoint_set(released);
+        let given = self.accounts.step_all(GiveBack {
+            taken,
+            next: 0,
+            released: &released,
+            funding: &funding,
+            instant_send_locks: &self.instant_send_locks,
+            observed_spent: &self.observed_spent_outpoints,
+            spent_claims: &self.spent_claims,
+            credited: false,
+        });
+        if given.credited {
+            self.recompute_balance();
         }
     }
 
-    /// Returns whether `txid` is confirmed and its height, if an account holds it confirmed,
+    /// The state of the transactions that funded the coins in `taken`.
+    fn funding_states(&self, taken: &[Vec<Utxo>]) -> BTreeMap<Txid, FundingState> {
+        let mut txids = BTreeSet::new();
+        for coins in taken {
+            for coin in coins {
+                txids.insert(coin.outpoint.txid);
+            }
+        }
+        let mut states = BTreeMap::new();
+        for txid in &txids {
+            if let Some(state) = self.funding_state(txid) {
+                states.insert(*txid, state);
+            }
+        }
+        states
+    }
+
+    /// How `txid` stands, if an account holds it confirmed,
     /// InstantSend-locked or finalized. A finalized transaction keeps no height. A coin of an
     /// unconfirmed, unlocked funding is credited when that funding is mined, if it ever is.
-    fn funding_state(&self, txid: &Txid) -> Option<(bool, Option<u32>)> {
+    fn funding_state(&self, txid: &Txid) -> Option<FundingState> {
         let accounts = self.accounts.all_accounts();
-        if let Some(record) = accounts.iter().find_map(|account| account.transactions().get(txid)) {
-            let settled = record.is_confirmed() || self.instant_send_locks.contains(txid);
-            return settled.then(|| (record.is_confirmed(), Some(record.height().unwrap_or(0))));
+        let mut index = 0;
+        while index < accounts.len() && !accounts[index].transactions().contains_key(txid) {
+            index += 1;
         }
-        accounts.into_iter().any(|account| account.has_transaction(txid)).then_some((true, None))
+        if index < accounts.len() {
+            let context = &accounts[index].transactions().get(txid)?.context;
+            if context.confirmed() || self.instant_send_locks.contains(txid) {
+                return Some(FundingState {
+                    confirmed: context.confirmed(),
+                    height: Some(context.height_or_zero()),
+                });
+            }
+            return None;
+        }
+        let mut known = false;
+        for account in accounts {
+            known = known || account.has_transaction(txid);
+        }
+        if known {
+            Some(FundingState {
+                confirmed: true,
+                height: None,
+            })
+        } else {
+            None
+        }
     }
 
     /// Release every spent-output claim whose claimant is in `removed`, with
@@ -301,22 +500,24 @@ impl ManagedWalletInfo {
     /// record. Returns the outpoints released, except outputs of a removed
     /// transaction: those are not coins coming free, they never existed.
     fn release_spent_claims(&mut self, removed: &BTreeSet<Txid>) -> Vec<OutPoint> {
-        let mut released = Vec::new();
-        self.spent_claims.retain(|outpoint, claimant| {
-            let named = claimant.is_some_and(|txid| removed.contains(&txid));
-            if named {
-                released.push(*outpoint);
-            }
-            !named
-        });
-        for account in self.accounts.all_accounts_mut() {
-            if let ManagedAccountRefMut::Funds(funds) = account {
-                for outpoint in &released {
-                    funds.claim_guarded_outputs.remove(outpoint);
-                }
+        let mut claimed = Vec::new();
+        for (outpoint, claimant) in &self.spent_claims {
+            if names_one_of(claimant, removed) {
+                claimed.push(*outpoint);
             }
         }
-        released.retain(|outpoint| !removed.contains(&outpoint.txid));
+        for outpoint in &claimed {
+            self.spent_claims.remove(outpoint);
+        }
+        self.accounts.step_all(DropGuarded {
+            outpoints: &claimed,
+        });
+        let mut released = Vec::new();
+        for outpoint in claimed {
+            if !removed.contains(&outpoint.txid) {
+                released.push(outpoint);
+            }
+        }
         released
     }
 
@@ -332,13 +533,11 @@ impl ManagedWalletInfo {
     /// included: they hold records too, and a settled record there is just as
     /// authoritative.
     pub fn transaction_is_settled(&self, txid: &Txid) -> bool {
-        self.accounts.all_accounts().into_iter().any(|account| {
-            account.transaction_is_finalized(txid)
-                || account
-                    .transactions()
-                    .get(txid)
-                    .is_some_and(|r| r.is_confirmed() || r.context.is_instant_send())
-        })
+        let mut settled = false;
+        for account in self.accounts.all_accounts() {
+            settled = settled || account.holds_settled(txid);
+        }
+        settled
     }
 
     /// Abandon `root` and every recorded transaction descending from it.
@@ -410,65 +609,25 @@ impl ManagedWalletInfo {
         external_spends: &BTreeMap<OutPoint, Txid>,
     ) -> AbandonOutcome {
         if self.transaction_is_settled(&root) {
-            tracing::warn!(
-                txid = %root,
-                "refusing to abandon a transaction the wallet holds as settled"
-            );
+            log_refused_abandon(&root);
             return AbandonOutcome {
                 abandoned: BTreeSet::new(),
                 utxos_removed: 0,
                 records_removed: 0,
             };
         }
-        let mut abandoned = BTreeSet::from([root]);
+        let mut abandoned = BTreeSet::new();
+        abandoned.insert(root);
+        // Each pass that goes on adds a recorded or external spender, so this
+        // terminates.
+        while self.abandon_spenders(&mut abandoned, external_spends) {}
 
-        // Transitive closure over recorded spenders. Each pass can only add
-        // txids, and the set is bounded by the recorded transactions, so this
-        // terminates; a spend cycle is impossible anyway.
-        loop {
-            let mut found = BTreeSet::new();
-            for account in self.accounts.all_accounts() {
-                collect_spenders_of_records(account.transactions(), &abandoned, &mut found);
-            }
-            // Same step over the external view: anything spending an output of
-            // an abandoned transaction is itself abandoned.
-            for (outpoint, spender) in external_spends {
-                if abandoned.contains(&outpoint.txid) && !self.transaction_is_settled(spender) {
-                    found.insert(*spender);
-                }
-            }
-            let before = abandoned.len();
-            abandoned.extend(found);
-            if abandoned.len() == before {
-                break;
-            }
-        }
-
-        let mut utxos_removed = 0;
-        let mut records_removed = 0;
-        for account in self.accounts.all_accounts_mut() {
-            match account {
-                ManagedAccountRefMut::Funds(funds) => {
-                    let removed = funds.apply_abandon(&abandoned);
-                    utxos_removed += removed.utxos;
-                    records_removed += removed.records;
-                }
-                // Keys-only accounts hold no UTXOs, but they do hold records
-                // — an asset-lock funding transaction is recorded in both its
-                // funding account and the identity account it pays. Leaving
-                // the record here makes `is_new` false on a later re-sighting,
-                // so the funds account never re-records the transaction and
-                // never re-marks its input spent.
-                ManagedAccountRefMut::Keys(keys) => {
-                    for txid in &abandoned {
-                        if keys.transactions_mut().remove(txid).is_some() {
-                            records_removed += 1;
-                        }
-                    }
-                }
-            }
-        }
-
+        let removed = self.accounts.step_all(Abandon {
+            txids: &abandoned,
+            utxos_removed: 0,
+            records_removed: 0,
+        });
+        let (utxos_removed, records_removed) = (removed.utxos_removed, removed.records_removed);
         self.release_spent_claims(&abandoned);
 
         AbandonOutcome {
@@ -477,6 +636,31 @@ impl ManagedWalletInfo {
             records_removed,
         }
     }
+
+    /// Adds to `abandoned` every unsettled transaction, recorded or named by `external_spends`,
+    /// that spends an output of one in it. Returns whether that added any.
+    fn abandon_spenders(
+        &self,
+        abandoned: &mut BTreeSet<Txid>,
+        external_spends: &BTreeMap<OutPoint, Txid>,
+    ) -> bool {
+        let mut found = BTreeSet::new();
+        for account in self.accounts.all_accounts() {
+            collect_spenders_of_records(account.transactions(), abandoned, &mut found);
+        }
+        for (outpoint, spender) in external_spends {
+            if abandoned.contains(&outpoint.txid) && !self.transaction_is_settled(spender) {
+                found.insert(*spender);
+            }
+        }
+        let mut grew = false;
+        for txid in &found {
+            let added = abandoned.insert(*txid);
+            grew = grew || added;
+        }
+        grew
+    }
+
     // BIP44 Account Helpers
 
     /// Get the first BIP44 managed account
@@ -796,7 +980,7 @@ impl ManagedWalletInfo {
 }
 
 #[cfg(test)]
-mod retain_unclaimed_tests {
+mod unclaimed_tests {
     use super::*;
     use crate::account::{AccountType, StandardAccountType};
     use crate::managed_account::managed_account_trait::ManagedAccountTrait;
@@ -804,6 +988,7 @@ mod retain_unclaimed_tests {
     use crate::managed_account::ManagedCoreFundsAccount;
     use crate::transaction_checking::transaction_router::TransactionType;
     use crate::transaction_checking::TransactionContext;
+    use crate::Network;
     use dashcore::{OutPoint, ScriptBuf, Transaction, TxIn, Txid, Witness};
 
     fn outpoint(seed: u32) -> OutPoint {
@@ -873,23 +1058,19 @@ mod retain_unclaimed_tests {
             let record = record_spending(seed, outpoint(seed));
             account.transactions_mut().insert(record.txid, record);
         }
-        let mut accounts =
-            crate::managed_account::managed_account_collection::ManagedAccountCollection::new();
-        accounts.standard_bip44_accounts.insert(ChildIndex::ZERO, account);
+        let mut wallet = ManagedWalletInfo::new(Network::Testnet, [0; 32]);
+        wallet.accounts.standard_bip44_accounts.insert(ChildIndex::ZERO, account);
 
         // Candidates: the claimed half, plus an equal number nothing spends.
-        let mut sweep = WalletConflictSweep {
-            txids: vec![Txid::all_zeros()],
-            released_outpoints: (0..RELEASED * 2).map(outpoint).collect(),
-        };
-        sweep.retain_unclaimed(&accounts);
+        let released = (0..RELEASED * 2).map(outpoint).collect();
+        let unclaimed = wallet.unclaimed(released, &BTreeSet::new());
 
         assert_eq!(
-            sweep.released_outpoints.len(),
+            unclaimed.len(),
             RELEASED as usize,
             "every claimed candidate is withheld and every unclaimed one survives"
         );
-        assert!(sweep.released_outpoints.iter().all(|o| {
+        assert!(unclaimed.iter().all(|o| {
             u32::from_le_bytes(o.txid.as_byte_array()[..4].try_into().expect("4 bytes")) >= HISTORY
         }));
     }

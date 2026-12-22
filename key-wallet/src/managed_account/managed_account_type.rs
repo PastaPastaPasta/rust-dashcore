@@ -5,8 +5,9 @@ use crate::managed_account::address_pool::{
     DEFAULT_INTERNAL_GAP_LIMIT, DEFAULT_SPECIAL_GAP_LIMIT, DIP17_GAP_LIMIT,
 };
 
-use crate::managed_account::address_pool::AddressPoolType;
-use crate::{AccountType, AddressPool, ChildIndex, DerivationPath};
+use crate::error::Error;
+use crate::managed_account::address_pool::{AddressInfo, AddressPoolType};
+use crate::{AccountType, AddressPool, ChildIndex, DerivationPath, KeySource};
 #[cfg(feature = "bincode")]
 use bincode_derive::{Decode, Encode};
 use dashcore::ScriptBuf;
@@ -436,6 +437,99 @@ impl ManagedAccountType {
         }
     }
 
+    fn first_pool_mut(&mut self) -> &mut AddressPool {
+        match self {
+            Self::Standard {
+                external_addresses,
+                ..
+            }
+            | Self::CoinJoin {
+                external_addresses,
+                ..
+            } => external_addresses,
+            Self::IdentityRegistration {
+                addresses,
+                ..
+            }
+            | Self::IdentityTopUp {
+                addresses,
+                ..
+            }
+            | Self::IdentityTopUpNotBoundToIdentity {
+                addresses,
+                ..
+            }
+            | Self::IdentityInvitation {
+                addresses,
+                ..
+            }
+            | Self::AssetLockAddressTopUp {
+                addresses,
+                ..
+            }
+            | Self::AssetLockShieldedAddressTopUp {
+                addresses,
+                ..
+            }
+            | Self::ProviderVotingKeys {
+                addresses,
+                ..
+            }
+            | Self::ProviderOwnerKeys {
+                addresses,
+                ..
+            }
+            | Self::ProviderOperatorKeys {
+                addresses,
+                ..
+            }
+            | Self::ProviderPlatformKeys {
+                addresses,
+                ..
+            }
+            | Self::DashpayReceivingFunds {
+                addresses,
+                ..
+            }
+            | Self::DashpayExternalAccount {
+                addresses,
+                ..
+            }
+            | Self::PlatformPayment {
+                addresses,
+                ..
+            } => addresses,
+        }
+    }
+
+    fn second_pool_mut(&mut self) -> Option<&mut AddressPool> {
+        match self {
+            Self::Standard {
+                internal_addresses,
+                ..
+            }
+            | Self::CoinJoin {
+                internal_addresses,
+                ..
+            } => Some(internal_addresses),
+            _ => None,
+        }
+    }
+
+    /// Derives the addresses each pool needs next. Returns each with the type of its pool. A pool
+    /// whose derivation fails is left out.
+    pub(crate) fn maintain_gap_limits(
+        &mut self,
+        key_source: &KeySource,
+    ) -> Vec<(AddressPoolType, AddressInfo)> {
+        let owner = self.to_account_type();
+        let derived = derive_next(self.first_pool_mut(), &owner, key_source, Vec::new());
+        match self.second_pool_mut() {
+            Some(pool) => derive_next(pool, &owner, key_source, derived),
+            None => derived,
+        }
+    }
+
     /// Check if an address belongs to this account type
     pub fn contains_address(&self, address: &crate::Address) -> bool {
         self.first_pool().contains_address(address)
@@ -443,6 +537,37 @@ impl ManagedAccountType {
                 Some(pool) => pool.contains_address(address),
                 None => false,
             }
+    }
+
+    /// Whether this is the DashPay account with `index` that receives from a contact.
+    pub(crate) fn is_receiving_contact(&self, wanted: &ChildIndex) -> bool {
+        match self {
+            Self::DashpayReceivingFunds {
+                index,
+                ..
+            } => index == wanted,
+            _ => false,
+        }
+    }
+
+    /// Whether this is the DashPay account with `index` that watches a contact's addresses.
+    pub(crate) fn is_external_contact(&self, wanted: &ChildIndex) -> bool {
+        match self {
+            Self::DashpayExternalAccount {
+                index,
+                ..
+            } => index == wanted,
+            _ => false,
+        }
+    }
+
+    /// Whether one of `infos` is an address of this account type.
+    pub(crate) fn contains_any(&self, infos: &[AddressInfo]) -> bool {
+        let mut index = 0;
+        while index < infos.len() && !self.contains_address(&infos[index].address) {
+            index += 1;
+        }
+        index < infos.len()
     }
 
     /// Check if a script pubkey belongs to this account type
@@ -465,10 +590,7 @@ impl ManagedAccountType {
     }
 
     /// Get address info for a given address
-    pub fn get_address_info(
-        &self,
-        address: &crate::Address,
-    ) -> Option<crate::managed_account::address_pool::AddressInfo> {
+    pub fn get_address_info(&self, address: &crate::Address) -> Option<AddressInfo> {
         match self.first_pool().address_info(address) {
             Some(info) => Some(info.clone()),
             None => match self.second_pool() {
@@ -480,12 +602,11 @@ impl ManagedAccountType {
 
     /// Mark an address as used
     pub fn mark_address_used(&mut self, address: &crate::Address) -> bool {
-        for pool in self.address_pools_mut() {
-            if pool.mark_used(address) {
-                return true;
+        self.first_pool_mut().mark_used(address)
+            || match self.second_pool_mut() {
+                Some(pool) => pool.mark_used(address),
+                None => false,
             }
-        }
-        false
     }
 
     /// Get all addresses from all pools
@@ -869,4 +990,32 @@ impl ManagedAccountType {
             }
         }
     }
+}
+
+/// `derived` followed by the addresses `pool` needs next.
+fn derive_next(
+    pool: &mut AddressPool,
+    owner: &AccountType,
+    key_source: &KeySource,
+    mut derived: Vec<(AddressPoolType, AddressInfo)>,
+) -> Vec<(AddressPoolType, AddressInfo)> {
+    let pool_type = pool.pool_type();
+    match pool.maintain_gap_limit(key_source) {
+        Ok(infos) => {
+            for info in infos {
+                derived.push((pool_type, info));
+            }
+        }
+        Err(error) => log_failed_derivation(owner, pool_type, &error),
+    }
+    derived
+}
+
+fn log_failed_derivation(owner: &AccountType, pool_type: AddressPoolType, error: &Error) {
+    tracing::error!(
+        account_type = ?owner,
+        ?pool_type,
+        %error,
+        "Failed to maintain gap limit for address pool"
+    );
 }

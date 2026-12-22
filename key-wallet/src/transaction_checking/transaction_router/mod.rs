@@ -91,11 +91,11 @@ impl TransactionRouter {
 
     /// The fund-bearing set plus `extra`, for a transaction type that also involves
     /// keys held outside it.
-    fn fund_bearing_with(
-        extra: impl IntoIterator<Item = AccountTypeToCheck>,
-    ) -> Vec<AccountTypeToCheck> {
+    fn fund_bearing_with(extra: &[AccountTypeToCheck]) -> Vec<AccountTypeToCheck> {
         let mut accounts = Self::fund_bearing_account_types();
-        accounts.extend(extra);
+        for account_type in extra {
+            accounts.push(*account_type);
+        }
         accounts
     }
 
@@ -117,7 +117,7 @@ impl TransactionRouter {
             // `AssetLock` arm below documents. Omitting the DashPay accounts left a
             // registration funded from one of them with its inputs never debited and the
             // spent coins still counted toward the balance.
-            TransactionType::ProviderRegistration => Self::fund_bearing_with([
+            TransactionType::ProviderRegistration => Self::fund_bearing_with(&[
                 AccountTypeToCheck::ProviderOwnerKeys,
                 AccountTypeToCheck::ProviderOperatorKeys,
                 AccountTypeToCheck::ProviderVotingKeys,
@@ -130,11 +130,11 @@ impl TransactionRouter {
             // classical transactions", so the fee can be funded from any account the
             // wallet holds coins in, DIP-15 contact addresses included, and each of those
             // inputs has to be debited.
-            TransactionType::ProviderUpdateRegistrar => Self::fund_bearing_with([
+            TransactionType::ProviderUpdateRegistrar => Self::fund_bearing_with(&[
                 AccountTypeToCheck::ProviderVotingKeys,
                 AccountTypeToCheck::ProviderOperatorKeys,
             ]),
-            TransactionType::ProviderUpdateService => Self::fund_bearing_with([
+            TransactionType::ProviderUpdateService => Self::fund_bearing_with(&[
                 AccountTypeToCheck::ProviderOperatorKeys,
                 AccountTypeToCheck::ProviderPlatformKeys,
             ]),
@@ -152,7 +152,7 @@ impl TransactionRouter {
                 // (dashpay/platform#4073, dashpay/platform#4074, dashpay/dash-wallet#1507).
                 // Discovery is membership-based like Dash Core's `IsMine`, so consulting the
                 // full fund-bearing set never yields false positives.
-                Self::fund_bearing_with([
+                Self::fund_bearing_with(&[
                     AccountTypeToCheck::IdentityRegistration,
                     AccountTypeToCheck::IdentityTopUp,
                     AccountTypeToCheck::IdentityTopUpNotBound,

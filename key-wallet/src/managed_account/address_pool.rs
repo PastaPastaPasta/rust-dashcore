@@ -473,11 +473,19 @@ impl AddressPool {
 
     /// Returns the highest used index, or `None` when no address is used.
     pub fn highest_used(&self) -> Option<u32> {
-        self.addresses.values().rev().find(|info| info.is_used()).map(|info| info.index)
+        let mut infos = self.addresses.values();
+        let mut info = infos.next_back();
+        while is_unused(info) {
+            info = infos.next_back();
+        }
+        info.map(|info| info.index)
     }
 
     fn next_index_to_derive(&self) -> u32 {
-        self.highest_generated().map_or(0, |highest| highest + 1)
+        match self.highest_generated() {
+            Some(highest) => highest + 1,
+            None => 0,
+        }
     }
 
     /// Generate addresses up to the specified count
@@ -486,10 +494,14 @@ impl AddressPool {
         count: u32,
         key_source: &KeySource,
     ) -> Result<Vec<AddressInfo>> {
-        let start_index = self.next_index_to_derive();
-        (start_index..start_index.saturating_add(count))
-            .map(|index| self.generate_address_at_index(index, key_source))
-            .collect()
+        let mut index = self.next_index_to_derive();
+        let end = index.saturating_add(count);
+        let mut generated = Vec::new();
+        while index < end {
+            generated.push(self.generate_address_at_index(index, key_source)?);
+            index += 1;
+        }
+        Ok(generated)
     }
 
     /// Generate every address up to and including `index`
@@ -513,6 +525,13 @@ impl AddressPool {
             return Ok(info.clone());
         }
 
+        let info = self.derive_info(index, key_source)?;
+        self.insert(info.clone())?;
+        Ok(info)
+    }
+
+    /// Derives the address at `index` without storing it.
+    fn derive_info(&self, index: u32, key_source: &KeySource) -> Result<AddressInfo> {
         // Build the full path for record keeping
         let mut full_path = self.base_path.clone();
         full_path.push(ChildNumber::Normal(ChildIndex::new(index).map_err(Error::Bip32)?));
@@ -586,9 +605,7 @@ impl AddressPool {
                 (address, PublicKeyType::EdDSA(public_key_bytes))
             }
         };
-        let info = AddressInfo::new(address.clone(), index, full_path, Some(public_key_type));
-        self.insert(info.clone())?;
-        Ok(info)
+        Ok(AddressInfo::new(address, index, full_path, Some(public_key_type)))
     }
 
     /// Stores `info` at its index, replacing any entry already there.
@@ -599,25 +616,16 @@ impl AddressPool {
     pub fn insert(&mut self, info: AddressInfo) -> Result<()> {
         ChildIndex::new(info.index).map_err(Error::Bip32)?;
 
-        if self.pool_type != AddressPoolType::AbsentHardened
-            && info.index > self.next_index_to_derive()
-        {
-            return Err(Error::InvalidParameter(format!(
-                "index {} leaves a gap, the next index to derive is {}",
-                info.index,
-                self.next_index_to_derive()
-            )));
+        let may_have_gaps = matches!(self.pool_type, AddressPoolType::AbsentHardened);
+        if !may_have_gaps && info.index > self.next_index_to_derive() {
+            return Err(gap_error(info.index, self.next_index_to_derive()));
         }
 
         let script_pubkey = info.address.script_pubkey();
-        let elsewhere = |index: Option<&u32>| index.is_some_and(|&i| i != info.index);
-        if elsewhere(self.address_index.get(&info.address))
-            || elsewhere(self.script_pubkey_index.get(&script_pubkey))
+        if is_elsewhere(self.address_index.get(&info.address), info.index)
+            || is_elsewhere(self.script_pubkey_index.get(&script_pubkey), info.index)
         {
-            return Err(Error::InvalidParameter(format!(
-                "{} is already stored at another index",
-                info.address
-            )));
+            return Err(duplicate_error(&info.address));
         }
         if let Some(old) = self.addresses.remove(&info.index) {
             self.address_index.remove(&old.address);
@@ -748,21 +756,16 @@ impl AddressPool {
 
     /// Mark an address as used
     pub fn mark_used(&mut self, address: &Address) -> bool {
-        let Some(&index) = self.address_index.get(address) else {
+        let Some(index) = self.address_index(address) else {
             return false;
         };
-
-        let Some(info) = self.addresses.get_mut(&index) else {
+        let Some(mut info) = self.addresses.remove(&index) else {
             return false;
         };
-
-        if info.is_used() {
-            return false;
-        }
-
+        let newly_used = !info.is_used();
         info.mark_used();
-
-        true
+        self.addresses.insert(index, info);
+        newly_used
     }
 
     /// Returns a used address to the available state. Returns whether it was used.
@@ -855,6 +858,31 @@ impl AddressPool {
         };
         self.generate_up_to(target, key_source)
     }
+}
+
+fn is_unused(info: Option<&AddressInfo>) -> bool {
+    match info {
+        Some(info) => !info.is_used(),
+        None => false,
+    }
+}
+
+/// Whether `stored` is an index other than `index`.
+fn is_elsewhere(stored: Option<&u32>, index: u32) -> bool {
+    match stored {
+        Some(stored) => *stored != index,
+        None => false,
+    }
+}
+
+fn gap_error(index: u32, next: u32) -> Error {
+    Error::InvalidParameter(format!(
+        "index {index} leaves a gap, the next index to derive is {next}"
+    ))
+}
+
+fn duplicate_error(address: &Address) -> Error {
+    Error::InvalidParameter(format!("{address} is already stored at another index"))
 }
 
 #[cfg(test)]

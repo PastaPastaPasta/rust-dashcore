@@ -2,6 +2,8 @@
 //! [`ManagedWalletInfo::locked_outpoints`] for the rules.
 
 use super::ManagedWalletInfo;
+use crate::managed_account::account_step::AccountStep;
+use crate::managed_account::ManagedCoreFundsAccount;
 use crate::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
 use dashcore::blockdata::transaction::special_transaction::TransactionPayload;
 use dashcore::{OutPoint, Transaction, Txid};
@@ -22,7 +24,14 @@ pub fn masternode_collateral(tx: &Transaction) -> Option<OutPoint> {
     if named.txid != Txid::all_zeros() {
         return Some(named);
     }
-    ((named.vout as usize) < tx.output.len()).then(|| OutPoint::new(tx.txid(), named.vout))
+    if (named.vout as usize) < tx.output.len() {
+        Some(OutPoint {
+            txid: tx.txid(),
+            vout: named.vout,
+        })
+    } else {
+        None
+    }
 }
 
 impl ManagedWalletInfo {
@@ -91,7 +100,7 @@ impl ManagedWalletInfo {
         if !self.locked_outpoints.insert(outpoint) {
             return false;
         }
-        if self.refresh_lock_flags([outpoint]) {
+        if self.refresh_lock_flags(&[outpoint]) {
             self.update_balance();
         }
         true
@@ -103,7 +112,7 @@ impl ManagedWalletInfo {
         if !self.locked_outpoints.remove(outpoint) {
             return false;
         }
-        if self.refresh_lock_flags([*outpoint]) {
+        if self.refresh_lock_flags(&[*outpoint]) {
             self.update_balance();
         }
         true
@@ -145,32 +154,23 @@ impl ManagedWalletInfo {
     /// coin it keeps aside as spent counts: a fork that drops the spend gives
     /// it back.
     pub fn holds_coin(&self, outpoint: &OutPoint) -> bool {
-        self.accounts
-            .all_funding_accounts()
-            .iter()
-            .any(|account| account.holds_or_keeps_aside(outpoint))
+        let mut holds = false;
+        for account in self.accounts.all_funding_accounts() {
+            holds = holds || account.holds_or_keeps_aside(outpoint);
+        }
+        holds
     }
 
     /// Set the lock flag of each coin this wallet holds among `outpoints` to
     /// its membership in the lock set. Returns whether any flag changed, which
     /// means the balance buckets are stale.
-    pub(crate) fn refresh_lock_flags(
-        &mut self,
-        outpoints: impl IntoIterator<Item = OutPoint>,
-    ) -> bool {
-        let locked = &self.locked_outpoints;
-        let mut accounts = self.accounts.all_funding_accounts_mut();
-        let mut changed = false;
-        for outpoint in outpoints {
-            let is_locked = locked.contains(&outpoint);
-            for account in accounts.iter_mut() {
-                if let Some(utxo) = account.utxos.get_mut(&outpoint) {
-                    changed |= utxo.is_locked != is_locked;
-                    utxo.is_locked = is_locked;
-                }
-            }
-        }
-        changed
+    pub(crate) fn refresh_lock_flags(&mut self, outpoints: &[OutPoint]) -> bool {
+        let set = self.accounts.step_funding(SetLockFlags {
+            outpoints,
+            locked: &self.locked_outpoints,
+            any_changed: false,
+        });
+        set.any_changed
     }
 
     /// Set the lock flag of every coin this wallet holds to its membership in
@@ -180,12 +180,37 @@ impl ManagedWalletInfo {
     /// a coin that entered an account some other way than transaction
     /// checking or [`Self::restore_utxos`] picks up its lock too.
     pub(crate) fn refresh_all_lock_flags(&mut self) {
-        let locked = &self.locked_outpoints;
-        for account in self.accounts.all_funding_accounts_mut() {
-            for utxo in account.utxos.values_mut() {
-                utxo.is_locked = locked.contains(&utxo.outpoint);
-            }
-        }
+        self.accounts.step_funding(RefreshLockFlags {
+            locked: &self.locked_outpoints,
+        });
+    }
+}
+
+/// Sets the lock flag of the coins among `outpoints`.
+struct SetLockFlags<'a> {
+    outpoints: &'a [OutPoint],
+    locked: &'a BTreeSet<OutPoint>,
+    any_changed: bool,
+}
+
+impl AccountStep for SetLockFlags<'_> {
+    fn on_funds(mut self, account: &mut ManagedCoreFundsAccount) -> Self {
+        let changed = account.set_lock_flags(self.outpoints, self.locked);
+        self.any_changed = self.any_changed || changed;
+        self
+    }
+}
+
+/// Sets the lock flag of every coin.
+struct RefreshLockFlags<'a> {
+    locked: &'a BTreeSet<OutPoint>,
+}
+
+impl AccountStep for RefreshLockFlags<'_> {
+    fn on_funds(self, account: &mut ManagedCoreFundsAccount) -> Self {
+        let stale = account.stale_lock_flags(self.locked);
+        account.set_lock_flags(&stale, self.locked);
+        self
     }
 }
 

@@ -96,16 +96,44 @@ impl<'a> ManagedAccountRef<'a> {
     /// Get the transaction history map.
     pub fn transactions(self) -> &'a BTreeMap<Txid, TransactionRecord> {
         match self {
-            ManagedAccountRef::Funds(a) => a.transactions(),
-            ManagedAccountRef::Keys(a) => a.transactions(),
+            ManagedAccountRef::Funds(a) => &a.keys().transactions,
+            ManagedAccountRef::Keys(a) => &a.transactions,
+        }
+    }
+
+    /// Whether this account holds `txid` as settled: finalized, in a block or
+    /// InstantSend-locked.
+    pub(crate) fn holds_settled(self, txid: &Txid) -> bool {
+        self.transaction_is_finalized(txid)
+            || match self.transactions().get(txid) {
+                Some(record) => record.context.confirmed() || record.context.is_instant_send(),
+                None => false,
+            }
+    }
+
+    /// Whether this account holds `txid` finalized or in a block.
+    pub(crate) fn holds_confirmed(self, txid: &Txid) -> bool {
+        self.transaction_is_finalized(txid)
+            || match self.transactions().get(txid) {
+                Some(record) => record.context.confirmed(),
+                None => false,
+            }
+    }
+
+    /// Whether a transaction this account recorded spent `outpoint`. Keys-only accounts keep
+    /// no such marks.
+    pub(crate) fn is_outpoint_spent(self, outpoint: &OutPoint) -> bool {
+        match self {
+            ManagedAccountRef::Funds(a) => a.is_outpoint_spent(outpoint),
+            ManagedAccountRef::Keys(_) => false,
         }
     }
 
     /// Whether this account has already processed `txid`.
     pub fn has_transaction(self, txid: &Txid) -> bool {
         match self {
-            ManagedAccountRef::Funds(a) => a.has_transaction(txid),
-            ManagedAccountRef::Keys(a) => a.has_transaction(txid),
+            ManagedAccountRef::Funds(a) => a.keys().knows_transaction(txid),
+            ManagedAccountRef::Keys(a) => a.knows_transaction(txid),
         }
     }
 
@@ -120,8 +148,8 @@ impl<'a> ManagedAccountRef<'a> {
     /// Whether `txid` has been finalized (chainlocked).
     pub fn transaction_is_finalized(self, txid: &Txid) -> bool {
         match self {
-            ManagedAccountRef::Funds(a) => a.transaction_is_finalized(txid),
-            ManagedAccountRef::Keys(a) => a.transaction_is_finalized(txid),
+            ManagedAccountRef::Funds(a) => a.keys().is_finalized(txid),
+            ManagedAccountRef::Keys(a) => a.is_finalized(txid),
         }
     }
 

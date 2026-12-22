@@ -7,19 +7,22 @@ use crate::ChildIndex;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::transaction_router::AccountTypeToCheck;
+use crate::account::account_collection::DashpayAccountKey;
 use crate::account::account_type::StandardAccountType;
 use crate::account::{AccountType, ManagedAccountCollection, ManagedCoreFundsAccount};
-use crate::managed_account::address_pool::{AddressInfo, AddressPoolType, PublicKeyType};
+use crate::managed_account::address_pool::{
+    AddressInfo, AddressPool, AddressPoolType, PublicKeyType,
+};
 use crate::managed_account::managed_account_trait::ManagedAccountTrait;
 use crate::managed_account::managed_account_type::ManagedAccountType;
 use crate::managed_account::transaction_record::{OutputRole, TransactionRecord};
+use crate::managed_account::ManagedCoreKeysAccount;
 use crate::Address;
 use dashcore::address::Payload;
 use dashcore::blockdata::transaction::special_transaction::provider_registration::MasternodePayoutShare;
 use dashcore::blockdata::transaction::{OutPoint, Transaction};
 use dashcore::transaction::TransactionPayload;
-use dashcore::ScriptBuf;
-use dashcore::Txid;
+use dashcore::{PubkeyHash, ScriptBuf, Txid};
 
 /// Classification of an address within an account
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -488,84 +491,53 @@ impl ManagedAccountCollection {
             AccountTypeToCheck::CoinJoin => {
                 Self::check_indexed_accounts(&self.coinjoin_accounts, tx)
             }
-            AccountTypeToCheck::IdentityRegistration => self
-                .identity_registration
-                .as_ref()
-                .and_then(|account| account.check_asset_lock_transaction_for_match(tx, None))
-                .into_iter()
-                .collect(),
+            AccountTypeToCheck::IdentityRegistration => {
+                check_asset_lock(&self.identity_registration, tx)
+            }
             AccountTypeToCheck::IdentityTopUp => {
                 Self::check_indexed_keys_accounts(&self.identity_topup, tx)
             }
-            AccountTypeToCheck::IdentityTopUpNotBound => self
-                .identity_topup_not_bound
-                .as_ref()
-                .and_then(|account| account.check_asset_lock_transaction_for_match(tx, None))
-                .into_iter()
-                .collect(),
-            AccountTypeToCheck::IdentityInvitation => self
-                .identity_invitation
-                .as_ref()
-                .and_then(|account| account.check_asset_lock_transaction_for_match(tx, None))
-                .into_iter()
-                .collect(),
-            AccountTypeToCheck::AssetLockAddressTopUp => self
-                .asset_lock_address_topup
-                .as_ref()
-                .and_then(|account| account.check_asset_lock_transaction_for_match(tx, None))
-                .into_iter()
-                .collect(),
-            AccountTypeToCheck::AssetLockShieldedAddressTopUp => self
-                .asset_lock_shielded_address_topup
-                .as_ref()
-                .and_then(|account| account.check_asset_lock_transaction_for_match(tx, None))
-                .into_iter()
-                .collect(),
-            AccountTypeToCheck::ProviderVotingKeys => self
-                .provider_voting_keys
-                .as_ref()
-                .and_then(|account| account.check_provider_voting_key_in_transaction_for_match(tx))
-                .into_iter()
-                .collect(),
-            AccountTypeToCheck::ProviderOwnerKeys => self
-                .provider_owner_keys
-                .as_ref()
-                .and_then(|account| account.check_provider_owner_key_in_transaction_for_match(tx))
-                .into_iter()
-                .collect(),
-            AccountTypeToCheck::ProviderOperatorKeys => self
-                .provider_operator_keys
-                .as_ref()
-                .and_then(|account| {
-                    account.check_provider_operator_key_in_transaction_for_match(tx)
-                })
-                .into_iter()
-                .collect(),
-            AccountTypeToCheck::ProviderPlatformKeys => self
-                .provider_platform_keys
-                .as_ref()
-                .and_then(|account| {
-                    account.check_provider_platform_key_in_transaction_for_match(tx)
-                })
-                .into_iter()
-                .collect(),
-            AccountTypeToCheck::DashpayReceivingFunds => {
-                let mut matches = Vec::new();
-                for (key, account) in &self.dashpay_receival_accounts {
-                    if let Some(m) = account.check_transaction_for_match(tx, Some(key.index)) {
-                        matches.push(m);
-                    }
+            AccountTypeToCheck::IdentityTopUpNotBound => {
+                check_asset_lock(&self.identity_topup_not_bound, tx)
+            }
+            AccountTypeToCheck::IdentityInvitation => {
+                check_asset_lock(&self.identity_invitation, tx)
+            }
+            AccountTypeToCheck::AssetLockAddressTopUp => {
+                check_asset_lock(&self.asset_lock_address_topup, tx)
+            }
+            AccountTypeToCheck::AssetLockShieldedAddressTopUp => {
+                check_asset_lock(&self.asset_lock_shielded_address_topup, tx)
+            }
+            AccountTypeToCheck::ProviderVotingKeys => match &self.provider_voting_keys {
+                Some(account) => {
+                    listed(account.check_provider_voting_key_in_transaction_for_match(tx))
                 }
-                matches
+                None => Vec::new(),
+            },
+            AccountTypeToCheck::ProviderOwnerKeys => match &self.provider_owner_keys {
+                Some(account) => {
+                    listed(account.check_provider_owner_key_in_transaction_for_match(tx))
+                }
+                None => Vec::new(),
+            },
+            AccountTypeToCheck::ProviderOperatorKeys => match &self.provider_operator_keys {
+                Some(account) => {
+                    listed(account.check_provider_operator_key_in_transaction_for_match(tx))
+                }
+                None => Vec::new(),
+            },
+            AccountTypeToCheck::ProviderPlatformKeys => match &self.provider_platform_keys {
+                Some(account) => {
+                    listed(account.check_provider_platform_key_in_transaction_for_match(tx))
+                }
+                None => Vec::new(),
+            },
+            AccountTypeToCheck::DashpayReceivingFunds => {
+                check_contact_accounts(&self.dashpay_receival_accounts, tx)
             }
             AccountTypeToCheck::DashpayExternalAccount => {
-                let mut matches = Vec::new();
-                for (key, account) in &self.dashpay_external_accounts {
-                    if let Some(m) = account.check_transaction_for_match(tx, Some(key.index)) {
-                        matches.push(m);
-                    }
-                }
-                matches
+                check_contact_accounts(&self.dashpay_external_accounts, tx)
             }
         }
     }
@@ -586,7 +558,7 @@ impl ManagedAccountCollection {
 
     /// Check indexed keys-only accounts.
     fn check_indexed_keys_accounts(
-        accounts: &BTreeMap<ChildIndex, crate::managed_account::ManagedCoreKeysAccount>,
+        accounts: &BTreeMap<ChildIndex, ManagedCoreKeysAccount>,
         tx: &Transaction,
     ) -> Vec<AccountMatch> {
         let mut matches = Vec::new();
@@ -597,6 +569,37 @@ impl ManagedAccountCollection {
         }
         matches
     }
+}
+
+fn check_contact_accounts(
+    accounts: &BTreeMap<DashpayAccountKey, ManagedCoreFundsAccount>,
+    tx: &Transaction,
+) -> Vec<AccountMatch> {
+    let mut matches = Vec::new();
+    for (key, account) in accounts {
+        if let Some(match_info) = account.check_transaction_for_match(tx, Some(key.index)) {
+            matches.push(match_info);
+        }
+    }
+    matches
+}
+
+fn check_asset_lock(
+    account: &Option<ManagedCoreKeysAccount>,
+    tx: &Transaction,
+) -> Vec<AccountMatch> {
+    match account {
+        Some(account) => listed(account.check_asset_lock_transaction_for_match(tx, None)),
+        None => Vec::new(),
+    }
+}
+
+fn listed(found: Option<AccountMatch>) -> Vec<AccountMatch> {
+    let mut matches = Vec::new();
+    if let Some(match_info) = found {
+        matches.push(match_info);
+    }
+    matches
 }
 
 /// The reward scripts a provider special transaction sets, each listed once: the owner payout
@@ -1128,15 +1131,16 @@ impl ManagedCoreFundsAccount {
     }
 }
 
-impl crate::managed_account::ManagedCoreKeysAccount {
-    /// Check if a script pubkey is a provider payout that belongs to this account.
-    fn check_provider_payout(&self, script_pubkey: &ScriptBuf) -> Option<AddressInfo> {
-        if self.contains_script_pub_key(script_pubkey) {
-            if let Ok(address) = Address::from_script(script_pubkey, self.network()) {
-                return self.get_address_info(&address);
-            }
+impl ManagedCoreKeysAccount {
+    /// The address `script_pubkey` pays, when it is one of this account's.
+    fn info_of_script(&self, script_pubkey: &ScriptBuf) -> Option<AddressInfo> {
+        if !self.managed_account_type.contains_script_pub_key(script_pubkey) {
+            return None;
         }
-        None
+        match Address::from_script(script_pubkey, self.network) {
+            Ok(address) => self.managed_account_type.get_address_info(&address),
+            Err(_) => None,
+        }
     }
 
     /// Check a single keys account for transaction involvement.
@@ -1148,94 +1152,25 @@ impl crate::managed_account::ManagedCoreKeysAccount {
         tx: &Transaction,
         index: Option<ChildIndex>,
     ) -> Option<AccountMatch> {
-        let mut involved_other_addresses = Vec::new();
-        let mut received = 0u64;
-        let mut provider_payout_involved = false;
-
-        // Provider payouts in special transactions
-        for payout_script in &provider_payout_scripts(tx) {
-            if let Some(payout_info) = self.check_provider_payout(payout_script) {
-                provider_payout_involved = true;
-                if Address::from_script(payout_script, self.network()).is_ok() {
-                    involved_other_addresses.push(payout_info);
-                }
+        let mut involved = Vec::new();
+        for script in &provider_payout_scripts(tx) {
+            if let Some(info) = self.info_of_script(script) {
+                involved.push(info);
             }
         }
-
-        // Outputs (received) — keys accounts never own change addresses,
-        // so every match goes into `involved_other_addresses`.
+        let mut received = 0;
         for output in &tx.output {
-            if self.contains_script_pub_key(&output.script_pubkey) {
-                if let Ok(address) = Address::from_script(&output.script_pubkey, self.network()) {
-                    if let Some(address_info) = self.get_address_info(&address) {
-                        involved_other_addresses.push(address_info);
-                    }
+            if self.managed_account_type.contains_script_pub_key(&output.script_pubkey) {
+                if let Some(info) = self.info_of_script(&output.script_pubkey) {
+                    involved.push(info);
                 }
                 received += output.value;
             }
         }
-
-        let has_addresses = !involved_other_addresses.is_empty() || provider_payout_involved;
-        if !has_addresses {
+        if involved.is_empty() {
             return None;
         }
-
-        let account_type_match = match self.managed_account_type() {
-            ManagedAccountType::IdentityRegistration {
-                ..
-            } => CoreAccountTypeMatch::IdentityRegistration {
-                involved_addresses: involved_other_addresses,
-            },
-            ManagedAccountType::IdentityTopUp {
-                ..
-            } => CoreAccountTypeMatch::IdentityTopUp {
-                account_index: index.unwrap_or_default(),
-                involved_addresses: involved_other_addresses,
-            },
-            ManagedAccountType::IdentityTopUpNotBoundToIdentity {
-                ..
-            } => CoreAccountTypeMatch::IdentityTopUpNotBound {
-                involved_addresses: involved_other_addresses,
-            },
-            ManagedAccountType::IdentityInvitation {
-                ..
-            } => CoreAccountTypeMatch::IdentityInvitation {
-                involved_addresses: involved_other_addresses,
-            },
-            ManagedAccountType::AssetLockAddressTopUp {
-                ..
-            } => CoreAccountTypeMatch::AssetLockAddressTopUp {
-                involved_addresses: involved_other_addresses,
-            },
-            ManagedAccountType::AssetLockShieldedAddressTopUp {
-                ..
-            } => CoreAccountTypeMatch::AssetLockShieldedAddressTopUp {
-                involved_addresses: involved_other_addresses,
-            },
-            ManagedAccountType::ProviderVotingKeys {
-                ..
-            } => CoreAccountTypeMatch::ProviderVotingKeys {
-                involved_addresses: involved_other_addresses,
-            },
-            ManagedAccountType::ProviderOwnerKeys {
-                ..
-            } => CoreAccountTypeMatch::ProviderOwnerKeys {
-                involved_addresses: involved_other_addresses,
-            },
-            ManagedAccountType::ProviderOperatorKeys {
-                ..
-            } => CoreAccountTypeMatch::ProviderOperatorKeys {
-                involved_addresses: involved_other_addresses,
-            },
-            ManagedAccountType::ProviderPlatformKeys {
-                ..
-            } => CoreAccountTypeMatch::ProviderPlatformKeys {
-                involved_addresses: involved_other_addresses,
-            },
-            // Funds-bearing variants are not expected on keys accounts.
-            _ => return None,
-        };
-
+        let account_type_match = self.keys_match(involved, index)?;
         Some(AccountMatch {
             account_type_match,
             received,
@@ -1244,75 +1179,107 @@ impl crate::managed_account::ManagedCoreKeysAccount {
     }
 
     /// Check AssetLock transaction credit_outputs for involvement of this
-    /// keys account. Mirrors the funds-account version verbatim — neither
+    /// keys account. Mirrors the funds-account version — neither
     /// implementation touches UTXO state.
     pub fn check_asset_lock_transaction_for_match(
         &self,
         tx: &Transaction,
         index: Option<ChildIndex>,
     ) -> Option<AccountMatch> {
-        if let Some(TransactionPayload::AssetLockPayloadType(ref payload)) =
-            tx.special_transaction_payload
-        {
-            let mut involved_addresses = Vec::new();
-
-            for credit_output in &payload.credit_outputs {
-                if self.contains_script_pub_key(&credit_output.script_pubkey) {
-                    if let Ok(address) =
-                        Address::from_script(&credit_output.script_pubkey, self.network())
-                    {
-                        if let Some(address_info) = self.get_address_info(&address) {
-                            involved_addresses.push(address_info.clone());
-                        }
-                    }
-                }
-            }
-
-            if !involved_addresses.is_empty() {
-                let account_type_match = match self.managed_account_type() {
-                    ManagedAccountType::IdentityRegistration {
-                        ..
-                    } => CoreAccountTypeMatch::IdentityRegistration {
-                        involved_addresses,
-                    },
-                    ManagedAccountType::IdentityTopUp {
-                        ..
-                    } => CoreAccountTypeMatch::IdentityTopUp {
-                        account_index: index.unwrap_or_default(),
-                        involved_addresses,
-                    },
-                    ManagedAccountType::IdentityTopUpNotBoundToIdentity {
-                        ..
-                    } => CoreAccountTypeMatch::IdentityTopUpNotBound {
-                        involved_addresses,
-                    },
-                    ManagedAccountType::IdentityInvitation {
-                        ..
-                    } => CoreAccountTypeMatch::IdentityInvitation {
-                        involved_addresses,
-                    },
-                    ManagedAccountType::AssetLockAddressTopUp {
-                        ..
-                    } => CoreAccountTypeMatch::AssetLockAddressTopUp {
-                        involved_addresses,
-                    },
-                    ManagedAccountType::AssetLockShieldedAddressTopUp {
-                        ..
-                    } => CoreAccountTypeMatch::AssetLockShieldedAddressTopUp {
-                        involved_addresses,
-                    },
-                    _ => return None,
-                };
-
-                return Some(AccountMatch {
-                    account_type_match,
-                    received: 0,
-                    sent: 0,
-                });
+        let Some(TransactionPayload::AssetLockPayloadType(payload)) =
+            &tx.special_transaction_payload
+        else {
+            return None;
+        };
+        let mut involved = Vec::new();
+        for credit_output in &payload.credit_outputs {
+            if let Some(info) = self.info_of_script(&credit_output.script_pubkey) {
+                involved.push(info);
             }
         }
+        if involved.is_empty() {
+            return None;
+        }
+        let account_type_match = self.asset_lock_match(involved, index)?;
+        Some(AccountMatch {
+            account_type_match,
+            received: 0,
+            sent: 0,
+        })
+    }
 
-        None
+    /// The match for this account's type. `None` for a funds-bearing type, which is not expected
+    /// on keys accounts.
+    fn keys_match(
+        &self,
+        involved_addresses: Vec<AddressInfo>,
+        index: Option<ChildIndex>,
+    ) -> Option<CoreAccountTypeMatch> {
+        match &self.managed_account_type {
+            ManagedAccountType::ProviderVotingKeys {
+                ..
+            } => Some(CoreAccountTypeMatch::ProviderVotingKeys {
+                involved_addresses,
+            }),
+            ManagedAccountType::ProviderOwnerKeys {
+                ..
+            } => Some(CoreAccountTypeMatch::ProviderOwnerKeys {
+                involved_addresses,
+            }),
+            ManagedAccountType::ProviderOperatorKeys {
+                ..
+            } => Some(CoreAccountTypeMatch::ProviderOperatorKeys {
+                involved_addresses,
+            }),
+            ManagedAccountType::ProviderPlatformKeys {
+                ..
+            } => Some(CoreAccountTypeMatch::ProviderPlatformKeys {
+                involved_addresses,
+            }),
+            _ => self.asset_lock_match(involved_addresses, index),
+        }
+    }
+
+    /// The match for an account an asset lock can fund, `None` for any other type.
+    fn asset_lock_match(
+        &self,
+        involved_addresses: Vec<AddressInfo>,
+        index: Option<ChildIndex>,
+    ) -> Option<CoreAccountTypeMatch> {
+        match &self.managed_account_type {
+            ManagedAccountType::IdentityRegistration {
+                ..
+            } => Some(CoreAccountTypeMatch::IdentityRegistration {
+                involved_addresses,
+            }),
+            ManagedAccountType::IdentityTopUp {
+                ..
+            } => Some(CoreAccountTypeMatch::IdentityTopUp {
+                account_index: index.unwrap_or_default(),
+                involved_addresses,
+            }),
+            ManagedAccountType::IdentityTopUpNotBoundToIdentity {
+                ..
+            } => Some(CoreAccountTypeMatch::IdentityTopUpNotBound {
+                involved_addresses,
+            }),
+            ManagedAccountType::IdentityInvitation {
+                ..
+            } => Some(CoreAccountTypeMatch::IdentityInvitation {
+                involved_addresses,
+            }),
+            ManagedAccountType::AssetLockAddressTopUp {
+                ..
+            } => Some(CoreAccountTypeMatch::AssetLockAddressTopUp {
+                involved_addresses,
+            }),
+            ManagedAccountType::AssetLockShieldedAddressTopUp {
+                ..
+            } => Some(CoreAccountTypeMatch::AssetLockShieldedAddressTopUp {
+                involved_addresses,
+            }),
+            _ => None,
+        }
     }
 
     /// Check if the transaction contains a provider voting key from this account.
@@ -1320,37 +1287,23 @@ impl crate::managed_account::ManagedCoreKeysAccount {
         &self,
         tx: &Transaction,
     ) -> Option<AccountMatch> {
-        if let ManagedAccountType::ProviderVotingKeys {
+        let ManagedAccountType::ProviderVotingKeys {
             addresses,
-        } = self.managed_account_type()
-        {
-            if let Some(payload) = &tx.special_transaction_payload {
-                let voting_key_hash = match payload {
-                    TransactionPayload::ProviderRegistrationPayloadType(reg) => {
-                        &reg.voting_key_hash
-                    }
-                    TransactionPayload::ProviderUpdateRegistrarPayloadType(update) => {
-                        &update.voting_key_hash
-                    }
-                    _ => return None,
-                };
-
-                for address_info in addresses.addresses().values() {
-                    if let Payload::PubkeyHash(addr_hash) = address_info.address.payload() {
-                        if addr_hash == voting_key_hash {
-                            return Some(AccountMatch {
-                                account_type_match: CoreAccountTypeMatch::ProviderVotingKeys {
-                                    involved_addresses: vec![address_info.clone()],
-                                },
-                                received: 0,
-                                sent: 0,
-                            });
-                        }
-                    }
-                }
+        } = &self.managed_account_type
+        else {
+            return None;
+        };
+        let hash = match &tx.special_transaction_payload {
+            Some(TransactionPayload::ProviderRegistrationPayloadType(reg)) => &reg.voting_key_hash,
+            Some(TransactionPayload::ProviderUpdateRegistrarPayloadType(update)) => {
+                &update.voting_key_hash
             }
-        }
-        None
+            _ => return None,
+        };
+        let info = info_with_key_hash(addresses, hash)?;
+        Some(key_match(CoreAccountTypeMatch::ProviderVotingKeys {
+            involved_addresses: vec![info],
+        }))
     }
 
     /// Check if the transaction contains a provider owner key from this account.
@@ -1358,32 +1311,20 @@ impl crate::managed_account::ManagedCoreKeysAccount {
         &self,
         tx: &Transaction,
     ) -> Option<AccountMatch> {
-        if let ManagedAccountType::ProviderOwnerKeys {
+        let ManagedAccountType::ProviderOwnerKeys {
             addresses,
-        } = self.managed_account_type()
-        {
-            if let Some(payload) = &tx.special_transaction_payload {
-                let owner_key_hash = match payload {
-                    TransactionPayload::ProviderRegistrationPayloadType(reg) => &reg.owner_key_hash,
-                    _ => return None,
-                };
-
-                for address_info in addresses.addresses().values() {
-                    if let Payload::PubkeyHash(addr_hash) = address_info.address.payload() {
-                        if addr_hash == owner_key_hash {
-                            return Some(AccountMatch {
-                                account_type_match: CoreAccountTypeMatch::ProviderOwnerKeys {
-                                    involved_addresses: vec![address_info.clone()],
-                                },
-                                received: 0,
-                                sent: 0,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        None
+        } = &self.managed_account_type
+        else {
+            return None;
+        };
+        let hash = match &tx.special_transaction_payload {
+            Some(TransactionPayload::ProviderRegistrationPayloadType(reg)) => &reg.owner_key_hash,
+            _ => return None,
+        };
+        let info = info_with_key_hash(addresses, hash)?;
+        Some(key_match(CoreAccountTypeMatch::ProviderOwnerKeys {
+            involved_addresses: vec![info],
+        }))
     }
 
     /// Check if the transaction contains a provider operator key from this account.
@@ -1391,41 +1332,16 @@ impl crate::managed_account::ManagedCoreKeysAccount {
         &self,
         tx: &Transaction,
     ) -> Option<AccountMatch> {
-        if let ManagedAccountType::ProviderOperatorKeys {
+        let ManagedAccountType::ProviderOperatorKeys {
             addresses,
-        } = self.managed_account_type()
-        {
-            #[cfg(feature = "bls")]
-            if let Some(payload) = &tx.special_transaction_payload {
-                let operator_public_key = match payload {
-                    TransactionPayload::ProviderRegistrationPayloadType(reg) => {
-                        &reg.operator_public_key
-                    }
-                    TransactionPayload::ProviderUpdateRegistrarPayloadType(reg) => {
-                        &reg.operator_public_key
-                    }
-                    _ => return None,
-                };
-
-                for address_info in addresses.addresses().values() {
-                    if let Some(PublicKeyType::BLS(bls_key)) = &address_info.public_key {
-                        let operator_key_bytes: &[u8; 48] = operator_public_key.as_ref();
-                        if bls_key.len() == 48 && bls_key.as_slice() == operator_key_bytes {
-                            return Some(AccountMatch {
-                                account_type_match: CoreAccountTypeMatch::ProviderOperatorKeys {
-                                    involved_addresses: vec![address_info.clone()],
-                                },
-                                received: 0,
-                                sent: 0,
-                            });
-                        }
-                    }
-                }
-            }
-            #[cfg(not(feature = "bls"))]
-            let _ = (tx, addresses);
-        }
-        None
+        } = &self.managed_account_type
+        else {
+            return None;
+        };
+        let info = info_with_operator_key(addresses, tx)?;
+        Some(key_match(CoreAccountTypeMatch::ProviderOperatorKeys {
+            involved_addresses: vec![info],
+        }))
     }
 
     /// Check if the transaction contains a provider platform key from this account.
@@ -1433,39 +1349,75 @@ impl crate::managed_account::ManagedCoreKeysAccount {
         &self,
         tx: &Transaction,
     ) -> Option<AccountMatch> {
-        if let ManagedAccountType::ProviderPlatformKeys {
+        let ManagedAccountType::ProviderPlatformKeys {
             addresses,
-        } = self.managed_account_type()
-        {
-            if let Some(payload) = &tx.special_transaction_payload {
-                let platform_node_id = match payload {
-                    TransactionPayload::ProviderRegistrationPayloadType(reg) => {
-                        if let Some(platform_node_id) = &reg.platform_node_id {
-                            platform_node_id
-                        } else {
-                            return None;
-                        }
-                    }
-                    _ => return None,
-                };
-
-                for address_info in addresses.addresses().values() {
-                    if let Payload::PubkeyHash(addr_hash) = address_info.address.payload() {
-                        if *addr_hash.as_byte_array() == platform_node_id.to_byte_array() {
-                            return Some(AccountMatch {
-                                account_type_match: CoreAccountTypeMatch::ProviderPlatformKeys {
-                                    involved_addresses: vec![address_info.clone()],
-                                },
-                                received: 0,
-                                sent: 0,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        None
+        } = &self.managed_account_type
+        else {
+            return None;
+        };
+        let info = info_with_platform_node(addresses, tx)?;
+        Some(key_match(CoreAccountTypeMatch::ProviderPlatformKeys {
+            involved_addresses: vec![info],
+        }))
     }
+}
+
+/// A match by key, which moves no funds of the account.
+fn key_match(account_type_match: CoreAccountTypeMatch) -> AccountMatch {
+    AccountMatch {
+        account_type_match,
+        received: 0,
+        sent: 0,
+    }
+}
+
+/// The first address in `pool` whose public key hashes to `hash`.
+fn info_with_key_hash(pool: &AddressPool, hash: &PubkeyHash) -> Option<AddressInfo> {
+    pool.addresses()
+        .values()
+        .find(|info| matches!(info.address.payload(), Payload::PubkeyHash(own) if own == hash))
+        .cloned()
+}
+
+/// The first address in `pool` with the operator key `tx` registers.
+#[cfg(feature = "bls")]
+fn info_with_operator_key(pool: &AddressPool, tx: &Transaction) -> Option<AddressInfo> {
+    let operator_public_key = match &tx.special_transaction_payload {
+        Some(TransactionPayload::ProviderRegistrationPayloadType(reg)) => &reg.operator_public_key,
+        Some(TransactionPayload::ProviderUpdateRegistrarPayloadType(reg)) => {
+            &reg.operator_public_key
+        }
+        _ => return None,
+    };
+    let key: &[u8; 48] = operator_public_key.as_ref();
+    pool.addresses()
+        .values()
+        .find(|info| {
+            matches!(&info.public_key, Some(PublicKeyType::BLS(own)) if own.as_slice() == key)
+        })
+        .cloned()
+}
+
+/// Operator keys are BLS keys.
+#[cfg(not(feature = "bls"))]
+fn info_with_operator_key(_pool: &AddressPool, _tx: &Transaction) -> Option<AddressInfo> {
+    None
+}
+
+/// The first address in `pool` with the platform node id `tx` registers.
+fn info_with_platform_node(pool: &AddressPool, tx: &Transaction) -> Option<AddressInfo> {
+    let Some(TransactionPayload::ProviderRegistrationPayloadType(reg)) =
+        &tx.special_transaction_payload
+    else {
+        return None;
+    };
+    let node_id = reg.platform_node_id.as_ref()?.to_byte_array();
+    pool.addresses()
+        .values()
+        .find(|info| {
+            matches!(info.address.payload(), Payload::PubkeyHash(own) if *own.as_byte_array() == node_id)
+        })
+        .cloned()
 }
 
 #[cfg(test)]

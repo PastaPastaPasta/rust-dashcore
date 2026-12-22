@@ -23,8 +23,10 @@ use crate::managed_account::managed_core_keys_account::ManagedCoreKeysAccount;
 use crate::managed_account::reservation::{ReservationSet, ReservationToken};
 #[cfg(not(feature = "keep-finalized-transactions"))]
 use crate::managed_account::transaction_record::TransactionDirection;
-use crate::managed_account::transaction_record::{InputDetail, OutputDetail};
-use crate::transaction_checking::account_checker::address_set;
+use crate::managed_account::transaction_record::{
+    add_checked, in_range, output_address, InputDetail, OutputDetail,
+};
+use crate::transaction_checking::account_checker::{address_set, OwnedAddresses};
 use crate::transaction_checking::transaction_router::TransactionType;
 use crate::transaction_checking::{AccountMatch, TransactionContext};
 use crate::utxo::Utxo;
@@ -33,7 +35,7 @@ use crate::wallet::managed_wallet_info::wallet_info_interface::Truncation;
 use crate::{ExtendedPubKey, Network};
 use dashcore::blockdata::transaction::OutPoint;
 use dashcore::prelude::CoreBlockHeight;
-use dashcore::{Address, Transaction, TxIn, Txid};
+use dashcore::{Address, Transaction, TxIn, TxOut, Txid};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -222,13 +224,52 @@ impl ManagedCoreFundsAccount {
         self.spent_outpoints.contains(outpoint)
     }
 
+    /// Sets the lock flag of the coins among `outpoints` to whether `locked` names them. Returns
+    /// whether any flag changed.
+    pub(crate) fn set_lock_flags(
+        &mut self,
+        outpoints: &[OutPoint],
+        locked: &BTreeSet<OutPoint>,
+    ) -> bool {
+        let mut any_changed = false;
+        for outpoint in outpoints {
+            if let Some(mut coin) = self.utxos.remove(outpoint) {
+                let changed = coin.set_locked(locked.contains(outpoint));
+                any_changed = any_changed || changed;
+                self.utxos.insert(*outpoint, coin);
+            }
+        }
+        any_changed
+    }
+
+    /// The coins whose lock flag is not whether `locked` names them.
+    pub(crate) fn stale_lock_flags(&self, locked: &BTreeSet<OutPoint>) -> Vec<OutPoint> {
+        let mut stale = Vec::new();
+        for coin in self.utxos.values() {
+            if coin.is_locked != locked.contains(&coin.outpoint) {
+                stale.push(coin.outpoint);
+            }
+        }
+        stale
+    }
+
+    /// Whether a spend no ChainLock settled yet holds `outpoint`.
+    fn keeps_under_spend(&self, outpoint: &OutPoint) -> bool {
+        let mut held = self.unsettled_spends.values();
+        let mut coins = held.next();
+        while misses(coins, outpoint) {
+            coins = held.next();
+        }
+        coins.is_some()
+    }
+
     /// Whether the account holds `outpoint` as a UTXO or keeps it aside as
     /// spent or claimed, to take it back if that spend or claim goes away.
     pub(crate) fn holds_or_keeps_aside(&self, outpoint: &OutPoint) -> bool {
         self.utxos.contains_key(outpoint)
             || self.spent_before_funded.contains_key(outpoint)
             || self.claim_guarded_outputs.contains_key(outpoint)
-            || self.unsettled_spends.values().flatten().any(|utxo| utxo.outpoint == *outpoint)
+            || self.keeps_under_spend(outpoint)
     }
 
     /// Fill `claim_guarded_outputs` for a claim restored after its funding:
@@ -1390,6 +1431,107 @@ impl ManagedCoreFundsAccount {
         }
     }
 
+    /// Corrects the records that spend `outpoint`, paid by `output` of a transaction shown only
+    /// now, and takes in the coins they turn out to own. Returns the corrected records.
+    pub(crate) fn attribute_late_input(
+        &mut self,
+        outpoint: &OutPoint,
+        output: &TxOut,
+        network: Network,
+        observed_spent: &BTreeMap<OutPoint, CoreBlockHeight>,
+        spent_claims: &BTreeMap<OutPoint, Option<Txid>>,
+    ) -> Vec<TransactionRecord> {
+        let mut corrected = Vec::new();
+        if !self.is_outpoint_spent(outpoint) {
+            return corrected;
+        }
+        let address = match output_address(output, network) {
+            Some(address) => address,
+            None => return corrected,
+        };
+        if !self.keys.managed_account_type.contains_address(&address) {
+            return corrected;
+        }
+        for spender in self.unattributed_spenders(outpoint, network) {
+            let input = InputDetail {
+                index: spender.input,
+                value: output.value,
+                address: address.clone(),
+            };
+            let record = self.attribute_input(&spender, input, observed_spent, spent_claims);
+            if let Some(record) = record {
+                corrected.push(record);
+            }
+        }
+        corrected
+    }
+
+    /// The records that spend `outpoint` without an input detail for it.
+    fn unattributed_spenders(&self, outpoint: &OutPoint, network: Network) -> Vec<LateSpender> {
+        let mut spenders = Vec::new();
+        for record in self.keys.transactions.values() {
+            if let Some(input) = unattributed_input(record, outpoint) {
+                // Classified the way recording it would now, so a
+                // re-delivery finds the same roles.
+                let owned = match self.check_transaction_for_match(&record.transaction, None) {
+                    Some(account_match) => account_match.owned_addresses(),
+                    None => OwnedAddresses::default(),
+                };
+                let outputs = TransactionRecord::output_details_for(
+                    &record.transaction,
+                    network,
+                    true,
+                    &owned,
+                );
+                spenders.push(LateSpender {
+                    txid: record.txid,
+                    input,
+                    outputs,
+                });
+            }
+        }
+        spenders
+    }
+
+    /// Adds `input` to the record of `spender`, whose outputs are now `spender.outputs`.
+    /// `None` when there is no such record or its inputs would exceed `MAX_MONEY`.
+    fn attribute_input(
+        &mut self,
+        spender: &LateSpender,
+        input: InputDetail,
+        observed_spent: &BTreeMap<OutPoint, CoreBlockHeight>,
+        spent_claims: &BTreeMap<OutPoint, Option<Txid>>,
+    ) -> Option<TransactionRecord> {
+        let mut record = self.keys.transactions.remove(&spender.txid)?;
+        if !inputs_in_range(&record.input_details, input.value) {
+            log_inputs_out_of_range(&spender.txid);
+            self.keys.transactions.insert(spender.txid, record);
+            return None;
+        }
+        // Address pools may have expanded since this spender was recorded.
+        let before = TransactionRecord::owned_indices(&record.output_details);
+        record.input_details = with_input(&record.input_details, input);
+        record.replace_output_details(spender.outputs.clone());
+        record.recompute_net_and_direction();
+        let now = TransactionRecord::owned_indices(&record.output_details);
+        let corrected = record.clone();
+        self.keys.transactions.insert(spender.txid, record);
+        // A mined record owns only outputs whose coins were taken
+        // in: a finalized re-delivery credits just the outputs it
+        // does not own yet, and so does one after finality pruned
+        // the record to its summary.
+        if corrected.context.confirmed() {
+            self.take_in_mined_outputs(
+                &corrected.transaction,
+                &corrected.context,
+                &with_indices(&spender.outputs, &indices_not_in(&now, &before)),
+                observed_spent,
+                spent_claims,
+            );
+        }
+        Some(corrected)
+    }
+
     /// Mark all UTXOs belonging to a transaction as InstantSend-locked.
     /// Returns `true` if any UTXO was newly marked.
     pub(crate) fn mark_utxos_instant_send(&mut self, txid: &Txid) -> bool {
@@ -1705,6 +1847,60 @@ fn spends_any_of(inputs: &[TxIn], spent: &BTreeMap<OutPoint, CoreBlockHeight>) -
     index < inputs.len()
 }
 
+/// A record that spends a coin whose funding is shown only now.
+struct LateSpender {
+    txid: Txid,
+    /// The input that spends the coin.
+    input: u32,
+    outputs: Vec<OutputDetail>,
+}
+
+/// The input of `record` that spends `outpoint`, unless the record accounts for it already.
+fn unattributed_input(record: &TransactionRecord, outpoint: &OutPoint) -> Option<u32> {
+    let inputs = &record.transaction.input;
+    let mut index = 0;
+    while index < inputs.len() && inputs[index].previous_output != *outpoint {
+        index += 1;
+    }
+    if index == inputs.len() || has_input(&record.input_details, index as u32) {
+        return None;
+    }
+    Some(index as u32)
+}
+
+fn has_input(details: &[InputDetail], input: u32) -> bool {
+    let mut index = 0;
+    while index < details.len() && details[index].index != input {
+        index += 1;
+    }
+    index < details.len()
+}
+
+/// Whether the values of `details` and `value` add up to at most `MAX_MONEY`.
+fn inputs_in_range(details: &[InputDetail], value: u64) -> bool {
+    let mut sum = Some(0);
+    for detail in details {
+        sum = add_checked(sum, detail.value);
+    }
+    in_range(add_checked(sum, value))
+}
+
+/// `details`, which are in input order, with `input` in its place.
+fn with_input(details: &[InputDetail], input: InputDetail) -> Vec<InputDetail> {
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    for detail in details {
+        if detail.index <= input.index {
+            before.push(detail.clone());
+        } else {
+            after.push(detail.clone());
+        }
+    }
+    before.push(input);
+    before.extend(after);
+    before
+}
+
 /// The addresses `account_match` involves that were never used.
 fn unused_addresses(account_match: &AccountMatch) -> BTreeSet<Address> {
     let mut unused = BTreeSet::new();
@@ -1750,6 +1946,14 @@ fn indices_not_in(indices: &BTreeSet<u32>, excluded: &BTreeSet<u32>) -> BTreeSet
     kept
 }
 
+/// Whether `coins` is a list without `outpoint`.
+fn misses(coins: Option<&Vec<Utxo>>, outpoint: &OutPoint) -> bool {
+    match coins {
+        Some(coins) => coin_at(coins, outpoint).is_none(),
+        None => false,
+    }
+}
+
 fn coin_at<'a>(coins: &'a [Utxo], outpoint: &OutPoint) -> Option<&'a Utxo> {
     let mut index = 0;
     while index < coins.len() && coins[index].outpoint != *outpoint {
@@ -1758,12 +1962,16 @@ fn coin_at<'a>(coins: &'a [Utxo], outpoint: &OutPoint) -> Option<&'a Utxo> {
     coins.get(index)
 }
 
-fn check_same_type(record: &TransactionRecord, transaction_type: TransactionType) {
+pub(super) fn check_same_type(record: &TransactionRecord, transaction_type: TransactionType) {
     debug_assert_eq!(
         record.transaction_type, transaction_type,
         "transaction_type changed between recordings for {}",
         record.txid
     );
+}
+
+fn log_inputs_out_of_range(txid: &Txid) {
+    tracing::warn!(%txid, "Ignoring transaction amounts beyond MAX_MONEY");
 }
 
 fn log_skipped_output(outpoint: &OutPoint, reason: &str) {
@@ -1993,7 +2201,7 @@ mod conflict_sweep_walk_tests {
     use crate::ChildIndex;
     use dashcore::ephemerealdata::instant_lock::InstantLock;
     use dashcore::ScriptBuf;
-    use dashcore::{TxOut, Witness};
+    use dashcore::Witness;
 
     fn outpoint(seed: u32, vout: u32) -> OutPoint {
         let mut raw = [0u8; 32];

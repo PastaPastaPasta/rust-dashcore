@@ -12,6 +12,7 @@
 //!   tracking. Intended for accounts that primarily derive keys for special-purpose
 //!   flows (identity registration, asset locks, masternode provider keys).
 
+pub(crate) mod account_step;
 pub mod address_pool;
 pub mod managed_account_collection;
 pub mod managed_account_ref;

@@ -76,6 +76,13 @@ impl Utxo {
         self.height = 0;
     }
 
+    /// Sets whether the wallet may not spend the coin. Returns whether that changed.
+    pub(crate) fn set_locked(&mut self, is_locked: bool) -> bool {
+        let changed = self.is_locked != is_locked;
+        self.is_locked = is_locked;
+        changed
+    }
+
     /// Marks the coin InstantSend-locked. Returns whether it was not locked before.
     pub(crate) fn mark_instant_locked(&mut self) -> bool {
         if self.is_instantlocked {
