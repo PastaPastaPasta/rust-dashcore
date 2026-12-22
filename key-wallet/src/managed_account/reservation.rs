@@ -23,7 +23,7 @@
 //! [`ReservationSet::release_if_owner`] for the concrete hazard this closes and
 //! why the check must be atomic under this set's mutex (`dashpay/platform#4185`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -86,10 +86,87 @@ struct Reservation {
     owner: ReservationToken,
 }
 
-/// Mutex-guarded interior: the reservations keyed by outpoint.
+/// Mutex-guarded interior: the reservations keyed by outpoint. Each operation of
+/// [`ReservationSet`] is one of these under the lock.
 #[derive(Debug, Default)]
-struct Reserved {
-    entries: HashMap<OutPoint, Reservation>,
+pub(crate) struct Reserved {
+    entries: BTreeMap<OutPoint, Reservation>,
+}
+
+impl Reserved {
+    fn sweep(&mut self, current_height: u32) {
+        // Height 0 means the wallet has no processed height yet, so the elapsed
+        // span is unknown and no entry can be reliably judged stale. An entry
+        // stamped at height 0 therefore relies on a later non-zero height being
+        // presented before it can ever be reclaimed by the TTL backstop.
+        if current_height == 0 {
+            return;
+        }
+        for outpoint in self.expired(current_height) {
+            self.entries.remove(&outpoint);
+        }
+    }
+
+    fn expired(&self, current_height: u32) -> Vec<OutPoint> {
+        let mut expired = Vec::new();
+        for (outpoint, reservation) in &self.entries {
+            let age = current_height.saturating_sub(reservation.reserved_at_height);
+            if age >= RESERVATION_TTL_BLOCKS {
+                expired.push(*outpoint);
+            }
+        }
+        expired
+    }
+
+    /// See [`ReservationSet::reserve`].
+    pub(crate) fn reserve(
+        &mut self,
+        outpoints: &[OutPoint],
+        current_height: u32,
+        owner: ReservationToken,
+    ) {
+        self.sweep(current_height);
+        for outpoint in outpoints {
+            self.entries.insert(
+                *outpoint,
+                Reservation {
+                    reserved_at_height: current_height,
+                    owner,
+                },
+            );
+        }
+    }
+
+    /// See [`ReservationSet::reserved`].
+    pub(crate) fn reserved(&mut self, current_height: u32) -> HashSet<OutPoint> {
+        self.sweep(current_height);
+        let mut outpoints = HashSet::new();
+        for outpoint in self.entries.keys() {
+            outpoints.insert(*outpoint);
+        }
+        outpoints
+    }
+
+    /// See [`ReservationSet::release`].
+    pub(crate) fn release(&mut self, outpoint: &OutPoint) {
+        self.entries.remove(outpoint);
+    }
+
+    /// See [`ReservationSet::release_if_owner`].
+    pub(crate) fn release_if_owner(&mut self, outpoints: &[OutPoint], token: ReservationToken) {
+        for outpoint in outpoints {
+            if self.is_owned_by(outpoint, token) {
+                self.entries.remove(outpoint);
+            }
+        }
+    }
+
+    fn is_owned_by(&self, outpoint: &OutPoint, token: ReservationToken) -> bool {
+        match self.entries.get(outpoint) {
+            Some(reservation) => reservation.owner == token,
+            None => false,
+        }
+    }
 }
 
 /// Ephemeral, in-memory set of reserved outpoints. Cloning shares the
@@ -109,19 +186,6 @@ impl ReservationSet {
         self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn sweep(reserved: &mut Reserved, current_height: u32) {
-        // Height 0 means the wallet has no processed height yet, so the elapsed
-        // span is unknown and no entry can be reliably judged stale. An entry
-        // stamped at height 0 therefore relies on a later non-zero height being
-        // presented before it can ever be reclaimed by the TTL backstop.
-        if current_height == 0 {
-            return;
-        }
-        reserved.entries.retain(|_, reservation| {
-            current_height.saturating_sub(reservation.reserved_at_height) < RESERVATION_TTL_BLOCKS
-        });
-    }
-
     /// Reserve `outpoints` as of `current_height` on behalf of `owner`,
     /// dropping expired entries first.
     ///
@@ -139,25 +203,12 @@ impl ReservationSet {
         current_height: u32,
         owner: ReservationToken,
     ) {
-        let mut reserved = self.lock();
-        Self::sweep(&mut reserved, current_height);
-
-        for outpoint in outpoints {
-            reserved.entries.insert(
-                *outpoint,
-                Reservation {
-                    reserved_at_height: current_height,
-                    owner,
-                },
-            );
-        }
+        self.lock().reserve(outpoints, current_height, owner);
     }
 
     /// Return the currently reserved outpoints, dropping expired entries first.
     pub(crate) fn reserved(&self, current_height: u32) -> HashSet<OutPoint> {
-        let mut reserved = self.lock();
-        Self::sweep(&mut reserved, current_height);
-        reserved.entries.keys().copied().collect()
+        self.lock().reserved(current_height)
     }
 
     /// Unconditionally release the given outpoints, regardless of owner.
@@ -172,7 +223,7 @@ impl ReservationSet {
     pub(crate) fn release<'a>(&self, outpoints: impl IntoIterator<Item = &'a OutPoint>) {
         let mut reserved = self.lock();
         for outpoint in outpoints {
-            reserved.entries.remove(outpoint);
+            reserved.release(outpoint);
         }
     }
 
@@ -201,18 +252,7 @@ impl ReservationSet {
     /// different token — including one this build's own reservation already lost
     /// to a sweep, so a late release after reclamation is harmless.
     pub(crate) fn release_if_owner(&self, outpoints: &[OutPoint], token: ReservationToken) {
-        use std::collections::hash_map::Entry;
-        let mut reserved = self.lock();
-        for outpoint in outpoints {
-            // Single hash lookup per outpoint: the `Entry` locates the slot once,
-            // and `remove` reuses it — "remove only if still mine", no second
-            // `get` before the `remove`.
-            if let Entry::Occupied(entry) = reserved.entries.entry(*outpoint) {
-                if entry.get().owner == token {
-                    entry.remove();
-                }
-            }
-        }
+        self.lock().release_if_owner(outpoints, token);
     }
 }
 
