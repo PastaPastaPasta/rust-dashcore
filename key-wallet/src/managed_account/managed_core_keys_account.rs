@@ -239,10 +239,7 @@ impl ManagedCoreKeysAccount {
     fn mined_up_to(&self, height: CoreBlockHeight) -> Vec<Txid> {
         let mut mined = Vec::new();
         for (txid, record) in &self.transactions {
-            let candidate = record.context.confirmed()
-                && !record.context.is_chain_locked()
-                && !record.context.is_above(height);
-            if candidate {
+            if record.context.is_mined_up_to(height) {
                 mined.push(*txid);
             }
         }

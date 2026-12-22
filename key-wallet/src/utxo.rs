@@ -76,6 +76,15 @@ impl Utxo {
         self.height = 0;
     }
 
+    /// Marks the coin InstantSend-locked. Returns whether it was not locked before.
+    pub(crate) fn mark_instant_locked(&mut self) -> bool {
+        if self.is_instantlocked {
+            return false;
+        }
+        self.is_instantlocked = true;
+        true
+    }
+
     /// Get the value of this UTXO in satoshis
     pub fn value(&self) -> u64 {
         self.txout.value

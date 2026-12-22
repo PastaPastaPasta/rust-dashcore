@@ -1398,8 +1398,8 @@ impl ManagedCoreFundsAccount {
         let mut any_changed = false;
         for outpoint in outputs_of(&self.utxos, &txids) {
             if let Some(mut coin) = self.utxos.remove(&outpoint) {
-                any_changed = any_changed || !coin.is_instantlocked;
-                coin.is_instantlocked = true;
+                let newly_marked = coin.mark_instant_locked();
+                any_changed = any_changed || newly_marked;
                 self.utxos.insert(outpoint, coin);
             }
         }

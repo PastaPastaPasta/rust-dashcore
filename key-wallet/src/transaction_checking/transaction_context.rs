@@ -124,6 +124,14 @@ impl TransactionContext {
         }
     }
 
+    /// Whether this is a block at or below `height` that no ChainLock made final yet.
+    pub(crate) fn is_mined_up_to(&self, height: CoreBlockHeight) -> bool {
+        match self {
+            TransactionContext::InBlock(info) => info.height() <= height,
+            _ => false,
+        }
+    }
+
     /// Whether the block is above `height`. False outside a block.
     pub(crate) fn is_above(&self, height: CoreBlockHeight) -> bool {
         self.confirmed() && self.height_or_zero() > height

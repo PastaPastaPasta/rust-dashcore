@@ -576,11 +576,11 @@ impl ManagedAccountType {
                 friend_identity_id: *friend_identity_id,
             },
             Self::PlatformPayment {
-                account,
+                account: account_index,
                 key_class,
                 ..
             } => AccountType::PlatformPayment {
-                account: *account,
+                account: *account_index,
                 key_class: *key_class,
             },
         }
