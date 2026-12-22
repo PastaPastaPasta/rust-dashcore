@@ -81,6 +81,7 @@ jobs:
           need(re.fullmatch(r"[0-9a-f]{40}", e["SOURCE"]), "source is not a full SHA")
           m = re.fullmatch(r"(?:ci/|wip/ci-s0/[a-z0-9][a-z0-9._-]*-)([0-9a-f]{12})", e["SNAPSHOT"])
           need(m and m[1] == e["SOURCE"][:12], "snapshot is not a snapshot branch of source")
+          need(e["SUITE"] in ("test", "mutants"), "suite is not test or mutants")
           need(re.fullmatch(r"[1-8]", e["SHARDS"]), "shards is not 1 to 8")
           runs = [" ".join(r.split()) for r in e["RUNS"].split(";")]
           need(all(runs), "an argument list is empty")
@@ -216,7 +217,7 @@ jobs:
           { echo "SUITE rc=$rc caught=$(n caught) missed=$(n missed) timeout=$(n timeout) unviable=$(n unviable) wall_s=$((SECONDS - t0)) shard=$SHARD args: $ARGS"
             for k in missed timeout; do sed "s/^/SUITE $k: /" "$out/$k.txt" 2>/dev/null || true; done; } | tee "$RUNNER_TEMP/suite.txt"
           case $rc in 0|2|3) ;; *) exit "$rc" ;; esac
-          [ $(( $(n caught) + $(n missed) + $(n timeout) + $(n unviable) )) -gt 0 ] || { echo "::error::no mutant ran"; exit 1; }
+          [ $(( $(n caught) + $(n missed) + $(n timeout) )) -gt 0 ] || { echo "::error::no mutant that builds ran"; exit 1; }
 
       - name: Summary
         if: always()
