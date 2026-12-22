@@ -1,0 +1,444 @@
+use std::cell::LazyCell;
+use std::collections::HashMap;
+
+use dash_signing::key_io::{Destination, extract_destination, hash160};
+use dashd_lockedpool::Secure;
+use dashd_wallet_api::{
+    AddressPurpose, Birth, BlockKey, DescriptorImport, DescriptorInfo, DumpEntry, HdInfo,
+    HdSecrets, ImportOutcome, InfoOps as _, KeyId, KeyOps, KeyOrigin, KeyUse, LockState, Mnemonic,
+    Pool, PubKeyInfo, SecretBytes, SigningData, SolvingData, TxState, Wallet as _, WalletError,
+    WalletKey, WalletKind, flags,
+};
+
+use crate::keys::{check_passphrase, invalid_mnemonic};
+use crate::ops::Ops;
+use crate::spk::legacy::{LegacyKeys, rows};
+use crate::{Result, later};
+
+impl Ops<'_> {
+    // Core: wallet/wallet.cpp:1936-1973, where each import returns false
+    pub(super) fn legacy_only(&self) -> Result<()> {
+        match self.wallet.kind() {
+            WalletKind::Legacy => Ok(()),
+            WalletKind::Descriptor => {
+                Err(WalletError::Wallet("This type of wallet does not support this command".into()))
+            }
+        }
+    }
+
+    /// The secret keys that the wallet has for `script`, about which `public` is known.
+    fn secrets_of(
+        &self,
+        script: &[u8],
+        public: &SolvingData,
+        use_: KeyUse,
+    ) -> Result<Vec<WalletKey>> {
+        if let Some(legacy) = self.state.legacy() {
+            let ids = public.pubkeys.iter().map(|key| hash160(&key.pubkey));
+            let ids: Vec<_> = ids.filter(|id| legacy.key(id).is_some()).collect();
+            if !ids.is_empty() {
+                self.require(use_)?;
+            }
+            return ids.iter().filter_map(|id| self.state.legacy_secret(id).transpose()).collect();
+        }
+        let Some((source, index)) = self.state.registry().find(script) else {
+            return Ok(Vec::new());
+        };
+        self.require(use_)?;
+        Ok(source.descriptor.signing_keys(index, &|id| self.state.keys().key(id)))
+    }
+
+    /// Gives a wallet without a seed that of a mnemonic, or of a random one when it is empty. A
+    /// blank descriptor wallet gets its descriptors too.
+    // Core: wallet/scriptpubkeyman.cpp:409, wallet/wallet.cpp:4465
+    fn add_mnemonic(&mut self, given: &[u8], passphrase: &[u8], new_pools: u32) -> Result<()> {
+        let bits = self.state.params.mnemonic_bits;
+        let keys = self.state.keys().with_mnemonic(given, passphrase, bits);
+        match self.wallet.kind() {
+            WalletKind::Legacy => {
+                let keys = keys.ok_or_else(|| invalid_mnemonic("SetMnemonic"))?;
+                self.state.add_hd_chain(keys, None, new_pools)
+            }
+            WalletKind::Descriptor => {
+                let keys =
+                    keys.ok_or_else(|| invalid_mnemonic("SetupDescriptorScriptPubKeyMans"))?;
+                self.state.write(|state| {
+                    state.replace_keys(keys)?;
+                    state.create_descriptors()?;
+                    state.set_flags(state.flags() & !flags::BLANK_WALLET)
+                })
+            }
+        }
+    }
+
+    /// `GetKeyBirthTimes` for keys without one: the time of the first block that pays the key, or
+    /// else of one that cannot be reorganized any more, less two hours.
+    // Core: wallet/wallet.cpp:3022
+    fn assumed_births(&self, legacy: &LegacyKeys) -> impl Fn(&KeyId) -> i64 {
+        const TIMESTAMP_WINDOW: i64 = 2 * 60 * 60;
+        let chain = self.state.chain();
+        let safe = self
+            .last_block()
+            .and_then(|last| chain.find_ancestor_by_height(&last.hash, (last.height - 144).max(0)));
+        let mut first: HashMap<KeyId, BlockKey> = HashMap::new();
+        for entry in self.state.ledger().ordered() {
+            let TxState::Confirmed {
+                block,
+                height,
+                ..
+            } = entry.tx.state
+            else {
+                continue;
+            };
+            let block = BlockKey {
+                hash: block,
+                height,
+            };
+            for output in entry.tx.tx.outputs() {
+                if let Some(id) = legacy.affected_key(output.script_pubkey().as_bytes()) {
+                    let first = first.entry(id).or_insert(block);
+                    if block.height < first.height {
+                        *first = block;
+                    }
+                }
+            }
+        }
+        move |id| {
+            let blocks = first.get(id).into_iter().chain(&safe);
+            let block = blocks.min_by_key(|block| block.height);
+            let time = block.and_then(|block| Some(chain.find_block(&block.hash)?.time));
+            time.map_or(0, |time| time - TIMESTAMP_WINDOW)
+        }
+    }
+}
+
+/// An import's time as Core has it. 1 stands for one that is not known.
+fn time_of(birth: Birth) -> i64 {
+    match birth {
+        Birth::Time(time) => time,
+        Birth::Genesis | Birth::Height(_) => 1,
+    }
+}
+
+impl KeyOps for Ops<'_> {
+    fn lock_state(&self) -> LockState {
+        LockState::Unencrypted
+    }
+
+    fn require(&self, _use: KeyUse) -> Result<()> {
+        Ok(())
+    }
+
+    fn unlocked_until(&self) -> i64 {
+        0
+    }
+
+    fn solving_data(&self, script: &[u8]) -> Option<SolvingData> {
+        if let Some(legacy) = self.state.legacy() {
+            return legacy.solving_data(script);
+        }
+        let (source, index) = self.state.registry().find(script)?;
+        source.descriptor.solving_data(index)
+    }
+
+    fn with_signing_data(
+        &self,
+        scripts: &[&[u8]],
+        use_: KeyUse,
+        f: &mut dyn FnMut(&SigningData),
+    ) -> Result<()> {
+        let mut public = SolvingData::default();
+        let mut keys: Vec<WalletKey> = Vec::new();
+        for script in scripts {
+            let found = self.solving_data(script).unwrap_or_default();
+            let secrets = self.secrets_of(script, &found, use_)?;
+            for script in found.redeem_scripts {
+                if !public.redeem_scripts.contains(&script) {
+                    public.redeem_scripts.push(script);
+                }
+            }
+            for key in found.pubkeys {
+                if !public.pubkeys.iter().any(|known| known.pubkey == key.pubkey) {
+                    public.pubkeys.push(key);
+                }
+            }
+            for key in secrets {
+                if !keys.iter().any(|known| known.key_id() == key.key_id()) {
+                    keys.push(key);
+                }
+            }
+        }
+        f(&SigningData::new(public, keys));
+        Ok(())
+    }
+
+    fn with_key(&self, id: &KeyId, use_: KeyUse, f: &mut dyn FnMut(&WalletKey)) -> Result<bool> {
+        if let Some(legacy) = self.state.legacy() {
+            if legacy.key(id).is_none() {
+                return Ok(false);
+            }
+            self.require(use_)?;
+            let key = self.state.legacy_secret(id)?;
+            key.as_ref().map(f);
+            return Ok(key.is_some());
+        }
+        let Some((source, index)) = self.state.registry().find_key(id) else {
+            return Ok(false);
+        };
+        self.require(use_)?;
+        let keys = source.descriptor.signing_keys(index, &|id| self.state.keys().key(id));
+        let key = keys.iter().find(|key| key.key_id() == *id);
+        key.map(f);
+        Ok(key.is_some())
+    }
+
+    fn pubkey(&self, id: &KeyId) -> Option<PubKeyInfo> {
+        if let Some(legacy) = self.state.legacy() {
+            return Some(PubKeyInfo {
+                pubkey: legacy.pubkey(id)?.to_vec(),
+                origin: legacy.key_origin(id),
+            });
+        }
+        let (source, index) = self.state.registry().find_key(id)?;
+        let public = source.descriptor.solving_data(index)?;
+        public.pubkeys.into_iter().find(|key| hash160(&key.pubkey) == *id)
+    }
+
+    fn import_key(&mut self, key: &WalletKey, birth: Birth) -> Result<ImportOutcome> {
+        let copy = WalletKey::new(key.secret().clone(), key.compressed());
+        let mut outcomes = self.import_keys(&mut copy.into_iter().map(|key| (key, birth)))?;
+        Ok(outcomes.pop().expect("one for each key"))
+    }
+
+    fn import_keys(
+        &mut self,
+        keys: &mut dyn Iterator<Item = (WalletKey, Birth)>,
+    ) -> Result<Vec<ImportOutcome>> {
+        self.legacy_only()?;
+        if self.flags() & flags::DISABLE_PRIVATE_KEYS != 0 {
+            return Err(WalletError::Wallet(
+                "Cannot import private keys to a wallet with private keys disabled".into(),
+            ));
+        }
+        self.state.import_secrets(keys.map(|(key, birth)| (key, time_of(birth))).collect())
+    }
+
+    fn add_redeem_script(&mut self, script: &[u8]) -> Result<()> {
+        self.import_scripts(&[script], 0)
+    }
+
+    fn import_scripts(&mut self, scripts: &[&[u8]], timestamp: i64) -> Result<()> {
+        self.legacy_only()?;
+        self.state.import_redeem_scripts(scripts, timestamp)
+    }
+
+    fn import_pubkeys(
+        &mut self,
+        keys: &[PubKeyInfo],
+        add_keypool: bool,
+        internal: bool,
+        timestamp: i64,
+    ) -> Result<()> {
+        self.legacy_only()?;
+        // Core: wallet/rpc/backup.cpp:1408
+        if add_keypool && self.flags() & flags::DISABLE_PRIVATE_KEYS == 0 {
+            return Err(WalletError::InvalidParameter(
+                "Keys can only be imported to the keypool when private keys are disabled".into(),
+            ));
+        }
+        let pool = add_keypool.then(|| (internal, self.state.now()));
+        self.state.import_public(|legacy| legacy.import_pubkeys(keys, pool, timestamp))
+    }
+
+    fn set_key_origins(&mut self, origins: &[(KeyId, KeyOrigin)]) -> Result<()> {
+        self.legacy_only()?;
+        self.state.import_public(|legacy| legacy.set_key_origins(origins))
+    }
+
+    fn import_script_pubkeys(
+        &mut self,
+        label: Option<&str>,
+        scripts: &[&[u8]],
+        have_solving_data: bool,
+        timestamp: i64,
+    ) -> Result<()> {
+        self.legacy_only()?;
+        self.state.write(|state| {
+            state.import_public(|legacy| {
+                legacy.import_script_pubkeys(scripts, have_solving_data, timestamp)
+            })?;
+            let Some(label) = label else {
+                return Ok(());
+            };
+            for script in scripts {
+                if let Some(address) = extract_destination(script) {
+                    let purpose = Some(AddressPurpose::Receive);
+                    state.set_label(&address.script(), label, purpose)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn import_descriptor(&mut self, _descriptor: &DescriptorImport) -> Result<ImportOutcome> {
+        later("imported descriptors", "6")
+    }
+
+    fn descriptors(
+        &self,
+        with_secrets: bool,
+        f: &mut dyn FnMut(&DescriptorInfo, Option<Mnemonic<'_>>),
+    ) -> Result<()> {
+        if with_secrets {
+            self.require(KeyUse::Export)?;
+        }
+        let (keys, io) = (self.state.keys(), &self.state.params.io);
+        let mnemonic = with_secrets.then(|| keys.mnemonic()).flatten();
+        for source in self.state.registry().sources() {
+            let descriptor = &source.descriptor;
+            let text = match with_secrets {
+                true => descriptor
+                    .with_secrets(&|id| keys.key(id), io)
+                    .map(|mut text| std::mem::take(&mut *text)),
+                false => descriptor.normalized(io),
+            };
+            let position = descriptor.position();
+            // An index is below 2^31, and so is the end but for a range of all of them.
+            let int = |index: u32| i32::try_from(index).unwrap_or(i32::MAX);
+            let info = DescriptorInfo {
+                descriptor: text
+                    .ok_or_else(|| WalletError::Wallet("Can't get descriptor string.".into()))?,
+                timestamp: position.created,
+                active: source.active.is_some(),
+                internal: source.active,
+                range: descriptor
+                    .is_range()
+                    .then(|| (int(position.range_start), int(position.range_end))),
+                next_index: descriptor.is_range().then(|| int(position.next_index)),
+                coinjoin: source.own == Pool::CoinJoin,
+            };
+            f(&info, mnemonic.as_ref().map(|(mnemonic, passphrase)| (mnemonic, passphrase)));
+        }
+        Ok(())
+    }
+
+    fn have_watch_only(&self) -> bool {
+        self.state.legacy().is_some_and(LegacyKeys::has_watched)
+    }
+
+    fn hd_info(&self) -> Option<HdInfo> {
+        self.state.legacy()?.chain().map(|chain| chain.info.clone())
+    }
+
+    fn set_hd_seed(&mut self, seed: Option<&SecretBytes>, new_keypool: bool) -> Result<()> {
+        self.legacy_only()?;
+        let refused = |text: &str| Err(WalletError::Wallet(text.into()));
+        if self.flags() & flags::DISABLE_PRIVATE_KEYS != 0 {
+            return refused("Cannot set a HD seed to a wallet with private keys disabled");
+        }
+        if self.hd_enabled() {
+            return refused("Cannot set a HD seed. The wallet already has a seed");
+        }
+        self.require(KeyUse::General)?;
+        let Some(seed) = seed else {
+            // A new mnemonic always comes with a new pool, and `new_keypool` makes a second one.
+            // Core: wallet/scriptpubkeyman.cpp:444, wallet/rpc/wallet.cpp:944
+            return self.add_mnemonic(&[], &[], 1 + u32::from(new_keypool));
+        };
+        // Core: wallet/rpc/wallet.cpp:923, wallet/rpc/util.cpp HaveKey
+        let known = |compressed| {
+            let secret: &[u8; 32] = seed.as_bytes().try_into().ok()?;
+            let id = WalletKey::new(Secure::from_slice(secret), compressed)?.key_id();
+            self.state.legacy()?.key(&id).map(drop)
+        };
+        let error = |text: &str| WalletError::InvalidAddressOrKey(text.into());
+        if known(true).or_else(|| known(false)).is_some() {
+            return Err(error(
+                "Already have this key (either as an HD seed or as a loose private key)",
+            ));
+        }
+        let keys = self.state.keys().with_seed(seed.as_bytes());
+        let keys = keys.ok_or_else(|| error("Invalid private key: SetSeed failed"))?;
+        self.state.add_hd_chain(keys, Some(seed), new_keypool.into())
+    }
+
+    // Core: wallet/rpc/wallet.cpp:375-437
+    fn upgrade_to_hd(
+        &mut self,
+        mnemonic: Option<&SecretBytes>,
+        passphrase: Option<&SecretBytes>,
+    ) -> Result<()> {
+        let refused = |text: &str| Err(WalletError::Wallet(text.into()));
+        if self.hd_enabled() {
+            return refused("Cannot upgrade a wallet to HD if it is already upgraded to HD");
+        }
+        if self.flags() & flags::DISABLE_PRIVATE_KEYS != 0 {
+            return refused("Private keys are disabled for this wallet");
+        }
+        let [mnemonic, passphrase] =
+            [mnemonic, passphrase].map(|given| given.map_or(&[][..], SecretBytes::as_bytes));
+        check_passphrase(passphrase, self.state.params.allow_long_passphrase)
+            .map_err(WalletError::InvalidParameter)?;
+        self.require(KeyUse::General)?;
+        self.add_mnemonic(mnemonic, passphrase, 1)
+    }
+
+    fn hd_enabled(&self) -> bool {
+        self.state.hd_enabled()
+    }
+
+    fn with_hd_secrets(&self, f: &mut dyn FnMut(&HdSecrets)) -> Result<bool> {
+        let Some(chain) = self.state.legacy().and_then(LegacyKeys::chain) else {
+            return Ok(false);
+        };
+        self.require(KeyUse::Export)?;
+        let secrets = match self.state.keys().hd_secrets() {
+            Some(secrets) => secrets,
+            None => HdSecrets {
+                seed: self.state.sql(rows::seed)?.unwrap_or_else(|| SecretBytes::new(Vec::new())),
+                mnemonic: SecretBytes::new(Vec::new()),
+                passphrase: SecretBytes::new(Vec::new()),
+            },
+        };
+        if rows::seed_id(secrets.seed.as_bytes()) != chain.info.chain_id {
+            return Err(WalletError::Wallet("Wallet corrupted".into()));
+        }
+        f(&secrets);
+        Ok(true)
+    }
+
+    fn dump(&self, f: &mut dyn FnMut(DumpEntry<'_>)) -> Result<()> {
+        self.legacy_only()?;
+        self.require(KeyUse::Export)?;
+        let Some(legacy) = self.state.legacy() else {
+            return Ok(());
+        };
+        let assumed = LazyCell::new(|| self.assumed_births(legacy));
+        let mut keys: Vec<_> = legacy
+            .key_metas()
+            .filter(|(id, meta)| meta.created != 0 || legacy.key(id).is_some())
+            .map(|(id, meta)| match meta.created {
+                0 => ((*assumed)(id), *id),
+                created => (created, *id),
+            })
+            .collect();
+        keys.sort_unstable();
+        for (birth, id) in keys {
+            let origin = legacy.details(&Destination::PkHash(id).script()).and_then(|d| d.origin);
+            f(DumpEntry::Key {
+                id,
+                key: self.state.legacy_secret(&id)?.as_ref(),
+                birth,
+                in_pool: legacy.in_pool(&id),
+                path: origin.as_ref().map(|origin| &origin.path[..]),
+            });
+        }
+        for (id, script) in legacy.redeem_scripts() {
+            f(DumpEntry::Script {
+                script,
+                created: legacy.script_time(id),
+            });
+        }
+        Ok(())
+    }
+}
