@@ -250,14 +250,14 @@ impl ManagedCoreFundsAccount {
         if !self.keys.managed_account_type.contains_address(&address) {
             return;
         }
-        let utxo = Utxo::new(
+        let coin = Utxo::new(
             *outpoint,
             output.clone(),
             address,
             record.context.height_or_zero(),
             record.transaction.is_coin_base(),
         );
-        self.claim_guarded_outputs.insert(*outpoint, utxo);
+        self.claim_guarded_outputs.insert(*outpoint, coin);
     }
 
     /// The recorded transaction spending `outpoint`, unless a ChainLock made it
@@ -701,15 +701,15 @@ impl ManagedCoreFundsAccount {
         }
 
         let mut restored = Vec::new();
-        for utxo in spent {
-            let outpoint = utxo.outpoint;
+        for coin in spent {
+            let outpoint = coin.outpoint;
             // A fork changes no claim, so a claimed coin is not given back.
             let gone = dropped.contains(&outpoint.txid)
                 || self.spent_outpoints.contains(&outpoint)
                 || spent_claims.contains_key(&outpoint);
             if !gone {
-                let utxo = self.after_fork(utxo, &unconfirmed);
-                self.utxos.insert(outpoint, utxo);
+                let coin = self.after_fork(coin, &unconfirmed);
+                self.utxos.insert(outpoint, coin);
                 restored.push(outpoint);
             }
         }
@@ -719,8 +719,8 @@ impl ManagedCoreFundsAccount {
             self.keep_recorded_output_for_claim(outpoint);
         }
         Truncation {
-            txids: dropped.into_iter().collect(),
-            unconfirmed_txids: unconfirmed.into_iter().collect(),
+            txids: to_vec(&dropped),
+            unconfirmed_txids: to_vec(&unconfirmed),
             restored_outpoints: restored,
         }
     }
@@ -749,27 +749,27 @@ impl ManagedCoreFundsAccount {
     /// Turns the coins `txids` created back into outputs of unconfirmed, locked transactions.
     fn unconfirm_outputs_of(&mut self, txids: &BTreeSet<Txid>) {
         for outpoint in outputs_of(&self.utxos, txids) {
-            if let Some(mut utxo) = self.utxos.remove(&outpoint) {
-                utxo.mark_unconfirmed_instant_locked();
-                self.utxos.insert(outpoint, utxo);
+            if let Some(mut coin) = self.utxos.remove(&outpoint) {
+                coin.mark_unconfirmed_instant_locked();
+                self.utxos.insert(outpoint, coin);
             }
         }
     }
 
     /// A spent coin as it is once a fork dropped its spend. `unconfirmed` are the transactions
     /// the fork moved back to unconfirmed.
-    fn after_fork(&self, mut utxo: Utxo, unconfirmed: &BTreeSet<Txid>) -> Utxo {
-        if unconfirmed.contains(&utxo.outpoint.txid) {
-            utxo.mark_unconfirmed_instant_locked();
-            return utxo;
+    fn after_fork(&self, mut coin: Utxo, unconfirmed: &BTreeSet<Txid>) -> Utxo {
+        if unconfirmed.contains(&coin.outpoint.txid) {
+            coin.mark_unconfirmed_instant_locked();
+            return coin;
         }
         // Spent in a block, so funded in one the fork keeps.
-        utxo.is_confirmed = true;
-        utxo.height = match self.keys.transactions.get(&utxo.outpoint.txid) {
-            Some(parent) => parent.context.height_or(utxo.height),
-            None => utxo.height,
+        coin.is_confirmed = true;
+        coin.height = match self.keys.transactions.get(&coin.outpoint.txid) {
+            Some(parent) => parent.context.height_or(coin.height),
+            None => coin.height,
         };
-        utxo
+        coin
     }
 
     /// Drop the outputs of any recorded unconfirmed transaction that `tx`
@@ -877,7 +877,7 @@ impl ManagedCoreFundsAccount {
         released_outpoints.sort_unstable();
         released_outpoints.dedup();
         ConflictSweep {
-            txids: losers.into_iter().collect(),
+            txids: to_vec(&losers),
             released_outpoints,
             taken,
         }
@@ -1724,6 +1724,14 @@ fn log_dropped_conflict(loser: &Txid, winner: &Txid) {
         winning_txid = %winner,
         "Dropped a conflicted transaction: its input was spent by a final transaction"
     );
+}
+
+fn to_vec(txids: &BTreeSet<Txid>) -> Vec<Txid> {
+    let mut listed = Vec::new();
+    for txid in txids {
+        listed.push(*txid);
+    }
+    listed
 }
 
 fn outputs_of(outputs: &BTreeMap<OutPoint, Utxo>, txids: &BTreeSet<Txid>) -> Vec<OutPoint> {
