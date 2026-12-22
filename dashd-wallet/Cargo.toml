@@ -1,0 +1,35 @@
+[package]
+name = "dashd-wallet"
+description = "The Rust Dash node's wallet: Core's wallet over the node's chain"
+authors.workspace = true
+edition.workspace = true
+# Ports Dash Core code (MIT); see LICENSE and DEC-07.
+license = "MIT"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+publish = false
+
+[lib]
+name = "dashd_wallet"
+path = "src/lib.rs"
+
+[dependencies]
+bitcoin_hashes = { workspace = true, features = ["std"] }
+# `UniValue`.
+dash-args = { path = "../dash-args" }
+# Denominations and the BIP69 order.
+dash-coinjoin = { path = "../dash-coinjoin" }
+dash-clock = { path = "../dash-clock" }
+dash-consensus = { path = "../dash-consensus" }
+# `FastRandomContext`.
+dash-p2p = { path = "../dash-p2p" }
+dash-primitives = { workspace = true, features = ["std"] }
+dash-signing = { path = "../dash-signing" }
+dash-types = { workspace = true, features = ["codec", "std"] }
+dashd-lockedpool = { path = "../dashd-lockedpool" }
+dashd-wallet-api = { path = "../dashd-wallet-api" }
+
+[dev-dependencies]
+dashd-wallet-api = { path = "../dashd-wallet-api", features = ["fake"] }
+tempfile = { workspace = true }
