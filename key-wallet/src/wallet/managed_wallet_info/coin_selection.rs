@@ -23,36 +23,63 @@ struct BnbCandidate {
     effective_value: u64,
 }
 
-/// What the search looks for: a sum from `target` to `target + window`.
-#[derive(Clone, Copy)]
-struct BnbGoal {
+/// Depth-first search over subsets for one that funds the target with no change
+/// output, burning as little surplus as possible.
+///
+/// Two bounds, because one alone is not enough: abandon a branch that has overshot,
+/// *and* one that cannot reach the target even taking every UTXO left (#918).
+struct BnbSearch {
+    /// Descending effective value, so the bounds bite early.
+    candidates: Vec<BnbCandidate>,
+    /// `suffix[i]`: effective value still available from `i` onwards.
+    suffix: Vec<u64>,
     target: u64,
     /// How far above `target` is still acceptable.
     window: u64,
-}
-
-/// How far the search came.
-struct BnbProgress {
     budget: u32,
     /// Lowest-surplus selection so far, as candidate indices.
     best: Option<(Vec<usize>, u64)>,
 }
 
-impl BnbProgress {
-    /// Keeps `chosen` when its `surplus` is acceptable and lower than the best so far.
-    fn offer(self, goal: BnbGoal, chosen: &[usize], surplus: u64) -> Self {
-        let better = surplus <= goal.window
-            && match &self.best {
-                Some((_, best)) => surplus < *best,
-                None => true,
-            };
-        if better {
-            Self {
-                budget: self.budget,
-                best: Some((chosen.to_vec(), surplus)),
+impl BnbSearch {
+    fn run(&mut self, index: usize, chosen: &mut Vec<usize>, sum: u64) {
+        if self.budget == 0 {
+            return;
+        }
+        self.budget -= 1;
+
+        if sum >= self.target {
+            // Adding more to a funded selection only burns more; this branch ends here.
+            self.offer(chosen, sum - self.target);
+            return;
+        }
+
+        // Even taking everything left falls short.
+        if sum.saturating_add(self.suffix[index]) < self.target {
+            return;
+        }
+
+        let mut i = index;
+        while i < self.candidates.len() && !self.is_perfect() {
+            let next = sum.saturating_add(self.candidates[i].effective_value);
+            // Overshoots on its own; later candidates are smaller, so skip, don't break.
+            if next <= self.target.saturating_add(self.window) {
+                chosen.push(i);
+                self.run(i + 1, chosen, next);
+                chosen.pop();
             }
-        } else {
-            self
+            i += 1;
+        }
+    }
+
+    /// Keeps `chosen` when its `surplus` is acceptable and lower than the best so far.
+    fn offer(&mut self, chosen: &[usize], surplus: u64) {
+        let better = match &self.best {
+            Some((_, best)) => surplus < *best,
+            None => true,
+        };
+        if surplus <= self.window && better {
+            self.best = Some((chosen.to_vec(), surplus));
         }
     }
 
@@ -63,51 +90,6 @@ impl BnbProgress {
             None => false,
         }
     }
-}
-
-/// Depth-first search over subsets for one that funds the target with no change
-/// output, burning as little surplus as possible.
-///
-/// `candidates` are in descending effective value, so the bounds bite early, and `suffix[i]` is
-/// the effective value still available from `i` onwards. Two bounds, because one alone is not
-/// enough: abandon a branch that has overshot, *and* one that cannot reach the target even taking
-/// every UTXO left (#918).
-fn bnb_search(
-    candidates: &[BnbCandidate],
-    suffix: &[u64],
-    goal: BnbGoal,
-    index: usize,
-    chosen: &mut Vec<usize>,
-    sum: u64,
-    mut progress: BnbProgress,
-) -> BnbProgress {
-    if progress.budget == 0 {
-        return progress;
-    }
-    progress.budget -= 1;
-
-    if sum >= goal.target {
-        // Adding more to a funded selection only burns more; this branch ends here.
-        return progress.offer(goal, chosen, sum - goal.target);
-    }
-
-    // Even taking everything left falls short.
-    if sum.saturating_add(suffix[index]) < goal.target {
-        return progress;
-    }
-
-    let mut next_index = index;
-    while next_index < candidates.len() && !progress.is_perfect() {
-        let next = sum.saturating_add(candidates[next_index].effective_value);
-        // Overshoots on its own; later candidates are smaller, so skip, don't break.
-        if next <= goal.target.saturating_add(goal.window) {
-            chosen.push(next_index);
-            progress = bnb_search(candidates, suffix, goal, next_index + 1, chosen, next, progress);
-            chosen.pop();
-        }
-        next_index += 1;
-    }
-    progress
 }
 
 /// UTXO selection strategy
@@ -484,26 +466,26 @@ impl CoinSelector {
         base_size_no_change: usize,
     ) -> Option<Vec<Utxo>> {
         let candidates = bnb_candidates(coins, fee_rate.calculate_fee(TX_INPUT_SIZE));
-        let goal = BnbGoal {
+        let window = self.cost_of_change(fee_rate);
+        let mut search = BnbSearch {
+            suffix: suffix_sums(&candidates),
+            candidates,
             // What the effective values must cover.
             target: target_amount.saturating_add(fee_rate.calculate_fee(base_size_no_change)),
-            window: self.cost_of_change(fee_rate),
-        };
-        let progress = BnbProgress {
+            window,
             budget: BNB_NODE_BUDGET,
             best: None,
         };
-        let suffix = suffix_sums(&candidates);
-        let progress = bnb_search(&candidates, &suffix, goal, 0, &mut Vec::new(), 0, progress);
-        let (chosen, _) = progress.best?;
-        let selected = coins_at(coins, &candidates, &chosen);
+        search.run(0, &mut Vec::new(), 0);
+        let (chosen, _) = search.best?;
+        let selected = coins_at(coins, &search.candidates, &chosen);
 
         // Effective values round each input's fee up on its own; the real transaction
         // rounds once over its whole size. Re-check against the real fee.
         let total_value = total_value(&selected);
         let size = base_size_no_change + TX_INPUT_SIZE * selected.len();
         let required = target_amount.saturating_add(fee_rate.calculate_fee(size));
-        if total_value >= required && total_value - required <= goal.window {
+        if total_value >= required && total_value - required <= window {
             Some(selected)
         } else {
             None
@@ -1231,16 +1213,16 @@ mod tests {
 
     /// Run the search over a full budget and report the nodes it visited.
     fn run_bnb(candidates: &[BnbCandidate], suffix: &[u64], target: u64) -> u32 {
-        let goal = BnbGoal {
+        let mut search = BnbSearch {
+            candidates: candidates.to_vec(),
+            suffix: suffix.to_vec(),
             target,
             window: 546,
-        };
-        let progress = BnbProgress {
             budget: BNB_NODE_BUDGET,
             best: None,
         };
-        let progress = bnb_search(candidates, suffix, goal, 0, &mut Vec::new(), 0, progress);
-        BNB_NODE_BUDGET - progress.budget
+        search.run(0, &mut Vec::new(), 0);
+        BNB_NODE_BUDGET - search.budget
     }
 
     /// The mirror of the near-total case: a low target leaves a huge feasible space

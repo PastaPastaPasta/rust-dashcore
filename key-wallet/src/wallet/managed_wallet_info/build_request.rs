@@ -178,13 +178,17 @@ impl BuildRequest {
     fn offered(&self, reserved: &HashSet<OutPoint>) -> Vec<Utxo> {
         let mut offered = Vec::new();
         for coin in &self.inputs {
-            let waits = self.require_final_inputs && !coin.is_confirmed && !coin.is_instantlocked;
-            if !waits && !reserved.contains(&coin.outpoint) && !self.locked.contains(&coin.outpoint)
-            {
+            if self.may_spend(coin, reserved) {
                 offered.push(coin.clone());
             }
         }
         offered
+    }
+
+    fn may_spend(&self, coin: &Utxo, reserved: &HashSet<OutPoint>) -> bool {
+        (!self.require_final_inputs || coin.is_confirmed || coin.is_instantlocked)
+            && !reserved.contains(&coin.outpoint)
+            && !self.locked.contains(&coin.outpoint)
     }
 
     /// Refuses a transaction of `count` inputs that would not be relayed.

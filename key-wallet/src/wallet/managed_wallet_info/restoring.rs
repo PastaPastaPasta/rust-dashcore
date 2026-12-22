@@ -54,7 +54,7 @@ impl AccountStep for FindOwners<'_> {
 
 /// Extends every pool of the funds accounts to its gap limit, up to the first failure.
 struct ExtendPools<'a> {
-    wallet: &'a Wallet,
+    identity: &'a Wallet,
     grew: bool,
     failure: Option<Error>,
 }
@@ -65,7 +65,7 @@ impl AccountStep for ExtendPools<'_> {
             return self;
         }
         let account_type = &mut account.keys_mut().managed_account_type;
-        let key_source = self.wallet.key_source_for_account(account_type.to_account_type());
+        let key_source = self.identity.key_source_for_account(account_type.to_account_type());
         if !key_source.can_derive() {
             return self;
         }
@@ -143,11 +143,11 @@ impl ManagedWalletInfo {
 
     /// Gives each of `coins` to the first funds account whose pools reach its script. Returns the
     /// others.
-    pub(super) fn restore_coins(&mut self, wallet: &Wallet, coins: &[Utxo]) -> Result<Vec<Utxo>> {
+    pub(super) fn restore_coins(&mut self, identity: &Wallet, coins: &[Utxo]) -> Result<Vec<Utxo>> {
         // Every pass matches all coins again after the pools grew, so an account tried earlier
         // claims a coin once its pool reaches it.
         let mut owners = self.find_owners(coins);
-        while self.extend_pools(wallet)? {
+        while self.extend_pools(identity)? {
             owners = self.find_owners(coins);
         }
         let mut unmatched = Vec::new();
@@ -179,9 +179,9 @@ impl ManagedWalletInfo {
     }
 
     /// Whether extending the pools of the funds accounts to their gap limits derived anything.
-    fn extend_pools(&mut self, wallet: &Wallet) -> Result<bool> {
+    fn extend_pools(&mut self, identity: &Wallet) -> Result<bool> {
         let extended = self.accounts.step_all(ExtendPools {
-            wallet,
+            identity,
             grew: false,
             failure: None,
         });
