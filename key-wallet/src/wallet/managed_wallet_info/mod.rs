@@ -23,10 +23,12 @@ pub use managed_account_operations::ManagedAccountOperations;
 
 use super::balance::WalletCoreBalance;
 use super::metadata::WalletMetadata;
-use crate::account::{AccountCollection, ManagedAccountCollection};
-use crate::managed_account::managed_account_trait::ManagedAccountTrait;
+use crate::account::{
+    AccountCollection, AccountType, ManagedAccountCollection, StandardAccountType,
+};
+use crate::managed_account::account_step::keys_of;
+use crate::managed_account::ManagedCoreFundsAccount;
 use crate::wallet::managed_wallet_info::transaction_building::AccountTypePreference;
-use crate::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
 use crate::ChildIndex;
 use crate::{Network, Wallet};
 use dashcore::blockdata::transaction::OutPoint;
@@ -475,7 +477,7 @@ impl ManagedWalletInfo {
     /// Every pool is extended before any UTXO is inserted, so an `Err` from
     /// address derivation leaves the UTXO sets as they were; the addresses
     /// derived and marked used by then stay. The balance is not recomputed:
-    /// the next [`update_balance`](WalletInfoInterface::update_balance) or
+    /// the next [`update_balance`](wallet_info_interface::WalletInfoInterface::update_balance) or
     /// processed transaction reflects the restored UTXOs.
     pub fn restore_utxos(
         &mut self,
@@ -522,111 +524,50 @@ impl ManagedWalletInfo {
 
     pub fn next_change_address(
         &mut self,
-        wallet: &Wallet,
+        identity: &Wallet,
         account_index: ChildIndex,
         account_type_pref: AccountTypePreference,
         mark_as_used: bool,
     ) -> Option<Address> {
-        let collection = self.accounts_mut();
-
-        let address = match account_type_pref {
-            AccountTypePreference::BIP44 => {
-                let managed_account = collection.standard_bip44_accounts.get_mut(&account_index)?;
-                let wallet_account = wallet.get_bip44_account(account_index)?;
-
-                let address =
-                    managed_account.next_change_address(Some(&wallet_account.account_xpub)).ok();
-
-                if let (Some(address), true) = (&address, mark_as_used) {
-                    managed_account.mark_address_used(address);
-                }
-
-                address
+        let kind = standard_kind(account_type_pref)?;
+        let key_source = identity.key_source_for_account(AccountType::Standard {
+            index: account_index,
+            standard_account_type: kind,
+        });
+        if !key_source.can_derive() {
+            return None;
+        }
+        match self.accounts.standard_account_mut(kind, &account_index) {
+            Some(funds) => {
+                let handed = funds.unused_change_address(&key_source);
+                hand_out(funds, handed, mark_as_used)
             }
-            AccountTypePreference::BIP32 => {
-                let managed_account = collection.standard_bip32_accounts.get_mut(&account_index)?;
-                let wallet_account = wallet.get_bip32_account(account_index)?;
-
-                let address =
-                    managed_account.next_change_address(Some(&wallet_account.account_xpub)).ok();
-
-                if let (Some(address), true) = (&address, mark_as_used) {
-                    managed_account.mark_address_used(address);
-                }
-
-                address
-            }
-            AccountTypePreference::CoinJoin => {
-                debug_assert!(false, "CoinJoin accounts are spend-only in our current use cases");
-                None
-            }
-            // DIP-15 contact accounts have a single address pool and no
-            // internal (change) branch, so they can never supply change.
-            AccountTypePreference::DashpayFriendshipReceivingFunds {
-                ..
-            }
-            | AccountTypePreference::DashpayIdentityReceivingFunds {
-                ..
-            }
-            | AccountTypePreference::AllDashpayReceivingFunds => None,
-        };
-
-        address
+            None => None,
+        }
     }
 
     pub fn next_receive_address(
         &mut self,
-        wallet: &Wallet,
+        identity: &Wallet,
         account_index: ChildIndex,
         account_type_pref: AccountTypePreference,
         mark_as_used: bool,
     ) -> Option<Address> {
-        let collection = self.accounts_mut();
-
-        let address = match account_type_pref {
-            AccountTypePreference::BIP44 => {
-                let managed_account = collection.standard_bip44_accounts.get_mut(&account_index)?;
-                let wallet_account = wallet.get_bip44_account(account_index)?;
-
-                let address =
-                    managed_account.next_receive_address(Some(&wallet_account.account_xpub)).ok();
-
-                if let (Some(address), true) = (&address, mark_as_used) {
-                    managed_account.mark_address_used(address);
-                }
-
-                address
+        let kind = standard_kind(account_type_pref)?;
+        let key_source = identity.key_source_for_account(AccountType::Standard {
+            index: account_index,
+            standard_account_type: kind,
+        });
+        if !key_source.can_derive() {
+            return None;
+        }
+        match self.accounts.standard_account_mut(kind, &account_index) {
+            Some(funds) => {
+                let handed = funds.unused_receive_address(&key_source);
+                hand_out(funds, handed, mark_as_used)
             }
-            AccountTypePreference::BIP32 => {
-                let managed_account = collection.standard_bip32_accounts.get_mut(&account_index)?;
-                let wallet_account = wallet.get_bip32_account(account_index)?;
-
-                let address =
-                    managed_account.next_receive_address(Some(&wallet_account.account_xpub)).ok();
-
-                if let (Some(address), true) = (&address, mark_as_used) {
-                    managed_account.mark_address_used(address);
-                }
-
-                address
-            }
-            AccountTypePreference::CoinJoin => {
-                debug_assert!(false, "CoinJoin accounts are spend-only in our current use cases");
-                None
-            }
-            // Addresses of a DIP-15 contact account are handed out through the
-            // contact flow that knows the identity pair, not through this
-            // index-addressed helper.
-            AccountTypePreference::DashpayFriendshipReceivingFunds {
-                ..
-            }
-            | AccountTypePreference::DashpayIdentityReceivingFunds {
-                ..
-            }
-            | AccountTypePreference::AllDashpayReceivingFunds => None,
-        };
-
-        address
+            None => None,
+        }
     }
 
     /// Derive both pools of every CoinJoin account up to and including `last_index`.
@@ -635,20 +576,53 @@ impl ManagedWalletInfo {
     /// already processed are not scanned again for the new addresses.
     pub fn extend_coinjoin_pools(
         &mut self,
-        wallet: &Wallet,
+        identity: &Wallet,
         last_index: u32,
     ) -> crate::error::Result<()> {
-        for (index, account) in self.accounts.coinjoin_accounts.iter_mut() {
-            let key_source = wallet.key_source_for_account(crate::AccountType::CoinJoin {
-                index: *index,
+        for index in keys_of(&self.accounts.coinjoin_accounts) {
+            let key_source = identity.key_source_for_account(AccountType::CoinJoin {
+                index,
             });
-
-            for pool in account.managed_account_type_mut().address_pools_mut() {
-                pool.generate_up_to(last_index, &key_source)?;
+            if let Some(funds) = self.accounts.coinjoin_accounts.get_mut(&index) {
+                funds.keys_mut().managed_account_type.generate_up_to(last_index, &key_source)?;
             }
         }
 
         Ok(())
+    }
+}
+
+/// The address of `funds` in `handed`, marked used if `mark_as_used`. `None` also for an error.
+fn hand_out(
+    funds: &mut ManagedCoreFundsAccount,
+    handed: Option<crate::error::Result<Address>>,
+    mark_as_used: bool,
+) -> Option<Address> {
+    let address = handed?.ok()?;
+    if mark_as_used {
+        funds.keys_mut().managed_account_type.mark_address_used(&address);
+    }
+    Some(address)
+}
+
+/// The kind of account that `next_receive_address` and `next_change_address` take addresses from.
+fn standard_kind(preference: AccountTypePreference) -> Option<StandardAccountType> {
+    match preference {
+        AccountTypePreference::BIP44 => Some(StandardAccountType::BIP44Account),
+        AccountTypePreference::BIP32 => Some(StandardAccountType::BIP32Account),
+        AccountTypePreference::CoinJoin => {
+            debug_assert!(false, "CoinJoin accounts are spend-only in our current use cases");
+            None
+        }
+        // A DIP-15 contact account has no change branch, and its receive addresses are handed
+        // out by the contact flow, which knows the identity pair.
+        AccountTypePreference::DashpayFriendshipReceivingFunds {
+            ..
+        }
+        | AccountTypePreference::DashpayIdentityReceivingFunds {
+            ..
+        }
+        | AccountTypePreference::AllDashpayReceivingFunds => None,
     }
 }
 

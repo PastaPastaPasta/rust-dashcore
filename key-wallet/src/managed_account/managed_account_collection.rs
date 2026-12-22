@@ -9,7 +9,8 @@ use dashcore::blockdata::transaction::OutPoint;
 use dashcore::Transaction;
 
 use crate::account::account_collection::{DashpayAccountKey, PlatformPaymentAccountKey};
-use crate::managed_account::account_step::{external_contact, receiving_contact};
+use crate::account::StandardAccountType;
+use crate::managed_account::account_step::{external_contact, receiving_contact, AccountStep};
 use crate::managed_account::address_pool::AddressPoolType;
 use crate::managed_account::address_pool::DIP17_GAP_LIMIT;
 use crate::managed_account::managed_account_ref::{
@@ -81,6 +82,20 @@ fn public_source(account: &Account) -> KeySource {
     KeySource::Public(account.account_xpub)
 }
 
+/// Reclaims expired receive reservations and counts them.
+struct SweepReceiveReservations {
+    now: u64,
+    ttl: u64,
+    reclaimed: usize,
+}
+
+impl AccountStep for SweepReceiveReservations {
+    fn on_funds(mut self, account: &mut ManagedCoreFundsAccount) -> Self {
+        self.reclaimed += account.sweep_expired_receive_reservations(self.now, self.ttl);
+        self
+    }
+}
+
 impl ManagedAccountCollection {
     /// Create a new empty account collection
     pub fn new() -> Self {
@@ -104,6 +119,29 @@ impl ManagedAccountCollection {
         }
     }
 
+    /// The BIP44 or BIP32 account at `index`.
+    pub(crate) fn standard_account_mut(
+        &mut self,
+        kind: StandardAccountType,
+        index: &ChildIndex,
+    ) -> Option<&mut ManagedCoreFundsAccount> {
+        match kind {
+            StandardAccountType::BIP44Account => self.standard_bip44_accounts.get_mut(index),
+            StandardAccountType::BIP32Account => self.standard_bip32_accounts.get_mut(index),
+        }
+    }
+
+    /// Reclaims the receive reservations of the funding accounts that are at least `ttl` seconds
+    /// old at `now`. Returns how many.
+    pub(crate) fn sweep_expired_receive_reservations(&mut self, now: u64, ttl: u64) -> usize {
+        let swept = self.step_funding(SweepReceiveReservations {
+            now,
+            ttl,
+            reclaimed: 0,
+        });
+        swept.reclaimed
+    }
+
     /// Check if a managed account type exists in the collection
     /// Whether the wallet holds any masternode provider account (owner,
     /// voting, operator, or platform keys).
@@ -118,8 +156,6 @@ impl ManagedAccountCollection {
     }
 
     pub fn contains_managed_account_type(&self, managed_type: &ManagedAccountType) -> bool {
-        use crate::account::StandardAccountType;
-
         match managed_type {
             ManagedAccountType::Standard {
                 index,
@@ -237,8 +273,6 @@ impl ManagedAccountCollection {
         &mut self,
         account: ManagedCoreFundsAccount,
     ) -> Result<(), crate::error::Error> {
-        use crate::account::StandardAccountType;
-
         match account.managed_account_type() {
             ManagedAccountType::Standard {
                 index,

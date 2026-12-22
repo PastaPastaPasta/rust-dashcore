@@ -4,7 +4,6 @@
 use super::ManagedWalletInfo;
 use crate::managed_account::account_step::AccountStep;
 use crate::managed_account::ManagedCoreFundsAccount;
-use crate::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
 use dashcore::blockdata::transaction::special_transaction::TransactionPayload;
 use dashcore::{OutPoint, Transaction, Txid};
 use std::collections::BTreeSet;
@@ -66,7 +65,7 @@ impl ManagedWalletInfo {
     ///
     /// The wallet locks from the registrations it is handed. A wallet without
     /// provider accounts does not watch its outpoints
-    /// ([`WalletInfoInterface::monitored_filter_elements`]), so a
+    /// ([`WalletInfoInterface::monitored_filter_elements`](super::wallet_info_interface::WalletInfoInterface::monitored_filter_elements)), so a
     /// compact-filter client never hands it a ProRegTx that only names one of
     /// its coins.
     ///
@@ -101,7 +100,7 @@ impl ManagedWalletInfo {
             return false;
         }
         if self.refresh_lock_flags(&[outpoint]) {
-            self.update_balance();
+            self.recompute_balance();
         }
         true
     }
@@ -113,7 +112,7 @@ impl ManagedWalletInfo {
             return false;
         }
         if self.refresh_lock_flags(&[*outpoint]) {
-            self.update_balance();
+            self.recompute_balance();
         }
         true
     }

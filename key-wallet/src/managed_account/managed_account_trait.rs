@@ -421,24 +421,7 @@ pub trait ManagedAccountTrait {
         gap_limit: u32,
         key_source: &address_pool::KeySource,
     ) -> crate::error::Result<Vec<address_pool::AddressInfo>> {
-        let mut generated = Vec::new();
-        let mut first_error = None;
-
-        for pool in self.managed_account_type_mut().address_pools_mut() {
-            match pool.set_gap_limit(gap_limit, key_source) {
-                Ok(new) => generated.extend(new),
-                Err(e) => {
-                    first_error = Some(e);
-                    break;
-                }
-            }
-        }
-
-        if let Some(e) = first_error {
-            return Err(e);
-        }
-
-        Ok(generated)
+        self.managed_account_type_mut().set_gap_limits(gap_limit, key_source)
     }
 
     /// Get the gap limit for non-standard (single-pool) accounts

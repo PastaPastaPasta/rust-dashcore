@@ -141,7 +141,7 @@ fn any_marks_spent<K: Ord>(
     false
 }
 
-fn keys_of<K: Copy, V>(map: &BTreeMap<K, V>) -> Vec<K> {
+pub(crate) fn keys_of<K: Copy, V>(map: &BTreeMap<K, V>) -> Vec<K> {
     let mut keys = Vec::new();
     for key in map.keys() {
         keys.push(*key);

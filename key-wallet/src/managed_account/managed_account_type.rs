@@ -541,6 +541,34 @@ impl ManagedAccountType {
         Ok(!first.is_empty() || !second.is_empty())
     }
 
+    /// Sets the gap limit of each pool. Returns the addresses this derived. Fails at the first
+    /// pool that cannot be extended.
+    pub(crate) fn set_gap_limits(
+        &mut self,
+        gap_limit: u32,
+        key_source: &KeySource,
+    ) -> Result<Vec<AddressInfo>, Error> {
+        let mut generated = self.first_pool_mut().set_gap_limit(gap_limit, key_source)?;
+        if let Some(pool) = self.second_pool_mut() {
+            generated.extend(pool.set_gap_limit(gap_limit, key_source)?);
+        }
+        Ok(generated)
+    }
+
+    /// Derives the addresses of each pool up to and including `last_index`. Fails at the first
+    /// pool that cannot be extended.
+    pub(crate) fn generate_up_to(
+        &mut self,
+        last_index: u32,
+        key_source: &KeySource,
+    ) -> Result<(), Error> {
+        self.first_pool_mut().generate_up_to(last_index, key_source)?;
+        if let Some(pool) = self.second_pool_mut() {
+            pool.generate_up_to(last_index, key_source)?;
+        }
+        Ok(())
+    }
+
     /// Check if an address belongs to this account type
     pub fn contains_address(&self, address: &crate::Address) -> bool {
         self.first_pool().contains_address(address)

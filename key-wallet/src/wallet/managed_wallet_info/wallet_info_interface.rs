@@ -182,11 +182,7 @@ pub trait WalletInfoInterface: Sized + WalletTransactionChecker + ManagedAccount
     /// clock. Delegates to `ManagedCoreFundsAccount::sweep_expired_receive_reservations`
     /// for each funding account.
     fn sweep_expired_reservations(&mut self, now: u64, ttl: u64) -> usize {
-        self.accounts_mut()
-            .all_funding_accounts_mut()
-            .into_iter()
-            .map(|account| account.sweep_expired_receive_reservations(now, ttl))
-            .sum()
+        self.accounts_mut().sweep_expired_receive_reservations(now, ttl)
     }
 
     /// Get transaction history
