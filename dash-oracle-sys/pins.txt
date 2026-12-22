@@ -1,0 +1,11 @@
+# Dash Core pin of the consensus oracle (DEC-82: v24 only; the v23.1 pin is gone from the program).
+# The commit is the head of its branch in ~/workspace/dash: the release tag plus
+# the src/test/oracle shim. contrib/node/build-oracle.sh builds it; the sha256
+# columns are the libdash_oracle_<pin>.a it produced from a clean tree, recorded by
+# contrib/node/check-oracle-repro.sh --update-pins after two builds in different
+# cache roots came out byte-identical. dash-oracle-sys links nothing else. "-" means
+# not recorded yet. Toolchain: gcc/g++ 15.2.0 (plain), clang 21.1.8 (fuzz; relic and
+# dashbls without trace-cmp since BL-371, cached under <commit>/fuzz-nocmp), GNU ld
+# and objcopy 2.46 on x86_64 Linux (each archive's MANIFEST has the details).
+# pin   commit                                    branch                  sha256(plain)  sha256(fuzz)
+v24.0  ab486a1af999bb119b164087c4d37c6c4c4cfa6f  node/oracle-shim-v2407-v24.0  bdd97255aaec6409bd086574b2dcd524a362c15a7ca3f850a645d618de25f309  30cabded6ee0921d9e71e8d0f07b138a9fdbeb42371e80af24b0850e09c4267a
