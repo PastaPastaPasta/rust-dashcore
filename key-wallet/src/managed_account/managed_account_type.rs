@@ -355,14 +355,103 @@ impl ManagedAccountType {
         }
     }
 
+    /// The external pool, or the only one.
+    fn first_pool(&self) -> &AddressPool {
+        match self {
+            Self::Standard {
+                external_addresses,
+                ..
+            }
+            | Self::CoinJoin {
+                external_addresses,
+                ..
+            } => external_addresses,
+            Self::IdentityRegistration {
+                addresses,
+                ..
+            }
+            | Self::IdentityTopUp {
+                addresses,
+                ..
+            }
+            | Self::IdentityTopUpNotBoundToIdentity {
+                addresses,
+                ..
+            }
+            | Self::IdentityInvitation {
+                addresses,
+                ..
+            }
+            | Self::AssetLockAddressTopUp {
+                addresses,
+                ..
+            }
+            | Self::AssetLockShieldedAddressTopUp {
+                addresses,
+                ..
+            }
+            | Self::ProviderVotingKeys {
+                addresses,
+                ..
+            }
+            | Self::ProviderOwnerKeys {
+                addresses,
+                ..
+            }
+            | Self::ProviderOperatorKeys {
+                addresses,
+                ..
+            }
+            | Self::ProviderPlatformKeys {
+                addresses,
+                ..
+            }
+            | Self::DashpayReceivingFunds {
+                addresses,
+                ..
+            }
+            | Self::DashpayExternalAccount {
+                addresses,
+                ..
+            }
+            | Self::PlatformPayment {
+                addresses,
+                ..
+            } => addresses,
+        }
+    }
+
+    /// The internal pool of an account that has two.
+    fn second_pool(&self) -> Option<&AddressPool> {
+        match self {
+            Self::Standard {
+                internal_addresses,
+                ..
+            }
+            | Self::CoinJoin {
+                internal_addresses,
+                ..
+            } => Some(internal_addresses),
+            _ => None,
+        }
+    }
+
     /// Check if an address belongs to this account type
     pub fn contains_address(&self, address: &crate::Address) -> bool {
-        self.address_pools().iter().any(|pool| pool.contains_address(address))
+        self.first_pool().contains_address(address)
+            || match self.second_pool() {
+                Some(pool) => pool.contains_address(address),
+                None => false,
+            }
     }
 
     /// Check if a script pubkey belongs to this account type
     pub fn contains_script_pub_key(&self, script_pubkey: &ScriptBuf) -> bool {
-        self.address_pools().iter().any(|pool| pool.contains_script_pubkey(script_pubkey))
+        self.first_pool().contains_script_pubkey(script_pubkey)
+            || match self.second_pool() {
+                Some(pool) => pool.contains_script_pubkey(script_pubkey),
+                None => false,
+            }
     }
 
     /// Get the derivation path for an address if it belongs to this account type
@@ -380,12 +469,13 @@ impl ManagedAccountType {
         &self,
         address: &crate::Address,
     ) -> Option<crate::managed_account::address_pool::AddressInfo> {
-        for pool in self.address_pools() {
-            if let Some(info) = pool.address_info(address) {
-                return Some(info.clone());
-            }
+        match self.first_pool().address_info(address) {
+            Some(info) => Some(info.clone()),
+            None => match self.second_pool() {
+                Some(pool) => pool.address_info(address).cloned(),
+                None => None,
+            },
         }
-        None
     }
 
     /// Mark an address as used

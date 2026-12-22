@@ -45,7 +45,7 @@ use std::collections::{HashMap, HashSet};
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ManagedCoreKeysAccount {
     /// Account type with embedded address pools and index
-    managed_account_type: ManagedAccountType,
+    pub(super) managed_account_type: ManagedAccountType,
     /// Network this account belongs to
     pub(super) network: Network,
     /// Transaction history for this account.

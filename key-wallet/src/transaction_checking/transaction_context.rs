@@ -113,8 +113,18 @@ impl TransactionContext {
 
     /// The height of the block, or 0 outside one.
     pub(crate) fn height_or_zero(&self) -> CoreBlockHeight {
+        self.height_or(0)
+    }
+
+    /// Whether the block is above `height`. False outside a block.
+    pub(crate) fn is_above(&self, height: CoreBlockHeight) -> bool {
+        self.confirmed() && self.height_or_zero() > height
+    }
+
+    /// The height of the block, or `other` outside one.
+    pub(crate) fn height_or(&self, other: CoreBlockHeight) -> CoreBlockHeight {
         match self {
-            TransactionContext::Mempool | TransactionContext::InstantSend(_) => 0,
+            TransactionContext::Mempool | TransactionContext::InstantSend(_) => other,
             TransactionContext::InBlock(info) | TransactionContext::InChainLockedBlock(info) => {
                 info.height
             }
