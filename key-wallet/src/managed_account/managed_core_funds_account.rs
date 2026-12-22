@@ -1393,11 +1393,14 @@ impl ManagedCoreFundsAccount {
     /// Mark all UTXOs belonging to a transaction as InstantSend-locked.
     /// Returns `true` if any UTXO was newly marked.
     pub(crate) fn mark_utxos_instant_send(&mut self, txid: &Txid) -> bool {
+        let mut txids = BTreeSet::new();
+        txids.insert(*txid);
         let mut any_changed = false;
-        for utxo in self.utxos.values_mut() {
-            if utxo.outpoint.txid == *txid && !utxo.is_instantlocked {
-                utxo.is_instantlocked = true;
-                any_changed = true;
+        for outpoint in outputs_of(&self.utxos, &txids) {
+            if let Some(mut coin) = self.utxos.remove(&outpoint) {
+                any_changed = any_changed || !coin.is_instantlocked;
+                coin.is_instantlocked = true;
+                self.utxos.insert(outpoint, coin);
             }
         }
         any_changed
