@@ -305,14 +305,11 @@ impl ManagedCoreKeysAccount {
         if !is_one_of(&account_type, relevant_types) || self.is_finalized(txid) {
             return None;
         }
-        let unconfirmed = match self.transactions.get(txid) {
-            Some(record) => !record.context.confirmed(),
-            None => false,
-        };
-        if !unconfirmed {
-            return None;
+        match self.transactions.get(txid) {
+            Some(record) if record.context.confirmed() => None,
+            Some(_) => self.set_context(txid, context),
+            None => None,
         }
-        self.set_context(txid, context)
     }
 
     /// Drops the record of `txid` when `context` is final, unless records are kept.

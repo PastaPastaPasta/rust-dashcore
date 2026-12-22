@@ -155,6 +155,18 @@ struct FundingState {
     height: Option<u32>,
 }
 
+/// How `records` has `txid`.
+fn recorded_state(
+    records: &BTreeMap<Txid, TransactionRecord>,
+    txid: &Txid,
+) -> Option<FundingState> {
+    let context = &records.get(txid)?.context;
+    Some(FundingState {
+        confirmed: context.confirmed(),
+        height: Some(context.height_or_zero()),
+    })
+}
+
 /// Credits coins again in the accounts they were taken from.
 struct GiveBack<'a> {
     taken: &'a [Vec<Utxo>],
@@ -392,10 +404,10 @@ impl ManagedWalletInfo {
         let spent = self.recorded_spends();
         let mut unclaimed = Vec::new();
         for outpoint in released {
-            let free = !spent.contains(&outpoint)
-                && !removed.contains(&outpoint.txid)
-                && !self.is_guarded(&outpoint);
-            if free {
+            let taken = spent.contains(&outpoint)
+                || removed.contains(&outpoint.txid)
+                || self.is_guarded(&outpoint);
+            if !taken {
                 unclaimed.push(outpoint);
             }
         }
@@ -466,32 +478,22 @@ impl ManagedWalletInfo {
     /// InstantSend-locked or finalized. A finalized transaction keeps no height. A coin of an
     /// unconfirmed, unlocked funding is credited when that funding is mined, if it ever is.
     fn funding_state(&self, txid: &Txid) -> Option<FundingState> {
-        let accounts = self.accounts.all_accounts();
-        let mut index = 0;
-        while index < accounts.len() && !accounts[index].transactions().contains_key(txid) {
-            index += 1;
-        }
-        if index < accounts.len() {
-            let context = &accounts[index].transactions().get(txid)?.context;
-            if context.confirmed() || self.instant_send_locks.contains(txid) {
-                return Some(FundingState {
-                    confirmed: context.confirmed(),
-                    height: Some(context.height_or_zero()),
-                });
-            }
-            return None;
-        }
+        let mut recorded = None;
         let mut known = false;
-        for account in accounts {
+        for account in self.accounts.all_accounts() {
+            if recorded.is_none() {
+                recorded = recorded_state(account.transactions(), txid);
+            }
             known = known || account.has_transaction(txid);
         }
-        if known {
-            Some(FundingState {
+        match recorded {
+            Some(state) if state.confirmed || self.instant_send_locks.contains(txid) => Some(state),
+            Some(_) => None,
+            None if known => Some(FundingState {
                 confirmed: true,
                 height: None,
-            })
-        } else {
-            None
+            }),
+            None => None,
         }
     }
 

@@ -614,7 +614,7 @@ impl AddressPool {
     /// Fails if the address is already stored at another index, or if the index would leave a
     /// gap in a pool derived from the account xpub. Such a gap would never be derived or watched.
     pub fn insert(&mut self, info: AddressInfo) -> Result<()> {
-        ChildIndex::new(info.index).map_err(Error::Bip32)?;
+        check_index(info.index)?;
 
         let may_have_gaps = matches!(self.pool_type, AddressPoolType::AbsentHardened);
         if !may_have_gaps && info.index > self.next_index_to_derive() {
@@ -873,6 +873,11 @@ fn is_elsewhere(stored: Option<&u32>, index: u32) -> bool {
         Some(stored) => *stored != index,
         None => false,
     }
+}
+
+/// Fails for an index no child key can have.
+fn check_index(index: u32) -> Result<()> {
+    ChildIndex::new(index).map(|_| ()).map_err(Error::Bip32)
 }
 
 fn gap_error(index: u32, next: u32) -> Error {

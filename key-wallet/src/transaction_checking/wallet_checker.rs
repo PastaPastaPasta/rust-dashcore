@@ -64,7 +64,7 @@ pub trait WalletTransactionChecker {
 
 /// Marks involved addresses as used and derives the addresses their pools need next.
 struct UseAddresses<'a> {
-    wallet: &'a Wallet,
+    identity: &'a Wallet,
     involved: Vec<AddressInfo>,
     new_addresses: Vec<DerivedAddressInfo>,
 }
@@ -75,7 +75,7 @@ impl UseAddresses<'_> {
             account_type.mark_address_used(&info.address);
         }
         let owner = account_type.to_account_type();
-        let key_source = self.wallet.key_source_for_account(owner);
+        let key_source = self.identity.key_source_for_account(owner);
         if key_source.can_derive() {
             let derived = account_type.maintain_gap_limits(&key_source);
             for (pool_type, info) in derived {
@@ -369,14 +369,14 @@ impl ManagedWalletInfo {
     /// Then reports each derived address as its pool now holds it.
     fn use_addresses_until_settled(
         &mut self,
-        wallet: &Wallet,
+        identity: &Wallet,
         tx: &Transaction,
         relevant_types: &[AccountTypeToCheck],
         result: &mut TransactionCheckResult,
         include_recorded: bool,
     ) {
         let txid = tx.txid();
-        while self.settle_round(wallet, &txid, result, include_recorded) {
+        while self.settle_round(identity, &txid, result, include_recorded) {
             let rechecked = self.accounts.check_transaction(tx, relevant_types);
             result.affected_accounts = rechecked.affected_accounts;
             result.total_received = rechecked.total_received;
@@ -390,7 +390,7 @@ impl ManagedWalletInfo {
     /// address.
     fn settle_round(
         &mut self,
-        wallet: &Wallet,
+        identity: &Wallet,
         txid: &Txid,
         result: &mut TransactionCheckResult,
         include_recorded: bool,
@@ -401,7 +401,7 @@ impl ManagedWalletInfo {
                 matches.push(account_match.clone());
             }
         }
-        self.use_involved_addresses(wallet, &matches, &mut result.new_addresses)
+        self.use_involved_addresses(identity, &matches, &mut result.new_addresses)
     }
 
     /// `reported` with each entry's current info, which a later settle round may have marked
@@ -420,8 +420,8 @@ impl ManagedWalletInfo {
     /// What the account of `account_type` holds for `address`.
     fn current_info(&self, account_type: &AccountType, address: &Address) -> Option<AddressInfo> {
         let mut current = None;
-        for account in self.accounts.all_accounts() {
-            let managed_type = &account.keys_account().managed_account_type;
+        for holder in self.accounts.all_accounts() {
+            let managed_type = &holder.keys_account().managed_account_type;
             if managed_type.to_account_type() == *account_type {
                 current = managed_type.get_address_info(address);
             }
@@ -434,24 +434,23 @@ impl ManagedWalletInfo {
     /// derived.
     fn use_involved_addresses(
         &mut self,
-        wallet: &Wallet,
+        identity: &Wallet,
         affected: &[AccountMatch],
         new_addresses: &mut Vec<DerivedAddressInfo>,
     ) -> bool {
-        let mut derived_any = false;
+        let derived_before = new_addresses.len();
         for account_match in affected {
             let used = self.accounts.step_match(
                 &account_match.account_type_match,
                 UseAddresses {
-                    wallet,
+                    identity,
                     involved: account_match.account_type_match.all_involved_addresses(),
                     new_addresses: Vec::new(),
                 },
             );
-            derived_any = derived_any || !used.new_addresses.is_empty();
             new_addresses.extend(used.new_addresses);
         }
-        derived_any
+        new_addresses.len() > derived_before
     }
 
     /// Promote records whose first sighting already consumed the live UTXO
@@ -523,13 +522,13 @@ impl ManagedWalletInfo {
         &mut self,
         tx: &Transaction,
         context: TransactionContext,
-        wallet: &Wallet,
+        identity: &Wallet,
         update_state: bool,
         update_balance: bool,
     ) -> TransactionCheckResult {
         if !update_state {
             return self
-                .check_core_transaction_inner(tx, context, wallet, update_state, update_balance)
+                .check_core_transaction_inner(tx, context, identity, update_state, update_balance)
                 .unwrap_or_default();
         }
 
@@ -541,7 +540,7 @@ impl ManagedWalletInfo {
         let confirmed = context.confirmed();
 
         let Some(mut result) =
-            self.check_core_transaction_inner(tx, context, wallet, update_state, update_balance)
+            self.check_core_transaction_inner(tx, context, identity, update_state, update_balance)
         else {
             return TransactionCheckResult::default();
         };
@@ -581,7 +580,7 @@ impl ManagedWalletInfo {
         &mut self,
         tx: &Transaction,
         context: TransactionContext,
-        wallet: &Wallet,
+        identity: &Wallet,
         update_state: bool,
         update_balance: bool,
     ) -> Option<TransactionCheckResult> {
@@ -675,7 +674,7 @@ impl ManagedWalletInfo {
                 // Extend a backfilled account's windows and check again before recording it, as on
                 // first sight, so its record holds every output. An account already holding the
                 // record only changes context; its derivations travel with the block's new record.
-                self.use_addresses_until_settled(wallet, tx, &relevant_types, &mut result, false);
+                self.use_addresses_until_settled(identity, tx, &relevant_types, &mut result, false);
                 for account_match in &result.affected_accounts {
                     let locked = self.accounts.step_match(
                         &account_match.account_type_match,
@@ -714,7 +713,7 @@ impl ManagedWalletInfo {
         // Using a paid address can extend the window over further outputs of `tx`, so settle
         // before recording or confirming. The loop ends: each further round marks another
         // output's address of `tx` used.
-        self.use_addresses_until_settled(wallet, tx, &relevant_types, &mut result, true);
+        self.use_addresses_until_settled(identity, tx, &relevant_types, &mut result, true);
 
         // Process each affected account
         for account_match in &result.affected_accounts {
@@ -751,7 +750,7 @@ impl ManagedWalletInfo {
             result.new_records.extend(records.new);
             result.updated_records.extend(records.updated);
         }
-        self.use_involved_addresses(wallet, &result.affected_accounts, &mut result.new_addresses);
+        self.use_involved_addresses(identity, &result.affected_accounts, &mut result.new_addresses);
 
         self.attribute_late_inputs(tx, &mut result);
 
@@ -761,7 +760,8 @@ impl ManagedWalletInfo {
                 self.instant_send_locks.insert(txid);
             }
 
-            log_new_transaction(&txid, &context, &result);
+            let net = result.total_received as i64 - result.total_sent as i64;
+            log_new_transaction(&txid, &context, net, &result);
         }
 
         if update_balance {
@@ -809,12 +809,16 @@ fn log_out_of_range(txid: &Txid) {
     tracing::warn!(%txid, "Ignoring transaction amounts beyond MAX_MONEY");
 }
 
-fn log_new_transaction(txid: &Txid, context: &TransactionContext, result: &TransactionCheckResult) {
-    let wallet_net = result.total_received as i64 - result.total_sent as i64;
+fn log_new_transaction(
+    txid: &Txid,
+    context: &TransactionContext,
+    net: i64,
+    result: &TransactionCheckResult,
+) {
     tracing::info!(
         txid = %txid,
         context = %context,
-        net_change = %SignedAmount::from_sat(wallet_net),
+        net_change = %SignedAmount::from_sat(net),
         received = %Amount::from_sat(result.total_received),
         sent = %Amount::from_sat(result.total_sent),
         "New wallet transaction detected"

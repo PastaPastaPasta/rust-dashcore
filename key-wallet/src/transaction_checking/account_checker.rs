@@ -22,7 +22,7 @@ use dashcore::address::Payload;
 use dashcore::blockdata::transaction::special_transaction::provider_registration::MasternodePayoutShare;
 use dashcore::blockdata::transaction::{OutPoint, Transaction};
 use dashcore::transaction::TransactionPayload;
-use dashcore::{PubkeyHash, ScriptBuf, Txid};
+use dashcore::{PubkeyHash, ScriptBuf, TxOut, Txid};
 
 /// Classification of an address within an account
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1143,6 +1143,17 @@ impl ManagedCoreKeysAccount {
         }
     }
 
+    /// This account's addresses that `outputs` pay.
+    fn infos_paid_by(&self, outputs: &[TxOut]) -> Vec<AddressInfo> {
+        let mut infos = Vec::new();
+        for output in outputs {
+            if let Some(info) = self.info_of_script(&output.script_pubkey) {
+                infos.push(info);
+            }
+        }
+        infos
+    }
+
     /// Check a single keys account for transaction involvement.
     ///
     /// Mirrors [`ManagedCoreFundsAccount::check_transaction_for_match`] but
@@ -1186,17 +1197,12 @@ impl ManagedCoreKeysAccount {
         tx: &Transaction,
         index: Option<ChildIndex>,
     ) -> Option<AccountMatch> {
-        let Some(TransactionPayload::AssetLockPayloadType(payload)) =
-            &tx.special_transaction_payload
-        else {
-            return None;
-        };
-        let mut involved = Vec::new();
-        for credit_output in &payload.credit_outputs {
-            if let Some(info) = self.info_of_script(&credit_output.script_pubkey) {
-                involved.push(info);
+        let involved = match &tx.special_transaction_payload {
+            Some(TransactionPayload::AssetLockPayloadType(payload)) => {
+                self.infos_paid_by(&payload.credit_outputs)
             }
-        }
+            _ => return None,
+        };
         if involved.is_empty() {
             return None;
         }
