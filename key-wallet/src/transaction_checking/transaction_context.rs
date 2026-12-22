@@ -111,6 +111,16 @@ impl TransactionContext {
         matches!(self, TransactionContext::InChainLockedBlock(_))
     }
 
+    /// The height of the block, or 0 outside one.
+    pub(crate) fn height_or_zero(&self) -> CoreBlockHeight {
+        match self {
+            TransactionContext::Mempool | TransactionContext::InstantSend(_) => 0,
+            TransactionContext::InBlock(info) | TransactionContext::InChainLockedBlock(info) => {
+                info.height
+            }
+        }
+    }
+
     /// Returns the block info if confirmed.
     pub fn block_info(&self) -> Option<&BlockInfo> {
         match self {

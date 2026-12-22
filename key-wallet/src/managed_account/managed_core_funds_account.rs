@@ -16,7 +16,7 @@ use crate::account::BLSAccount;
 use crate::account::EdDSAAccount;
 use crate::account::TransactionRecord;
 use crate::error::Error;
-use crate::managed_account::address_pool;
+use crate::managed_account::address_pool::{self, AddressInfo};
 use crate::managed_account::managed_account_trait::ManagedAccountTrait;
 use crate::managed_account::managed_account_type::ManagedAccountType;
 use crate::managed_account::managed_core_keys_account::ManagedCoreKeysAccount;
@@ -32,7 +32,7 @@ use crate::wallet::managed_wallet_info::wallet_info_interface::Truncation;
 use crate::{ExtendedPubKey, Network};
 use dashcore::blockdata::transaction::OutPoint;
 use dashcore::prelude::CoreBlockHeight;
-use dashcore::{Address, Transaction, Txid};
+use dashcore::{Address, Transaction, TxIn, Txid};
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -83,6 +83,14 @@ pub struct ManagedCoreFundsAccount {
     /// re-establish which coins are spent.
     #[cfg_attr(feature = "serde", serde(skip))]
     reservations: ReservationSet,
+}
+
+/// Flags the transaction crediting an output sets on its coin.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CreditContext {
+    pub confirmed: bool,
+    pub instant_locked: bool,
+    pub trusted: bool,
 }
 
 /// What [`ManagedCoreFundsAccount::apply_abandon`] removed from one account.
@@ -255,14 +263,17 @@ impl ManagedCoreFundsAccount {
     /// The recorded transaction spending `outpoint`, unless a ChainLock made it
     /// final and no fork can drop it.
     fn unsettled_spender_of(&self, outpoint: &OutPoint) -> Option<Txid> {
-        self.keys
-            .transactions()
-            .values()
-            .find(|record| {
-                record.transaction.input.iter().any(|input| input.previous_output == *outpoint)
-            })
-            .filter(|record| !record.context.is_chain_locked())
-            .map(|record| record.txid)
+        let mut found = false;
+        let mut unsettled = None;
+        for record in self.keys.transactions().values() {
+            if !found && spends_outpoint(&record.transaction.input, outpoint) {
+                found = true;
+                if !record.context.is_chain_locked() {
+                    unsettled = Some(record.txid);
+                }
+            }
+        }
+        unsettled
     }
 
     /// Collect the outpoints among `tx`'s inputs that this account holds as a
@@ -295,7 +306,8 @@ impl ManagedCoreFundsAccount {
     /// there. When `spent_claims` is given, an output it names that this
     /// account does not already hold is kept in `claim_guarded_outputs`.
     ///
-    /// A credited output first gets its context flags from `credit`. It then
+    /// A credited output first gets its context flags from `context`, when given.
+    /// It then
     /// keeps the InstantSend lock and trust of any copy it replaces, the
     /// account's own or one of `copies` another account held, and takes their
     /// coin lock in place of its own, and it leaves `claim_guarded_outputs`.
@@ -305,7 +317,7 @@ impl ManagedCoreFundsAccount {
         mut copies: Vec<Utxo>,
         observed_spent: &BTreeMap<OutPoint, CoreBlockHeight>,
         spent_claims: Option<&BTreeMap<OutPoint, Option<Txid>>>,
-        credit: impl FnOnce(&mut Utxo),
+        context: Option<CreditContext>,
     ) -> bool {
         let outpoint = output.outpoint;
         // Check if this outpoint was already spent by a transaction we've seen.
@@ -316,14 +328,11 @@ impl ManagedCoreFundsAccount {
         //       there is a timing issue with event processing which might lead to
         //       invalid UTXO set / balances. There might be a way around it.
         if self.is_outpoint_spent(&outpoint) {
-            tracing::debug!(
-                outpoint = %outpoint,
-                "Skipping UTXO already spent by previously processed transaction"
-            );
+            log_skipped_output(&outpoint, "already spent by previously processed transaction");
             // Held under its spend, so a fork dropping the spend
             // gives it back.
             if let Some(spender) = self.unsettled_spender_of(&outpoint) {
-                self.unsettled_spends.entry(spender).or_default().push(output);
+                self.hold_under_spend(spender, output);
             }
             return false;
         }
@@ -335,10 +344,7 @@ impl ManagedCoreFundsAccount {
         if observed_spent.contains_key(&outpoint)
             || self.spent_before_funded.contains_key(&outpoint)
         {
-            tracing::debug!(
-                outpoint = %outpoint,
-                "Skipping UTXO already observed spent in an earlier-processed block (#649)"
-            );
+            log_skipped_output(&outpoint, "already observed spent in an earlier-processed block");
             self.spent_before_funded.insert(outpoint, output);
             return false;
         }
@@ -348,15 +354,21 @@ impl ManagedCoreFundsAccount {
         // after the observed spends, whose replay of the spending
         // block depends on `spent_before_funded`. A coin already
         // held is past guarding and goes on following its funding.
-        if spent_claims.is_some_and(|claims| claims.contains_key(&outpoint))
-            && !self.utxos.contains_key(&outpoint)
-        {
-            tracing::debug!(outpoint = %outpoint, "Skipping UTXO guarded by a spent-output claim");
+        let claimed = match spent_claims {
+            Some(claims) => claims.contains_key(&outpoint),
+            None => false,
+        };
+        if claimed && !self.utxos.contains_key(&outpoint) {
+            log_skipped_output(&outpoint, "guarded by a spent-output claim");
             self.claim_guarded_outputs.insert(outpoint, output);
             return false;
         }
 
-        credit(&mut output);
+        if let Some(context) = context {
+            output.is_confirmed = context.confirmed;
+            output.is_instantlocked = context.instant_locked;
+            output.is_trusted = context.trusted;
+        }
         // Reprocessing (e.g. mempool→block) rebuilds this UTXO from
         // scratch, so carry forward flags that must not regress. An
         // InstantSend lock is permanent for a txid (DIP-0010) and
@@ -364,15 +376,20 @@ impl ManagedCoreFundsAccount {
         // coin lock follows the wallet's lock set, not chain context,
         // and is kept as-is. `is_confirmed` stays freshly derived so a
         // reorg can still downgrade it.
-        copies.extend(self.utxos.get(&outpoint).cloned());
-        if !copies.is_empty() {
-            output.is_instantlocked |= copies.iter().any(|copy| copy.is_instantlocked);
-            output.is_trusted |= copies.iter().any(|copy| copy.is_trusted);
-            output.is_locked = copies.iter().any(|copy| copy.is_locked);
+        if let Some(held) = self.utxos.get(&outpoint).cloned() {
+            copies.push(held);
         }
+        carry_forward_flags(&mut output, &copies);
         self.claim_guarded_outputs.remove(&outpoint);
         self.utxos.insert(outpoint, output);
         true
+    }
+
+    /// Keeps `output` under `spender`, for a fork that drops the spend.
+    fn hold_under_spend(&mut self, spender: Txid, output: Utxo) {
+        let mut held = self.unsettled_spends.remove(&spender).unwrap_or_default();
+        held.push(output);
+        self.unsettled_spends.insert(spender, held);
     }
 
     /// Add new UTXOs for received outputs, remove spent ones.
@@ -398,154 +415,160 @@ impl ManagedCoreFundsAccount {
         external_final_parents: &BTreeSet<OutPoint>,
     ) {
         // Update UTXOs only for spendable account types
-        match self.keys.managed_account_type() {
-            ManagedAccountType::Standard {
-                ..
-            }
-            | ManagedAccountType::CoinJoin {
-                ..
-            }
-            | ManagedAccountType::DashpayReceivingFunds {
-                ..
-            }
-            | ManagedAccountType::DashpayExternalAccount {
-                ..
-            } => {
-                let involved_addrs: BTreeSet<_> = account_match
-                    .account_type_match
-                    .all_involved_addresses()
-                    .iter()
-                    .map(|info| info.address.clone())
-                    .collect();
-                let change_addrs: BTreeSet<_> = account_match
-                    .account_type_match
-                    .involved_change_addresses()
-                    .iter()
-                    .map(|info| info.address.clone())
-                    .collect();
+        if !self.keys.tracks_funds() {
+            return;
+        }
 
-                // Detect a trusted self-send, mirroring Bitcoin Core's
-                // `CWalletTx::IsTrusted`: every input must spend one of our own
-                // UTXOs that is itself final (confirmed, InstantSend-locked, or
-                // trusted). Parent trust already carries the recursion, so one
-                // level of lookup is transitive over the whole ancestry. The
-                // spent parents are still present in `self.utxos` here because
-                // they are only removed after the insert loop below. An unknown
-                // or non-final parent denies trust, so funds that the network
-                // may still drop never surface as confirmed.
-                //
-                // "Ours" is a wallet-level question, not an account-level one:
-                // pooled funding (asset locks draw from BIP44 + BIP32 + the
-                // DashPay contact-receiving accounts) routinely puts inputs
-                // from a sibling account into a transaction whose change lands
-                // here. Consulting only `self.utxos` would deny trust to our
-                // own transfer and file its change under `unconfirmed`, so the
-                // caller's wallet-wide view fills in the parents this account
-                // cannot see.
-                let all_inputs_final_and_ours = tx.input.iter().all(|input| {
-                    self.utxos.get(&input.previous_output).is_some_and(|parent| {
-                        parent.is_confirmed || parent.is_instantlocked || parent.is_trusted
-                    }) || external_final_parents.contains(&input.previous_output)
-                });
+        // Detect a trusted self-send, mirroring Bitcoin Core's
+        // `CWalletTx::IsTrusted`: every input must spend one of our own
+        // UTXOs that is itself final (confirmed, InstantSend-locked, or
+        // trusted). Parent trust already carries the recursion, so one
+        // level of lookup is transitive over the whole ancestry. The
+        // spent parents are still present in `self.utxos` here because
+        // they are only removed after the insert loop below. An unknown
+        // or non-final parent denies trust, so funds that the network
+        // may still drop never surface as confirmed.
+        //
+        // "Ours" is a wallet-level question, not an account-level one:
+        // pooled funding (asset locks draw from BIP44 + BIP32 + the
+        // DashPay contact-receiving accounts) routinely puts inputs
+        // from a sibling account into a transaction whose change lands
+        // here. Consulting only `self.utxos` would deny trust to our
+        // own transfer and file its change under `unconfirmed`, so the
+        // caller's wallet-wide view fills in the parents this account
+        // cannot see.
+        let all_inputs_final_and_ours =
+            self.spends_only_final_coins(&tx.input, external_final_parents);
 
-                let txid = tx.txid();
+        let txid = tx.txid();
 
-                // A transaction whose input a *block* already spent can never
-                // confirm — unless this arrival is that block delivery itself.
-                // The conflict sweep below only fires when the arriving
-                // transaction is final, so without this the reverse order
-                // (winner confirms, loser arrives afterwards as mempool)
-                // credits the loser's outputs with nothing left to remove
-                // them, and `is_spendable` would hand them to coin selection.
-                let doomed_by_a_settled_spend = !context.confirmed()
-                    && !matches!(context, TransactionContext::InstantSend(_))
-                    && tx
-                        .input
-                        .iter()
-                        .any(|input| observed_spent.contains_key(&input.previous_output));
-                if doomed_by_a_settled_spend {
-                    // Deliberately before any mutation: the record built by
-                    // the caller stands, so history still shows the attempt,
-                    // but nothing it created enters the UTXO set.
-                    tracing::info!(
-                        %txid,
-                        "Not crediting a transaction whose input a block already spent"
+        // A transaction whose input a *block* already spent can never
+        // confirm — unless this arrival is that block delivery itself.
+        // The conflict sweep below only fires when the arriving
+        // transaction is final, so without this the reverse order
+        // (winner confirms, loser arrives afterwards as mempool)
+        // credits the loser's outputs with nothing left to remove
+        // them, and `is_spendable` would hand them to coin selection.
+        let doomed_by_a_settled_spend = !context.confirmed()
+            && !context.is_instant_send()
+            && spends_any_of(&tx.input, observed_spent);
+        if doomed_by_a_settled_spend {
+            // Deliberately before any mutation: the record built by
+            // the caller stands, so history still shows the attempt,
+            // but nothing it created enters the UTXO set.
+            log_doomed_transaction(&txid);
+            return;
+        }
+
+        self.credit_outputs(
+            tx,
+            txid,
+            account_match,
+            &context,
+            all_inputs_final_and_ours,
+            observed_spent,
+            spent_claims,
+        );
+
+        // Remove UTXOs spent by this transaction and track spent outpoints.
+        // Processing the spend also hands the inputs off from the
+        // ephemeral build reservation to the durable spent set, so the
+        // reservation taken when this transaction was built is released.
+        self.release_reservation(tx);
+        self.spend_inputs(&tx.input, txid);
+        if context.is_chain_locked() {
+            self.unsettled_spends.remove(&txid);
+        }
+    }
+
+    /// Whether every input spends a final coin of this wallet: one this account
+    /// holds, or one of `external_final_parents`.
+    fn spends_only_final_coins(
+        &self,
+        inputs: &[TxIn],
+        external_final_parents: &BTreeSet<OutPoint>,
+    ) -> bool {
+        let mut all = true;
+        for input in inputs {
+            let held = match self.utxos.get(&input.previous_output) {
+                Some(parent) => parent.is_confirmed || parent.is_instantlocked || parent.is_trusted,
+                None => false,
+            };
+            all = all && (held || external_final_parents.contains(&input.previous_output));
+        }
+        all
+    }
+
+    /// Takes in each output of `tx` that pays an address `account_match` involves.
+    #[expect(clippy::too_many_arguments, reason = "one argument per wallet-level view")]
+    fn credit_outputs(
+        &mut self,
+        tx: &Transaction,
+        txid: Txid,
+        account_match: &AccountMatch,
+        context: &TransactionContext,
+        all_inputs_final_and_ours: bool,
+        observed_spent: &BTreeMap<OutPoint, CoreBlockHeight>,
+        spent_claims: &BTreeMap<OutPoint, Option<Txid>>,
+    ) {
+        let network = self.keys.network();
+        let involved = account_match.account_type_match.all_involved_addresses();
+        let involved_addrs = address_set(&involved);
+        let change_addrs =
+            address_set(account_match.account_type_match.involved_change_addresses());
+        let height = context.height_or_zero();
+        let is_coinbase = tx.is_coin_base();
+        let mut vout = 0;
+        while vout < tx.output.len() {
+            let output = &tx.output[vout];
+            if let Ok(addr) = Address::from_script(&output.script_pubkey, network) {
+                if involved_addrs.contains(&addr) {
+                    let outpoint = OutPoint {
+                        txid,
+                        vout: vout as u32,
+                    };
+                    // Flag outputs from a "trusted" mempool transaction we created —
+                    // one whose inputs all spend our own final UTXOs and which pays
+                    // this output back to one of our internal (change) addresses.
+                    // Such an output is just our previously-tracked funds returning,
+                    // so `update_balance` credits it to the confirmed bucket even
+                    // before the parent transaction settles.
+                    let credit = CreditContext {
+                        confirmed: context.confirmed(),
+                        instant_locked: context.is_instant_send(),
+                        trusted: all_inputs_final_and_ours && change_addrs.contains(&addr),
+                    };
+                    let received = Utxo::new(outpoint, output.clone(), addr, height, is_coinbase);
+                    self.take_in_output(
+                        received,
+                        Vec::new(),
+                        observed_spent,
+                        Some(spent_claims),
+                        Some(credit),
                     );
-                    return;
-                }
-
-                let network = self.keys.network();
-
-                // Insert UTXOs for outputs paying to our addresses
-                for (vout, output) in tx.output.iter().enumerate() {
-                    if let Ok(addr) = Address::from_script(&output.script_pubkey, network) {
-                        if involved_addrs.contains(&addr) {
-                            let outpoint = OutPoint {
-                                txid,
-                                vout: vout as u32,
-                            };
-
-                            // Flag outputs from a "trusted" mempool transaction we created —
-                            // one whose inputs all spend our own final UTXOs and which pays
-                            // this output back to one of our internal (change) addresses.
-                            // Such an output is just our previously-tracked funds returning,
-                            // so `update_balance` credits it to the confirmed bucket even
-                            // before the parent transaction settles.
-                            let is_trusted_output =
-                                all_inputs_final_and_ours && change_addrs.contains(&addr);
-                            let received = Utxo::new(
-                                outpoint,
-                                output.clone(),
-                                addr,
-                                context.block_info().map_or(0, |info| info.height),
-                                tx.is_coin_base(),
-                            );
-                            self.take_in_output(
-                                received,
-                                Vec::new(),
-                                observed_spent,
-                                Some(spent_claims),
-                                |utxo| {
-                                    utxo.is_confirmed = context.confirmed();
-                                    utxo.is_instantlocked =
-                                        matches!(context, TransactionContext::InstantSend(_));
-                                    utxo.is_trusted = is_trusted_output;
-                                },
-                            );
-                        }
-                    }
-                }
-
-                // Remove UTXOs spent by this transaction and track spent outpoints.
-                // Processing the spend also hands the inputs off from the
-                // ephemeral build reservation to the durable spent set, so the
-                // reservation taken when this transaction was built is released.
-                self.reservations.release(tx.input.iter().map(|input| &input.previous_output));
-                for input in &tx.input {
-                    self.spent_outpoints.insert(input.previous_output);
-                    // An output held as spent before it was funded is spent here
-                    // too, so a fork dropping this spend gives it back as well.
-                    if let Some(held) = self.spent_before_funded.remove(&input.previous_output) {
-                        self.unsettled_spends.entry(txid).or_default().push(held);
-                    }
-                    // Not kept under the spend: a fork dropping it must not credit
-                    // a coin that only a claim kept out of `utxos`.
-                    self.claim_guarded_outputs.remove(&input.previous_output);
-
-                    if let Some(spent) = self.utxos.remove(&input.previous_output) {
-                        tracing::debug!(
-                            outpoint = %input.previous_output,
-                            txid = %tx.txid(),
-                            "Removed spent UTXO"
-                        );
-                        self.unsettled_spends.entry(txid).or_default().push(spent);
-                    }
-                }
-                if context.is_chain_locked() {
-                    self.unsettled_spends.remove(&txid);
                 }
             }
-            _ => {}
+            vout += 1;
+        }
+    }
+
+    /// Marks each input spent and holds the coins it removes under `txid`.
+    fn spend_inputs(&mut self, inputs: &[TxIn], txid: Txid) {
+        for input in inputs {
+            self.spent_outpoints.insert(input.previous_output);
+            // An output held as spent before it was funded is spent here
+            // too, so a fork dropping this spend gives it back as well.
+            if let Some(held) = self.spent_before_funded.remove(&input.previous_output) {
+                self.hold_under_spend(txid, held);
+            }
+            // Not kept under the spend: a fork dropping it must not credit
+            // a coin that only a claim kept out of `utxos`.
+            self.claim_guarded_outputs.remove(&input.previous_output);
+
+            if let Some(spent) = self.utxos.remove(&input.previous_output) {
+                log_removed_utxo(&input.previous_output, &txid);
+                self.hold_under_spend(txid, spent);
+            }
         }
     }
 
@@ -1135,7 +1158,7 @@ impl ManagedCoreFundsAccount {
         spent_claims: &BTreeMap<OutPoint, Option<Txid>>,
     ) {
         let txid = tx.txid();
-        let height = context.block_info().map_or(0, |info| info.height);
+        let height = context.height_or_zero();
         for detail in outputs {
             let Some(address) = detail.address.clone() else {
                 continue;
@@ -1146,9 +1169,12 @@ impl ManagedCoreFundsAccount {
             }
             let output = tx.output[detail.index as usize].clone();
             let utxo = Utxo::new(outpoint, output, address, height, tx.is_coin_base());
-            self.take_in_output(utxo, Vec::new(), observed_spent, Some(spent_claims), |utxo| {
-                utxo.is_confirmed = true
-            });
+            let mined = CreditContext {
+                confirmed: true,
+                instant_locked: false,
+                trusted: false,
+            };
+            self.take_in_output(utxo, Vec::new(), observed_spent, Some(spent_claims), Some(mined));
         }
     }
 
@@ -1530,6 +1556,59 @@ impl ManagedAccountTrait for ManagedCoreFundsAccount {
     }
 }
 
+/// Keeps the InstantSend lock and trust of any of `copies`, and takes their coin
+/// lock in place of `output`'s own.
+fn carry_forward_flags(output: &mut Utxo, copies: &[Utxo]) {
+    if copies.is_empty() {
+        return;
+    }
+    let mut is_locked = false;
+    for copy in copies {
+        output.is_instantlocked |= copy.is_instantlocked;
+        output.is_trusted |= copy.is_trusted;
+        is_locked |= copy.is_locked;
+    }
+    output.is_locked = is_locked;
+}
+
+/// Whether any of `inputs` spends `outpoint`.
+fn spends_outpoint(inputs: &[TxIn], outpoint: &OutPoint) -> bool {
+    let mut any = false;
+    for input in inputs {
+        any = any || input.previous_output == *outpoint;
+    }
+    any
+}
+
+/// Whether any of `inputs` spends an outpoint in `spent`.
+fn spends_any_of(inputs: &[TxIn], spent: &BTreeMap<OutPoint, CoreBlockHeight>) -> bool {
+    let mut any = false;
+    for input in inputs {
+        any = any || spent.contains_key(&input.previous_output);
+    }
+    any
+}
+
+fn address_set(infos: &[AddressInfo]) -> BTreeSet<Address> {
+    let mut addresses = BTreeSet::new();
+    for info in infos {
+        addresses.insert(info.address.clone());
+    }
+    addresses
+}
+
+fn log_skipped_output(outpoint: &OutPoint, reason: &str) {
+    tracing::debug!(outpoint = %outpoint, reason, "Skipping UTXO");
+}
+
+fn log_removed_utxo(outpoint: &OutPoint, txid: &Txid) {
+    tracing::debug!(outpoint = %outpoint, txid = %txid, "Removed spent UTXO");
+}
+
+fn log_doomed_transaction(txid: &Txid) {
+    tracing::info!(%txid, "Not crediting a transaction whose input a block already spent");
+}
+
 /// Rebuild the account-local `spent_outpoints` set from recorded transactions.
 ///
 /// Every input of every recorded transaction is a spend this account has seen,
@@ -1644,7 +1723,7 @@ mod conflict_sweep_walk_tests {
     use crate::ChildIndex;
     use dashcore::ephemerealdata::instant_lock::InstantLock;
     use dashcore::ScriptBuf;
-    use dashcore::{TxIn, TxOut, Witness};
+    use dashcore::{TxOut, Witness};
 
     fn outpoint(seed: u32, vout: u32) -> OutPoint {
         let mut raw = [0u8; 32];

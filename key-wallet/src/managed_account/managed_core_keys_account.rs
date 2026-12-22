@@ -136,10 +136,8 @@ impl ManagedCoreKeysAccount {
         }
     }
 
-    /// Whether this is the keys state of a funds account, the only kind
-    /// whose re-deliveries adopt outputs.
-    #[cfg(not(feature = "keep-finalized-transactions"))]
-    fn tracks_funds(&self) -> bool {
+    /// Whether this is the keys state of a funds account.
+    pub(crate) fn tracks_funds(&self) -> bool {
         matches!(
             self.managed_account_type,
             ManagedAccountType::Standard { .. }

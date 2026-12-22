@@ -533,7 +533,7 @@ impl ManagedWalletInfo {
                 }
             }
             let account = &mut accounts[owner];
-            account.take_in_output(utxo, copies, &self.observed_spent_outpoints, None, |_| {});
+            account.take_in_output(utxo, copies, &self.observed_spent_outpoints, None, None);
         }
         self.refresh_lock_flags(matched);
         Ok(unmatched)

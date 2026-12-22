@@ -275,7 +275,7 @@ impl ManagedWalletInfo {
                     Vec::new(),
                     &self.observed_spent_outpoints,
                     Some(&self.spent_claims),
-                    |_| {},
+                    None,
                 );
             }
         }
