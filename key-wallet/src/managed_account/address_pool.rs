@@ -359,24 +359,38 @@ impl TryFrom<StoredAddressPool> for AddressPool {
         // `insert` rebuilds both lookup maps, so free the stored ones before it allocates.
         drop(address_index);
         drop(script_pubkey_index);
-        let mut pool = Self::new_without_generation(base_path, pool_type, gap_limit, network);
-        for (index, info) in addresses {
-            if info.index != index {
-                return Err(Error::InvalidParameter(format!(
-                    "address {} with index {} is stored under index {index}",
-                    info.address, info.index
-                )));
-            }
-            if !info.address.as_unchecked().is_valid_for_network(network) {
-                return Err(Error::InvalidAddress(format!(
-                    "{} is not valid for the pool network {network}",
-                    info.address
-                )));
-            }
-            pool.insert(info)?;
-        }
-        Ok(pool)
+        Self::new_without_generation(base_path, pool_type, gap_limit, network).filled(addresses)
     }
+}
+
+#[cfg(feature = "serde")]
+impl AddressPool {
+    /// This pool with the stored `addresses` added, each after the same checks as a new one.
+    pub(crate) fn filled(mut self, addresses: BTreeMap<u32, AddressInfo>) -> Result<Self> {
+        for (index, info) in addresses {
+            check_stored(index, &info, self.network)?;
+            self.insert(info)?;
+        }
+        Ok(self)
+    }
+}
+
+/// Refuses an address stored under another index than its own, or of another network.
+#[cfg(feature = "serde")]
+fn check_stored(index: u32, info: &AddressInfo, network: Network) -> Result<()> {
+    if info.index != index {
+        return Err(Error::InvalidParameter(format!(
+            "address {} with index {} is stored under index {index}",
+            info.address, info.index
+        )));
+    }
+    if !info.address.as_unchecked().is_valid_for_network(network) {
+        return Err(Error::InvalidAddress(format!(
+            "{} is not valid for the pool network {network}",
+            info.address
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "bincode")]

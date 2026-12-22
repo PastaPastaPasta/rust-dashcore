@@ -2113,6 +2113,31 @@ fn rebuild_spent_outpoints(keys: &ManagedCoreKeysAccount) -> HashSet<OutPoint> {
 }
 
 #[cfg(feature = "serde")]
+impl ManagedCoreFundsAccount {
+    /// The account these stored parts are of. The spent marks are rebuilt from the records. Claims
+    /// and reservations are not stored and start empty.
+    pub(crate) fn from_stored(
+        keys: ManagedCoreKeysAccount,
+        balance: WalletCoreBalance,
+        utxos: BTreeMap<OutPoint, Utxo>,
+        spent_before_funded: BTreeMap<OutPoint, Utxo>,
+        unsettled_spends: BTreeMap<Txid, Vec<Utxo>>,
+    ) -> Self {
+        let spent_outpoints = rebuild_spent_outpoints(&keys);
+        Self {
+            keys,
+            balance,
+            utxos,
+            spent_outpoints,
+            spent_before_funded,
+            claim_guarded_outputs: BTreeMap::new(),
+            unsettled_spends,
+            reservations: ReservationSet::default(),
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
 impl<'de> Deserialize<'de> for ManagedCoreFundsAccount {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -2131,18 +2156,13 @@ impl<'de> Deserialize<'de> for ManagedCoreFundsAccount {
 
         let helper = Helper::deserialize(deserializer)?;
 
-        let spent_outpoints = rebuild_spent_outpoints(&helper.keys);
-
-        Ok(ManagedCoreFundsAccount {
-            keys: helper.keys,
-            balance: helper.balance,
-            utxos: helper.utxos,
-            spent_outpoints,
-            spent_before_funded: helper.spent_before_funded,
-            claim_guarded_outputs: BTreeMap::new(),
-            unsettled_spends: helper.unsettled_spends,
-            reservations: ReservationSet::default(),
-        })
+        Ok(ManagedCoreFundsAccount::from_stored(
+            helper.keys,
+            helper.balance,
+            helper.utxos,
+            helper.spent_before_funded,
+            helper.unsettled_spends,
+        ))
     }
 }
 
