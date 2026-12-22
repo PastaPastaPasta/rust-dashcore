@@ -559,7 +559,7 @@ impl AccountType {
                 path
             }
             Self::PlatformPayment {
-                account,
+                account: account_index,
                 key_class,
             } => {
                 // DIP-17: m/9'/coin_type'/17'/account'/key_class'
@@ -572,7 +572,7 @@ impl AccountType {
                         DerivationPath::from(crate::dip9::PLATFORM_PAYMENT_ROOT_PATH_TESTNET)
                     }
                 };
-                path.push(ChildNumber::Hardened(*account));
+                path.push(ChildNumber::Hardened(*account_index));
                 path.push(ChildNumber::Hardened(*key_class));
                 path
             }

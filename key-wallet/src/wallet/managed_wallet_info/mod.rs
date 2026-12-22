@@ -23,7 +23,7 @@ pub use managed_account_operations::ManagedAccountOperations;
 
 use super::balance::WalletCoreBalance;
 use super::metadata::WalletMetadata;
-use crate::account::ManagedAccountCollection;
+use crate::account::{AccountCollection, ManagedAccountCollection};
 use crate::managed_account::managed_account_trait::ManagedAccountTrait;
 use crate::wallet::managed_wallet_info::transaction_building::AccountTypePreference;
 use crate::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
@@ -299,10 +299,20 @@ impl ManagedWalletInfo {
     /// Sets `birth_height` and seeds both `synced_height` and `last_processed_height` to
     /// `birth_height.saturating_sub(1)` so that the next block to scan is `birth_height`.
     pub fn from_wallet(wallet: &super::super::Wallet, birth_height: CoreBlockHeight) -> Self {
+        Self::from_accounts(wallet.network, wallet.wallet_id, &wallet.accounts, birth_height)
+    }
+
+    /// [`Self::from_wallet`] from the parts of a wallet that it reads.
+    fn from_accounts(
+        network: Network,
+        wallet_id: [u8; 32],
+        accounts: &AccountCollection,
+        birth_height: CoreBlockHeight,
+    ) -> Self {
         let initial_height = birth_height.saturating_sub(1);
         Self {
-            network: wallet.network,
-            wallet_id: wallet.wallet_id,
+            network,
+            wallet_id,
             name: None,
             description: None,
             metadata: WalletMetadata {
@@ -311,7 +321,7 @@ impl ManagedWalletInfo {
                 last_processed_height: initial_height,
                 ..WalletMetadata::default()
             },
-            accounts: ManagedAccountCollection::from_account_collection(&wallet.accounts),
+            accounts: ManagedAccountCollection::from_account_collection(accounts),
             balance: WalletCoreBalance::default(),
             instant_send_locks: HashSet::new(),
             observed_spent_outpoints: BTreeMap::new(),

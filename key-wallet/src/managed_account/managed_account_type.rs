@@ -982,7 +982,7 @@ impl ManagedAccountType {
                 })
             }
             AccountType::PlatformPayment {
-                account,
+                account: account_index,
                 key_class,
             } => {
                 // DIP-17: m/9'/coin_type'/17'/account'/key_class'/index
@@ -994,7 +994,7 @@ impl ManagedAccountType {
                     key_source,
                 )?;
                 Ok(Self::PlatformPayment {
-                    account,
+                    account: account_index,
                     key_class,
                     addresses: pool,
                 })

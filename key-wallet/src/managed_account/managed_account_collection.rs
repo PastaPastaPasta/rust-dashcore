@@ -76,6 +76,11 @@ pub struct ManagedAccountCollection {
     pub platform_payment_accounts: BTreeMap<PlatformPaymentAccountKey, ManagedPlatformAccount>,
 }
 
+/// The source of an account's addresses: its extended public key.
+fn public_source(account: &Account) -> KeySource {
+    KeySource::Public(account.account_xpub)
+}
+
 impl ManagedAccountCollection {
     /// Create a new empty account collection
     pub fn new() -> Self {
@@ -380,127 +385,105 @@ impl ManagedAccountCollection {
     /// Create a ManagedAccountCollection from an AccountCollection
     /// This properly initializes ManagedAccounts for each Account in the collection
     pub fn from_account_collection(account_collection: &AccountCollection) -> Self {
-        let mut managed_collection = Self::new();
+        Self {
+            standard_bip44_accounts: Self::funds_accounts(
+                &account_collection.standard_bip44_accounts,
+            ),
+            standard_bip32_accounts: Self::funds_accounts(
+                &account_collection.standard_bip32_accounts,
+            ),
+            coinjoin_accounts: Self::funds_accounts(&account_collection.coinjoin_accounts),
+            identity_registration: Self::keys_account(&account_collection.identity_registration),
+            identity_topup: Self::keys_accounts(&account_collection.identity_topup),
+            identity_topup_not_bound: Self::keys_account(
+                &account_collection.identity_topup_not_bound,
+            ),
+            identity_invitation: Self::keys_account(&account_collection.identity_invitation),
+            asset_lock_address_topup: Self::keys_account(
+                &account_collection.asset_lock_address_topup,
+            ),
+            asset_lock_shielded_address_topup: Self::keys_account(
+                &account_collection.asset_lock_shielded_address_topup,
+            ),
+            provider_voting_keys: Self::keys_account(&account_collection.provider_voting_keys),
+            provider_owner_keys: Self::keys_account(&account_collection.provider_owner_keys),
+            #[cfg(feature = "bls")]
+            provider_operator_keys: account_collection.provider_operator_keys.as_ref().and_then(
+                |account| Self::create_managed_keys_account_from_bls_account(account).ok(),
+            ),
+            #[cfg(not(feature = "bls"))]
+            provider_operator_keys: None,
+            #[cfg(feature = "eddsa")]
+            provider_platform_keys: account_collection.provider_platform_keys.as_ref().and_then(
+                |account| Self::create_managed_keys_account_from_eddsa_account(account, None).ok(),
+            ),
+            #[cfg(not(feature = "eddsa"))]
+            provider_platform_keys: None,
+            dashpay_receival_accounts: Self::funds_accounts(
+                &account_collection.dashpay_receival_accounts,
+            ),
+            dashpay_external_accounts: Self::funds_accounts(
+                &account_collection.dashpay_external_accounts,
+            ),
+            platform_payment_accounts: Self::platform_accounts(
+                &account_collection.platform_payment_accounts,
+            ),
+        }
+    }
 
-        // Convert standard BIP44 accounts
-        for (index, account) in &account_collection.standard_bip44_accounts {
-            if let Ok(managed_account) = Self::create_managed_funds_account_from_account(account) {
-                managed_collection.standard_bip44_accounts.insert(*index, managed_account);
+    /// Returns a managed account for each of `accounts`, without those whose addresses cannot be
+    /// derived.
+    fn funds_accounts<K: Ord + Copy>(
+        accounts: &BTreeMap<K, Account>,
+    ) -> BTreeMap<K, ManagedCoreFundsAccount> {
+        let mut managed = BTreeMap::new();
+        for (key, account) in accounts {
+            if let Ok(account) = Self::create_managed_funds_account_from_account(account) {
+                managed.insert(*key, account);
             }
         }
+        managed
+    }
 
-        // Convert standard BIP32 accounts
-        for (index, account) in &account_collection.standard_bip32_accounts {
-            if let Ok(managed_account) = Self::create_managed_funds_account_from_account(account) {
-                managed_collection.standard_bip32_accounts.insert(*index, managed_account);
+    /// [`Self::funds_accounts`] for accounts that hold no coins.
+    fn keys_accounts<K: Ord + Copy>(
+        accounts: &BTreeMap<K, Account>,
+    ) -> BTreeMap<K, ManagedCoreKeysAccount> {
+        let mut managed = BTreeMap::new();
+        for (key, account) in accounts {
+            if let Ok(account) = Self::create_managed_keys_account_from_account(account) {
+                managed.insert(*key, account);
             }
         }
+        managed
+    }
 
-        // Convert CoinJoin accounts
-        for (index, account) in &account_collection.coinjoin_accounts {
-            if let Ok(managed_account) = Self::create_managed_funds_account_from_account(account) {
-                managed_collection.coinjoin_accounts.insert(*index, managed_account);
+    /// [`Self::keys_accounts`] for a kind of which a wallet has at most one.
+    fn keys_account(account: &Option<Account>) -> Option<ManagedCoreKeysAccount> {
+        match account {
+            Some(account) => Self::create_managed_keys_account_from_account(account).ok(),
+            None => None,
+        }
+    }
+
+    /// [`Self::funds_accounts`] for Platform payment accounts.
+    fn platform_accounts(
+        accounts: &BTreeMap<PlatformPaymentAccountKey, Account>,
+    ) -> BTreeMap<PlatformPaymentAccountKey, ManagedPlatformAccount> {
+        let mut managed = BTreeMap::new();
+        for (key, source) in accounts {
+            if let Ok(created) = Self::create_managed_platform_account_from_account(source, key) {
+                managed.insert(*key, created);
             }
         }
-
-        // Convert special purpose accounts (identity / asset-lock / provider) —
-        // keys-only variants (no balance / UTXO state).
-        if let Some(account) = &account_collection.identity_registration {
-            if let Ok(managed_account) = Self::create_managed_keys_account_from_account(account) {
-                managed_collection.identity_registration = Some(managed_account);
-            }
-        }
-
-        for (index, account) in &account_collection.identity_topup {
-            if let Ok(managed_account) = Self::create_managed_keys_account_from_account(account) {
-                managed_collection.identity_topup.insert(*index, managed_account);
-            }
-        }
-
-        if let Some(account) = &account_collection.identity_topup_not_bound {
-            if let Ok(managed_account) = Self::create_managed_keys_account_from_account(account) {
-                managed_collection.identity_topup_not_bound = Some(managed_account);
-            }
-        }
-
-        if let Some(account) = &account_collection.identity_invitation {
-            if let Ok(managed_account) = Self::create_managed_keys_account_from_account(account) {
-                managed_collection.identity_invitation = Some(managed_account);
-            }
-        }
-
-        if let Some(account) = &account_collection.asset_lock_address_topup {
-            if let Ok(managed_account) = Self::create_managed_keys_account_from_account(account) {
-                managed_collection.asset_lock_address_topup = Some(managed_account);
-            }
-        }
-
-        if let Some(account) = &account_collection.asset_lock_shielded_address_topup {
-            if let Ok(managed_account) = Self::create_managed_keys_account_from_account(account) {
-                managed_collection.asset_lock_shielded_address_topup = Some(managed_account);
-            }
-        }
-
-        if let Some(account) = &account_collection.provider_voting_keys {
-            if let Ok(managed_account) = Self::create_managed_keys_account_from_account(account) {
-                managed_collection.provider_voting_keys = Some(managed_account);
-            }
-        }
-
-        if let Some(account) = &account_collection.provider_owner_keys {
-            if let Ok(managed_account) = Self::create_managed_keys_account_from_account(account) {
-                managed_collection.provider_owner_keys = Some(managed_account);
-            }
-        }
-
-        #[cfg(feature = "bls")]
-        if let Some(account) = &account_collection.provider_operator_keys {
-            if let Ok(managed_account) = Self::create_managed_keys_account_from_bls_account(account)
-            {
-                managed_collection.provider_operator_keys = Some(managed_account);
-            }
-        }
-
-        #[cfg(feature = "eddsa")]
-        if let Some(account) = &account_collection.provider_platform_keys {
-            if let Ok(managed_account) =
-                Self::create_managed_keys_account_from_eddsa_account(account, None)
-            {
-                managed_collection.provider_platform_keys = Some(managed_account);
-            }
-        }
-
-        // Convert DashPay receiving accounts
-        for (key, account) in &account_collection.dashpay_receival_accounts {
-            if let Ok(managed_account) = Self::create_managed_funds_account_from_account(account) {
-                managed_collection.dashpay_receival_accounts.insert(*key, managed_account);
-            }
-        }
-
-        // Convert DashPay external accounts
-        for (key, account) in &account_collection.dashpay_external_accounts {
-            if let Ok(managed_account) = Self::create_managed_funds_account_from_account(account) {
-                managed_collection.dashpay_external_accounts.insert(*key, managed_account);
-            }
-        }
-
-        // Convert Platform Payment accounts
-        for (key, account) in &account_collection.platform_payment_accounts {
-            if let Ok(managed_account) =
-                Self::create_managed_platform_account_from_account(account, key)
-            {
-                managed_collection.platform_payment_accounts.insert(*key, managed_account);
-            }
-        }
-
-        managed_collection
+        managed
     }
 
     /// Create a funds-bearing managed account from an [`Account`].
     fn create_managed_funds_account_from_account(
         account: &Account,
     ) -> Result<ManagedCoreFundsAccount, crate::error::Error> {
-        let key_source = KeySource::Public(account.account_xpub);
+        let key_source = public_source(account);
         let managed_type = ManagedAccountType::from_account_type(
             account.account_type,
             account.network,
@@ -513,7 +496,7 @@ impl ManagedAccountCollection {
     fn create_managed_keys_account_from_account(
         account: &Account,
     ) -> Result<ManagedCoreKeysAccount, crate::error::Error> {
-        let key_source = KeySource::Public(account.account_xpub);
+        let key_source = public_source(account);
         let managed_type = ManagedAccountType::from_account_type(
             account.account_type,
             account.network,
@@ -558,27 +541,21 @@ impl ManagedAccountCollection {
 
     /// Create a ManagedPlatformAccount from an Account for Platform Payment accounts
     pub(crate) fn create_managed_platform_account_from_account(
-        account: &Account,
+        source: &Account,
         key: &PlatformPaymentAccountKey,
     ) -> Result<ManagedPlatformAccount, crate::error::Error> {
-        // Use the account's existing public key
-        let key_source = KeySource::Public(account.account_xpub);
+        let key_source = public_source(source);
 
         // DIP-17 Platform Payment addresses: single pool on the account's path.
         let addresses = ManagedAccountType::single_pool(
-            account.account_type,
+            source.account_type,
             AddressPoolType::Absent,
             DIP17_GAP_LIMIT,
-            account.network,
+            source.network,
             &key_source,
         )?;
 
-        Ok(ManagedPlatformAccount::new(
-            key.account,
-            key.key_class,
-            addresses,
-            account.is_watch_only,
-        ))
+        Ok(ManagedPlatformAccount::new(key.account, key.key_class, addresses, source.is_watch_only))
     }
 
     /// Get the spendable account for an exact [`AccountType`]
