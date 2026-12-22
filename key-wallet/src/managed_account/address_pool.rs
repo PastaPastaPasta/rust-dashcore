@@ -698,10 +698,7 @@ impl AddressPool {
         let address = self.next_unused_with_info(key_source)?.address;
         // A failed reservation would hand out an unreserved address, so fail instead.
         if !self.reserve(&address, now) {
-            return Err(Error::InvalidState(format!(
-                "next_unused_and_reserve: {} not reservable",
-                address
-            )));
+            return Err(not_reservable(&address));
         }
         Ok(address)
     }
@@ -752,23 +749,29 @@ impl AddressPool {
         if now == 0 || ttl == 0 {
             return 0;
         }
-        let mut reclaimed = 0;
-        for info in self.addresses.values_mut() {
+        let expired = self.expired_reservations(now, ttl);
+        let reclaimed = expired.len();
+        for index in expired {
+            self.release_reservation(index);
+        }
+        reclaimed
+    }
+
+    /// Returns the index of every address reserved for at least `ttl` seconds at `now`.
+    fn expired_reservations(&self, now: u64, ttl: u64) -> Vec<u32> {
+        let mut expired = Vec::new();
+        for (index, info) in &self.addresses {
             if let AddressState::Reserved {
                 at,
             } = info.state
             {
                 // A clockless stamp cannot be judged stale against a real clock.
-                if at == 0 {
-                    continue;
-                }
-                if now.saturating_sub(at) >= ttl {
-                    info.state = AddressState::Available;
-                    reclaimed += 1;
+                if at != 0 && now.saturating_sub(at) >= ttl {
+                    expired.push(*index);
                 }
             }
         }
-        reclaimed
+        expired
     }
 
     /// Mark an address as used
@@ -830,7 +833,10 @@ impl AddressPool {
     }
 
     fn address_info_mut(&mut self, address: &Address) -> Option<&mut AddressInfo> {
-        self.address_index.get(address).and_then(|index| self.addresses.get_mut(index))
+        match self.address_index(address) {
+            Some(index) => self.addresses.get_mut(&index),
+            None => None,
+        }
     }
 
     /// Get the index of an address
@@ -905,6 +911,10 @@ fn gap_error(index: u32, next: u32) -> Error {
 
 fn nothing_generated() -> Error {
     Error::InvalidState("generate_addresses(1) returned nothing".into())
+}
+
+fn not_reservable(address: &Address) -> Error {
+    Error::InvalidState(format!("next_unused_and_reserve: {address} not reservable"))
 }
 
 fn duplicate_error(address: &Address) -> Error {

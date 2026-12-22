@@ -1621,25 +1621,21 @@ impl ManagedCoreFundsAccount {
         &mut self,
         account_xpub: Option<&ExtendedPubKey>,
     ) -> Result<Address, &'static str> {
-        if let ManagedAccountType::Standard {
-            external_addresses,
-            ..
-        } = self.keys.managed_account_type_mut()
-        {
-            let key_source = match account_xpub {
-                Some(xpub) => address_pool::KeySource::Public(*xpub),
-                None => address_pool::KeySource::NoKeySource,
-            };
+        receive_address_or_text(self.unused_receive_address(&optional_source(account_xpub)))
+    }
 
-            let addr = external_addresses.next_unused(&key_source).map_err(|e| match e {
-                crate::error::Error::NoKeySource => {
-                    "No unused addresses available and no key source provided"
-                }
-                _ => "Failed to generate receive address",
-            })?;
-            Ok(addr)
-        } else {
-            Err("Cannot generate receive address for non-standard account type")
+    /// The next unused receive address, derived if the pool has none. `None` for an account of
+    /// another type than Standard.
+    pub(crate) fn unused_receive_address(
+        &mut self,
+        key_source: &address_pool::KeySource,
+    ) -> Option<crate::error::Result<Address>> {
+        match &mut self.keys.managed_account_type {
+            ManagedAccountType::Standard {
+                external_addresses,
+                ..
+            } => Some(external_addresses.next_unused(key_source)),
+            _ => None,
         }
     }
 
@@ -1649,11 +1645,7 @@ impl ManagedCoreFundsAccount {
         &mut self,
         account_xpub: Option<&ExtendedPubKey>,
     ) -> Result<Address, &'static str> {
-        let key_source = match account_xpub {
-            Some(xpub) => address_pool::KeySource::Public(*xpub),
-            None => address_pool::KeySource::NoKeySource,
-        };
-        match self.unused_change_address(&key_source) {
+        match self.unused_change_address(&optional_source(account_xpub)) {
             Some(Ok(address)) => Ok(address),
             Some(Err(crate::error::Error::NoKeySource)) => {
                 Err("No unused addresses available and no key source provided")
@@ -1694,27 +1686,21 @@ impl ManagedCoreFundsAccount {
         account_xpub: Option<&ExtendedPubKey>,
         now: u64,
     ) -> Result<Address, &'static str> {
-        if let ManagedAccountType::Standard {
-            external_addresses,
-            ..
-        } = self.keys.managed_account_type_mut()
-        {
-            let key_source = match account_xpub {
-                Some(xpub) => address_pool::KeySource::Public(*xpub),
-                None => address_pool::KeySource::NoKeySource,
-            };
+        receive_address_or_text(self.reserve_receive_address(&optional_source(account_xpub), now))
+    }
 
-            let addr = external_addresses.next_unused_and_reserve(&key_source, now).map_err(
-                |e| match e {
-                    crate::error::Error::NoKeySource => {
-                        "No unused addresses available and no key source provided"
-                    }
-                    _ => "Failed to generate receive address",
-                },
-            )?;
-            Ok(addr)
-        } else {
-            Err("Cannot generate receive address for non-standard account type")
+    /// [`Self::unused_receive_address`], with the address reserved at `now`.
+    pub(crate) fn reserve_receive_address(
+        &mut self,
+        key_source: &address_pool::KeySource,
+        now: u64,
+    ) -> Option<crate::error::Result<Address>> {
+        match &mut self.keys.managed_account_type {
+            ManagedAccountType::Standard {
+                external_addresses,
+                ..
+            } => Some(external_addresses.next_unused_and_reserve(key_source, now)),
+            _ => None,
         }
     }
 
@@ -1726,7 +1712,7 @@ impl ManagedCoreFundsAccount {
         if let ManagedAccountType::Standard {
             external_addresses,
             ..
-        } = self.keys.managed_account_type_mut()
+        } = &mut self.keys.managed_account_type
         {
             if let Some(index) = external_addresses.address_index(address) {
                 return external_addresses.release_reservation(index);
@@ -1746,7 +1732,7 @@ impl ManagedCoreFundsAccount {
         if let ManagedAccountType::Standard {
             external_addresses,
             ..
-        } = self.keys.managed_account_type_mut()
+        } = &mut self.keys.managed_account_type
         {
             external_addresses.sweep_expired_reservations(now, ttl)
         } else {
@@ -1774,6 +1760,26 @@ impl ManagedCoreFundsAccount {
             } => Some(internal_addresses.gap_limit()),
             _ => None,
         }
+    }
+}
+
+fn optional_source(account_xpub: Option<&ExtendedPubKey>) -> address_pool::KeySource {
+    match account_xpub {
+        Some(xpub) => address_pool::KeySource::Public(*xpub),
+        None => address_pool::KeySource::NoKeySource,
+    }
+}
+
+fn receive_address_or_text(
+    address: Option<crate::error::Result<Address>>,
+) -> Result<Address, &'static str> {
+    match address {
+        Some(Ok(address)) => Ok(address),
+        Some(Err(Error::NoKeySource)) => {
+            Err("No unused addresses available and no key source provided")
+        }
+        Some(Err(_)) => Err("Failed to generate receive address"),
+        None => Err("Cannot generate receive address for non-standard account type"),
     }
 }
 
