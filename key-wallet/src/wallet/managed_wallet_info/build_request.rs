@@ -7,7 +7,8 @@ use super::fee::FeeRate;
 use super::transaction_builder::{
     BuilderError, MAX_STANDARD_ASSET_LOCK_INPUTS, MAX_STANDARD_ASSET_LOCK_SIZE,
 };
-use crate::{Address, Network, Utxo};
+use crate::managed_account::ManagedCoreFundsAccount;
+use crate::{Address, KeySource, Network, Utxo};
 use dashcore::blockdata::script::ScriptBuf;
 use dashcore::blockdata::transaction::special_transaction::TransactionPayload;
 use dashcore::blockdata::transaction::{OutPoint, Transaction};
@@ -65,6 +66,30 @@ impl BuildRequest {
         let mut request = self.clone();
         request.require_final_inputs = false;
         request
+    }
+
+    /// Takes in what the funding `account` brings: candidates, locked coins, and a change address if
+    /// there is none yet. `reserved` are the coins other builds have reserved in it. Returns the
+    /// coins this build has to reserve there if it selects them.
+    pub(super) fn take_funding(
+        &mut self,
+        account: &mut ManagedCoreFundsAccount,
+        key_source: &KeySource,
+        reserved: &HashSet<OutPoint>,
+        wanted: &Wanted,
+    ) -> HashSet<OutPoint> {
+        let present = outpoints_of(&self.inputs);
+        let funding = funding_from(&account.utxos, reserved, &present, wanted);
+        for outpoint in funding.locked {
+            self.locked.insert(outpoint);
+        }
+        self.inputs.extend(funding.candidates);
+        if self.change_addr.is_none() {
+            if let Some(Ok(address)) = account.unused_change_address(key_source) {
+                self.change_addr = Some(address);
+            }
+        }
+        funding.owned
     }
 
     /// Refuses a request without outputs or with more data carriers than are relayed.
@@ -383,20 +408,20 @@ impl BuildRequest {
 }
 
 /// What a funding account brings to a build.
-pub(super) struct Funding {
+struct Funding {
     /// Coins that become candidates.
-    pub(super) candidates: Vec<Utxo>,
+    candidates: Vec<Utxo>,
     /// Every unreserved UTXO this account owns that ends up in the candidate
     /// pool — including one pre-seeded by `add_inputs` — so that if selection
     /// picks it, THIS account reserves it. Recording only the UTXOs added
     /// here would leave a pre-seeded input unreserved and free for a
     /// concurrent build to select.
-    pub(super) owned: HashSet<OutPoint>,
+    owned: HashSet<OutPoint>,
     /// The account's locked coins. [`BuildRequest::build`] drops every outpoint
     /// recorded here, so a locked coin is not spent through a copy seeded by
     /// `add_inputs` either: such a copy carries whatever lock flag it was
     /// cloned with.
-    pub(super) locked: Vec<OutPoint>,
+    locked: Vec<OutPoint>,
 }
 
 /// Sorts the `coins` of a funding account. Coins `reserved` by another build bring nothing; of the
@@ -408,7 +433,7 @@ pub(super) struct Funding {
 /// does not deduplicate (and `SelectionStrategy::All` takes every
 /// candidate), so a duplicate would be spent twice in one transaction and
 /// Core rejects duplicate prevouts.
-pub(super) fn funding_from(
+fn funding_from(
     coins: &BTreeMap<OutPoint, Utxo>,
     reserved: &HashSet<OutPoint>,
     present: &HashSet<OutPoint>,
@@ -450,7 +475,7 @@ impl Wanted {
     }
 }
 
-pub(super) fn outpoints_of(coins: &[Utxo]) -> HashSet<OutPoint> {
+fn outpoints_of(coins: &[Utxo]) -> HashSet<OutPoint> {
     let mut outpoints = HashSet::new();
     for coin in coins {
         outpoints.insert(coin.outpoint);

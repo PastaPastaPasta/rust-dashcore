@@ -1665,7 +1665,7 @@ impl ManagedCoreFundsAccount {
 
     /// The next unused change address, derived if the pool has none. `None` for an account that
     /// takes no change.
-    fn unused_change_address(
+    pub(crate) fn unused_change_address(
         &mut self,
         key_source: &address_pool::KeySource,
     ) -> Option<crate::error::Result<Address>> {

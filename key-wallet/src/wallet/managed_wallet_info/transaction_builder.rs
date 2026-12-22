@@ -7,11 +7,11 @@ use crate::managed_account::reservation::{ReservationSet, ReservationToken};
 use crate::managed_account::ManagedCoreFundsAccount;
 use crate::signer::SignerMethod;
 use crate::wallet::managed_wallet_info::build_request::{
-    fee_paid, funding_from, outpoints_of, owned_among, waiting_value, BuildRequest, Wanted,
+    fee_paid, owned_among, waiting_value, BuildRequest, Wanted,
 };
 use crate::wallet::managed_wallet_info::coin_selection::SelectionStrategy;
 use crate::wallet::managed_wallet_info::fee::FeeRate;
-use crate::{Account, DerivationPath, Signer, Utxo, Wallet};
+use crate::{Account, DerivationPath, KeySource, Signer, Utxo, Wallet};
 use core::fmt;
 use dashcore::blockdata::opcodes;
 use dashcore::blockdata::script::{Builder, PushBytes};
@@ -175,14 +175,9 @@ impl TransactionBuilder {
         wanted: &Wanted,
     ) -> Self {
         let reserved = funds_acc.reservations().reserved(self.request.current_height);
-        let present = outpoints_of(&self.request.inputs);
-        let funding = funding_from(&funds_acc.utxos, &reserved, &present, wanted);
-        self.funding.push((funds_acc.reservations().clone(), funding.owned));
-        self.request.locked.extend(funding.locked);
-        self.request.inputs.extend(funding.candidates);
-        if self.request.change_addr.is_none() {
-            self.request.change_addr = funds_acc.next_change_address(Some(&acc.account_xpub)).ok();
-        }
+        let key_source = KeySource::Public(acc.account_xpub);
+        let owned = self.request.take_funding(funds_acc, &key_source, &reserved, wanted);
+        self.funding.push((funds_acc.reservations().clone(), owned));
         self
     }
 
