@@ -4,6 +4,7 @@
 //! that is managed separately from the core wallet structure.
 
 pub mod asset_lock_builder;
+mod build_request;
 pub(crate) mod chain_events;
 pub mod coin_selection;
 pub mod fee;

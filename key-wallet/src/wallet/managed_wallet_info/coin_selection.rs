@@ -23,62 +23,91 @@ struct BnbCandidate {
     effective_value: u64,
 }
 
-/// Depth-first search over subsets for one that funds the target with no change
-/// output, burning as little surplus as possible.
-///
-/// Two bounds, because one alone is not enough: abandon a branch that has overshot,
-/// *and* one that cannot reach the target even taking every UTXO left (#918).
-struct BnbSearch<'a> {
-    /// Descending effective value, so the bounds bite early.
-    candidates: &'a [BnbCandidate],
-    /// `suffix[i]`: effective value still available from `i` onwards.
-    suffix: &'a [u64],
+/// What the search looks for: a sum from `target` to `target + window`.
+#[derive(Clone, Copy)]
+struct BnbGoal {
     target: u64,
     /// How far above `target` is still acceptable.
     window: u64,
+}
+
+/// How far the search came.
+struct BnbProgress {
     budget: u32,
     /// Lowest-surplus selection so far, as candidate indices.
     best: Option<(Vec<usize>, u64)>,
 }
 
-impl BnbSearch<'_> {
-    fn run(&mut self, index: usize, chosen: &mut Vec<usize>, sum: u64) {
-        if self.budget == 0 {
-            return;
-        }
-        self.budget -= 1;
-
-        if sum >= self.target {
-            // Adding more to a funded selection only burns more; this branch ends here.
-            let surplus = sum - self.target;
-            if surplus <= self.window && self.best.as_ref().is_none_or(|(_, b)| surplus < *b) {
-                self.best = Some((chosen.clone(), surplus));
+impl BnbProgress {
+    /// Keeps `chosen` when its `surplus` is acceptable and lower than the best so far.
+    fn offer(self, goal: BnbGoal, chosen: &[usize], surplus: u64) -> Self {
+        let better = surplus <= goal.window
+            && match &self.best {
+                Some((_, best)) => surplus < *best,
+                None => true,
+            };
+        if better {
+            Self {
+                budget: self.budget,
+                best: Some((chosen.to_vec(), surplus)),
             }
-            return;
-        }
-
-        // Even taking everything left falls short.
-        if sum.saturating_add(self.suffix[index]) < self.target {
-            return;
-        }
-
-        for i in index..self.candidates.len() {
-            let next = sum.saturating_add(self.candidates[i].effective_value);
-            // Overshoots on its own; later candidates are smaller, so skip, don't break.
-            if next > self.target.saturating_add(self.window) {
-                continue;
-            }
-
-            chosen.push(i);
-            self.run(i + 1, chosen, next);
-            chosen.pop();
-
-            // Nothing wasted cannot be improved on.
-            if self.best.as_ref().is_some_and(|(_, surplus)| *surplus == 0) {
-                return;
-            }
+        } else {
+            self
         }
     }
+
+    /// Nothing wasted cannot be improved on.
+    fn is_perfect(&self) -> bool {
+        match &self.best {
+            Some((_, surplus)) => *surplus == 0,
+            None => false,
+        }
+    }
+}
+
+/// Depth-first search over subsets for one that funds the target with no change
+/// output, burning as little surplus as possible.
+///
+/// `candidates` are in descending effective value, so the bounds bite early, and `suffix[i]` is
+/// the effective value still available from `i` onwards. Two bounds, because one alone is not
+/// enough: abandon a branch that has overshot, *and* one that cannot reach the target even taking
+/// every UTXO left (#918).
+fn bnb_search(
+    candidates: &[BnbCandidate],
+    suffix: &[u64],
+    goal: BnbGoal,
+    index: usize,
+    chosen: &mut Vec<usize>,
+    sum: u64,
+    mut progress: BnbProgress,
+) -> BnbProgress {
+    if progress.budget == 0 {
+        return progress;
+    }
+    progress.budget -= 1;
+
+    if sum >= goal.target {
+        // Adding more to a funded selection only burns more; this branch ends here.
+        return progress.offer(goal, chosen, sum - goal.target);
+    }
+
+    // Even taking everything left falls short.
+    if sum.saturating_add(suffix[index]) < goal.target {
+        return progress;
+    }
+
+    let mut next_index = index;
+    while next_index < candidates.len() && !progress.is_perfect() {
+        let next = sum.saturating_add(candidates[next_index].effective_value);
+        // Overshoots on its own; later candidates are smaller, so skip, don't break.
+        if next <= goal.target.saturating_add(goal.window) {
+            chosen.push(next_index);
+            progress = bnb_search(candidates, suffix, goal, next_index + 1, chosen, next, progress);
+            chosen.pop();
+        }
+        next_index += 1;
+    }
+    progress
 }
 
 /// UTXO selection strategy
@@ -213,245 +242,195 @@ impl CoinSelector {
     where
         I: IntoIterator<Item = &'a Utxo>,
     {
-        // For strategies that need sorting, we must collect
-        // For others, we can work with iterators directly
-        match self.strategy {
-            SelectionStrategy::SmallestFirst
-            | SelectionStrategy::LargestFirst
-            | SelectionStrategy::SmallestFirstTill(_)
-            | SelectionStrategy::BranchAndBound
-            | SelectionStrategy::OptimalConsolidation => {
-                // These strategies need all UTXOs to sort/analyze
-                let mut available: Vec<&'a Utxo> =
-                    utxos.into_iter().filter(|u| u.is_spendable(current_height)).collect();
+        let available =
+            utxos.into_iter().filter(|u| u.is_spendable(current_height)).cloned().collect();
+        self.select_from(available, target_amount, fee_rate, base_size, change_output_size)
+    }
 
+    /// [`Self::select_coins_with_size`] among coins that are all spendable.
+    pub(crate) fn select_from(
+        &self,
+        available: Vec<Utxo>,
+        target_amount: u64,
+        fee_rate: FeeRate,
+        base_size: usize,
+        change_output_size: usize,
+    ) -> Result<SelectionResult, SelectionError> {
+        let sizes = Sizes {
+            fee_rate,
+            base_size,
+            change_output_size,
+        };
+        match self.strategy {
+            SelectionStrategy::All => self.drain(available, sizes),
+            // For Random (currently just uses accumulate as-is)
+            // TODO: Implement proper random selection for privacy
+            SelectionStrategy::Random => self.accumulate(available, target_amount, sizes),
+            strategy => {
                 if available.is_empty() {
                     return Err(SelectionError::NoUtxosAvailable);
                 }
-
-                // Check if we have enough funds
-                let total_available: u64 = available.iter().map(|u| u.value()).sum();
+                let total_available = total_value(&available);
                 if total_available < target_amount {
                     return Err(SelectionError::InsufficientFunds {
                         available: total_available,
                         required: target_amount,
                     });
                 }
-
-                match self.strategy {
-                    SelectionStrategy::SmallestFirst => {
-                        available.sort_by_key(|u| u.value());
-                        self.accumulate_coins_with_size(
-                            available,
-                            target_amount,
-                            fee_rate,
-                            base_size,
-                            change_output_size,
-                        )
-                    }
-                    SelectionStrategy::LargestFirst => {
-                        available.sort_by_key(|u| Reverse(u.value()));
-                        self.accumulate_coins_with_size(
-                            available,
-                            target_amount,
-                            fee_rate,
-                            base_size,
-                            change_output_size,
-                        )
-                    }
-                    SelectionStrategy::SmallestFirstTill(threshold) => {
-                        // Sort by value ascending (smallest first)
-                        available.sort_by_key(|u| u.value());
-
-                        // Take the first 'threshold' smallest, then sort the rest by largest
-                        let threshold = threshold as usize;
-                        if available.len() <= threshold {
-                            // If we have fewer UTXOs than threshold, just use smallest first
-                            self.accumulate_coins_with_size(
-                                available,
-                                target_amount,
-                                fee_rate,
-                                base_size,
-                                change_output_size,
-                            )
-                        } else {
-                            // Split at threshold
-                            let (smallest, rest) = available.split_at(threshold);
-
-                            // Sort the rest by largest first
-                            let mut rest_vec = rest.to_vec();
-                            rest_vec.sort_by_key(|u| Reverse(u.value()));
-
-                            // Chain smallest first, then largest of the rest
-                            let combined = smallest.iter().copied().chain(rest_vec);
-                            self.accumulate_coins_with_size(
-                                combined,
-                                target_amount,
-                                fee_rate,
-                                base_size,
-                                change_output_size,
-                            )
-                        }
-                    }
-                    SelectionStrategy::BranchAndBound => {
-                        // Sort by value descending for better pruning in branch and bound
-                        available.sort_by_key(|u| Reverse(u.value()));
-                        self.branch_and_bound_with_size(
-                            available,
-                            target_amount,
-                            fee_rate,
-                            base_size,
-                            change_output_size,
-                        )
-                    }
-                    SelectionStrategy::OptimalConsolidation => self
-                        .optimal_consolidation_with_size(
-                            &available,
-                            target_amount,
-                            fee_rate,
-                            base_size,
-                            change_output_size,
-                        ),
-                    _ => unreachable!(),
-                }
-            }
-            SelectionStrategy::Random => {
-                // Random can work with iterators directly
-                let filtered = utxos.into_iter().filter(|u| u.is_spendable(current_height));
-
-                // For Random (currently just uses accumulate as-is)
-                // TODO: Implement proper random selection for privacy
-                self.accumulate_coins_with_size(
-                    filtered,
-                    target_amount,
-                    fee_rate,
-                    base_size,
-                    change_output_size,
-                )
-            }
-            SelectionStrategy::All => {
-                let selected: Vec<Utxo> =
-                    utxos.into_iter().filter(|u| u.is_spendable(current_height)).cloned().collect();
-
-                if selected.is_empty() {
-                    return Err(SelectionError::NoUtxosAvailable);
-                }
-
-                let total_value: u64 = selected.iter().map(|u| u.value()).sum();
-                let estimated_size = base_size + selected.len() * TX_INPUT_SIZE;
-                let estimated_fee = fee_rate.calculate_fee(estimated_size);
-
-                // The caller's `target_amount` is ignored: a drain spends everything, there is no
-                // target to satisfy
-                let deliverable = total_value
-                    .checked_sub(estimated_fee)
-                    .filter(|d| *d > self.dust_threshold)
-                    .ok_or(SelectionError::InsufficientFunds {
-                        available: total_value,
-                        required: estimated_fee + self.dust_threshold + 1,
-                    })?;
-
-                Ok(SelectionResult {
-                    selected,
-                    total_value,
-                    target_amount: deliverable,
-                    change_amount: 0,
-                    estimated_size,
-                    estimated_fee,
-                    exact_match: true,
-                })
+                self.select_sorted(strategy, available, target_amount, sizes)
             }
         }
     }
 
-    /// Accumulate UTXOs. `change_output_size` = the change output's bytes within `base_size`
-    /// (`0` if none is budgeted), shaved off to size the no-change fee.
-    fn accumulate_coins_with_size<'a, I>(
+    /// The strategies that look at every coin before picking.
+    fn select_sorted(
         &self,
-        utxos: I,
+        strategy: SelectionStrategy,
+        available: Vec<Utxo>,
         target_amount: u64,
-        fee_rate: FeeRate,
-        base_size: usize,
-        change_output_size: usize,
-    ) -> Result<SelectionResult, SelectionError>
-    where
-        I: IntoIterator<Item = &'a Utxo>,
-    {
+        sizes: Sizes,
+    ) -> Result<SelectionResult, SelectionError> {
+        match strategy {
+            SelectionStrategy::LargestFirst => {
+                self.accumulate(largest_first(available), target_amount, sizes)
+            }
+            SelectionStrategy::SmallestFirstTill(threshold) => {
+                let coins = smallest_then_largest(available, threshold as usize);
+                self.accumulate(coins, target_amount, sizes)
+            }
+            SelectionStrategy::BranchAndBound => {
+                self.branch_and_bound_with_size(largest_first(available), target_amount, sizes)
+            }
+            SelectionStrategy::OptimalConsolidation => {
+                self.optimal_consolidation(smallest_first(available), target_amount, sizes)
+            }
+            SelectionStrategy::SmallestFirst
+            | SelectionStrategy::Random
+            | SelectionStrategy::All => {
+                self.accumulate(smallest_first(available), target_amount, sizes)
+            }
+        }
+    }
+
+    /// Takes every coin. The caller's target is ignored: a drain spends everything, there is no
+    /// target to satisfy.
+    fn drain(&self, selected: Vec<Utxo>, sizes: Sizes) -> Result<SelectionResult, SelectionError> {
+        if selected.is_empty() {
+            return Err(SelectionError::NoUtxosAvailable);
+        }
+        let total_value = total_value(&selected);
+        let estimated_size = sizes.with_inputs(selected.len());
+        let estimated_fee = sizes.fee_rate.calculate_fee(estimated_size);
+        if total_value < estimated_fee || total_value - estimated_fee <= self.dust_threshold {
+            return Err(SelectionError::InsufficientFunds {
+                available: total_value,
+                required: estimated_fee + self.dust_threshold + 1,
+            });
+        }
+        Ok(SelectionResult {
+            selected,
+            total_value,
+            target_amount: total_value - estimated_fee,
+            change_amount: 0,
+            estimated_size,
+            estimated_fee,
+            exact_match: true,
+        })
+    }
+
+    /// Takes coins in order until they fund the target and the fee without a change output.
+    fn accumulate(
+        &self,
+        coins: Vec<Utxo>,
+        target_amount: u64,
+        sizes: Sizes,
+    ) -> Result<SelectionResult, SelectionError> {
         let mut selected = Vec::new();
-        let mut total_value = 0u64;
+        let mut total_value = 0;
         // Reported on shortfall so `available < required`, not the fee-excluded `target_amount`
         // that looked like `available > required` (#911).
         let mut required_no_change = target_amount;
-
-        for utxo in utxos {
-            total_value += utxo.value();
-            selected.push(utxo.clone());
-
-            // `base_size` budgets a change output; a no-change send omits it and pays less.
-            let estimated_size = base_size + (TX_INPUT_SIZE * selected.len());
-            let estimated_fee = fee_rate.calculate_fee(estimated_size);
-            let size_no_change = estimated_size.saturating_sub(change_output_size);
-            let fee_no_change = fee_rate.calculate_fee(size_no_change);
-            required_no_change = target_amount + fee_no_change;
-
-            if total_value < required_no_change {
-                continue;
+        let mut funded = false;
+        for coin in coins {
+            if !funded {
+                total_value += coin.value();
+                selected.push(coin);
+                required_no_change = target_amount + sizes.fee_no_change(selected.len());
+                funded = total_value >= required_no_change;
             }
+        }
+        if !funded {
+            return Err(SelectionError::InsufficientFunds {
+                available: total_value,
+                required: required_no_change,
+            });
+        }
+        Ok(self.with_change(selected, total_value, target_amount, required_no_change, sizes))
+    }
 
-            // Keep change only if one is budgeted and it clears dust (`>`, like the builder).
-            let required_with_change = target_amount + estimated_fee;
-            if change_output_size > 0
-                && total_value >= required_with_change
-                && total_value - required_with_change > self.dust_threshold
-            {
-                return Ok(SelectionResult {
-                    selected,
-                    total_value,
-                    target_amount,
-                    change_amount: total_value - required_with_change,
-                    estimated_size,
-                    estimated_fee,
-                    exact_match: false,
-                });
-            }
+    /// Decides what becomes of the surplus of `selected`, worth `total_value`, over
+    /// `required_no_change`, the target plus the fee without a change output.
+    fn with_change(
+        &self,
+        selected: Vec<Utxo>,
+        total_value: u64,
+        target_amount: u64,
+        required_no_change: u64,
+        sizes: Sizes,
+    ) -> SelectionResult {
+        // `base_size` budgets a change output; a no-change send omits it and pays less.
+        let estimated_size = sizes.with_inputs(selected.len());
+        let estimated_fee = sizes.fee_rate.calculate_fee(estimated_size);
+        let size_no_change = estimated_size.saturating_sub(sizes.change_output_size);
 
-            // No change output budgeted but a real remainder: surface it as change so the builder
-            // adds one or errors, instead of burning a large surplus into the fee.
-            let remainder = total_value - required_no_change;
-            if change_output_size == 0 && remainder > self.dust_threshold {
-                return Ok(SelectionResult {
-                    selected,
-                    total_value,
-                    target_amount,
-                    change_amount: remainder,
-                    estimated_size: size_no_change,
-                    estimated_fee: fee_no_change,
-                    exact_match: false,
-                });
-            }
-
-            // Otherwise the remainder is dust: drop the change output, fold it into the fee (#911).
-            return Ok(SelectionResult {
+        // Keep change only if one is budgeted and it clears dust (`>`, like the builder).
+        let required_with_change = target_amount + estimated_fee;
+        if sizes.change_output_size > 0
+            && total_value >= required_with_change
+            && total_value - required_with_change > self.dust_threshold
+        {
+            return SelectionResult {
                 selected,
                 total_value,
                 target_amount,
-                change_amount: 0,
-                estimated_size: size_no_change,
-                estimated_fee: total_value - target_amount,
-                exact_match: total_value == required_no_change,
-            });
+                change_amount: total_value - required_with_change,
+                estimated_size,
+                estimated_fee,
+                exact_match: false,
+            };
         }
 
-        Err(SelectionError::InsufficientFunds {
-            available: total_value,
-            required: required_no_change,
-        })
+        // No change output budgeted but a real remainder: surface it as change so the builder
+        // adds one or errors, instead of burning a large surplus into the fee.
+        let remainder = total_value - required_no_change;
+        if sizes.change_output_size == 0 && remainder > self.dust_threshold {
+            return SelectionResult {
+                selected,
+                total_value,
+                target_amount,
+                change_amount: remainder,
+                estimated_size: size_no_change,
+                estimated_fee: sizes.fee_rate.calculate_fee(size_no_change),
+                exact_match: false,
+            };
+        }
+
+        // Otherwise the remainder is dust: drop the change output, fold it into the fee (#911).
+        SelectionResult {
+            selected,
+            total_value,
+            target_amount,
+            change_amount: 0,
+            estimated_size: size_no_change,
+            estimated_fee: total_value - target_amount,
+            exact_match: total_value == required_no_change,
+        }
     }
 
     /// Branch and bound coin selection with custom sizes (finds exact match if possible)
     ///
     /// This algorithm:
-    /// - Sorts UTXOs by value descending (largest first)
+    /// - Takes UTXOs by value descending (largest first)
     /// - Recursively explores combinations looking for exact matches
     /// - Prunes branches that exceed the target by too much
     /// - Falls back to simple accumulation if no exact match found
@@ -461,48 +440,33 @@ impl CoinSelector {
     /// - Pros: Faster to find solutions due to aggressive pruning
     /// - Cons: May leave small UTXOs unconsolidated, leading to wallet fragmentation
     /// - Cons: Less likely to find exact matches with larger denominations
-    fn branch_and_bound_with_size<'a, I>(
+    fn branch_and_bound_with_size(
         &self,
-        utxos: I,
+        coins: Vec<Utxo>,
         target_amount: u64,
-        fee_rate: FeeRate,
-        base_size: usize,
-        change_output_size: usize,
-    ) -> Result<SelectionResult, SelectionError>
-    where
-        I: IntoIterator<Item = &'a Utxo>,
-    {
-        let sorted_refs: Vec<&'a Utxo> = utxos.into_iter().collect();
-
+        sizes: Sizes,
+    ) -> Result<SelectionResult, SelectionError> {
         // `base_size` budgets a change output, which a change-free send does not pay for.
-        let base_size_no_change = base_size.saturating_sub(change_output_size);
+        let base_size_no_change = sizes.base_size.saturating_sub(sizes.change_output_size);
 
-        if let Some(selected) =
-            self.branch_and_bound(&sorted_refs, target_amount, fee_rate, base_size_no_change)
-        {
-            let total_value: u64 = selected.iter().map(|u| u.value()).sum();
-            let estimated_size = base_size_no_change + TX_INPUT_SIZE * selected.len();
-
-            return Ok(SelectionResult {
-                selected,
-                total_value,
-                target_amount,
-                // The surplus is smaller than a change output would cost (#911).
-                change_amount: 0,
-                estimated_size,
-                estimated_fee: total_value - target_amount,
-                exact_match: true,
-            });
+        match self.branch_and_bound(&coins, target_amount, sizes.fee_rate, base_size_no_change) {
+            Some(selected) => {
+                let total_value = total_value(&selected);
+                let estimated_size = base_size_no_change + TX_INPUT_SIZE * selected.len();
+                Ok(SelectionResult {
+                    selected,
+                    total_value,
+                    target_amount,
+                    // The surplus is smaller than a change output would cost (#911).
+                    change_amount: 0,
+                    estimated_size,
+                    estimated_fee: total_value - target_amount,
+                    exact_match: true,
+                })
+            }
+            // Nothing change-free found: accumulate.
+            None => self.accumulate(coins, target_amount, sizes),
         }
-
-        // Nothing change-free found: accumulate.
-        self.accumulate_coins_with_size(
-            sorted_refs,
-            target_amount,
-            fee_rate,
-            base_size,
-            change_output_size,
-        )
     }
 
     /// Choose UTXOs that fund `target_amount` with **no change output**.
@@ -514,60 +478,36 @@ impl CoinSelector {
     /// `None` when nothing lands close enough, or the node budget runs out.
     fn branch_and_bound(
         &self,
-        utxos: &[&Utxo],
+        coins: &[Utxo],
         target_amount: u64,
         fee_rate: FeeRate,
         base_size_no_change: usize,
     ) -> Option<Vec<Utxo>> {
-        // Effective values — value net of the fee to spend it — make the acceptance
-        // test independent of how many inputs are chosen. Sizing the fee from a
-        // guessed input count is what produced the old off-by-one.
-        let input_fee = fee_rate.calculate_fee(TX_INPUT_SIZE);
-        let mut candidates: Vec<BnbCandidate> = utxos
-            .iter()
-            .enumerate()
-            .filter_map(|(index, utxo)| {
-                // Worth no more than its own input costs: never helps.
-                utxo.value().checked_sub(input_fee).filter(|ev| *ev > 0).map(|effective_value| {
-                    BnbCandidate {
-                        index,
-                        effective_value,
-                    }
-                })
-            })
-            .collect();
-        candidates.sort_by_key(|c| Reverse(c.effective_value));
-
-        // What the effective values must cover.
-        let target = target_amount.saturating_add(fee_rate.calculate_fee(base_size_no_change));
-        let window = self.cost_of_change(fee_rate);
-
-        // Lets the search abandon a branch that can no longer reach the target.
-        let mut suffix = vec![0u64; candidates.len() + 1];
-        for i in (0..candidates.len()).rev() {
-            suffix[i] = suffix[i + 1].saturating_add(candidates[i].effective_value);
-        }
-
-        let mut search = BnbSearch {
-            candidates: &candidates,
-            suffix: &suffix,
-            target,
-            window,
+        let candidates = bnb_candidates(coins, fee_rate.calculate_fee(TX_INPUT_SIZE));
+        let goal = BnbGoal {
+            // What the effective values must cover.
+            target: target_amount.saturating_add(fee_rate.calculate_fee(base_size_no_change)),
+            window: self.cost_of_change(fee_rate),
+        };
+        let progress = BnbProgress {
             budget: BNB_NODE_BUDGET,
             best: None,
         };
-        search.run(0, &mut Vec::new(), 0);
-
-        let (chosen, _) = search.best?;
-        let selected: Vec<Utxo> =
-            chosen.iter().map(|&c| utxos[candidates[c].index].clone()).collect();
+        let suffix = suffix_sums(&candidates);
+        let progress = bnb_search(&candidates, &suffix, goal, 0, &mut Vec::new(), 0, progress);
+        let (chosen, _) = progress.best?;
+        let selected = coins_at(coins, &candidates, &chosen);
 
         // Effective values round each input's fee up on its own; the real transaction
         // rounds once over its whole size. Re-check against the real fee.
-        let total_value: u64 = selected.iter().map(|u| u.value()).sum();
+        let total_value = total_value(&selected);
         let size = base_size_no_change + TX_INPUT_SIZE * selected.len();
         let required = target_amount.saturating_add(fee_rate.calculate_fee(size));
-        (total_value >= required && total_value - required <= window).then_some(selected)
+        if total_value >= required && total_value - required <= goal.window {
+            Some(selected)
+        } else {
+            None
+        }
     }
 
     /// What a change output costs: creating it now plus spending it later. A surplus
@@ -578,7 +518,12 @@ impl CoinSelector {
     fn cost_of_change(&self, fee_rate: FeeRate) -> u64 {
         let create = fee_rate.calculate_fee(CHANGE_OUTPUT_SIZE);
         let spend_later = fee_rate.calculate_fee(TX_INPUT_SIZE);
-        create.saturating_add(spend_later).max(self.dust_threshold)
+        let cost = create.saturating_add(spend_later);
+        if cost < self.dust_threshold {
+            self.dust_threshold
+        } else {
+            cost
+        }
     }
 
     /// Optimal consolidation strategy with custom sizes
@@ -587,7 +532,7 @@ impl CoinSelector {
     /// 2. Create minimal change while using smaller UTXOs
     ///
     /// This algorithm:
-    /// - Sorts UTXOs by value ascending (smallest first)
+    /// - Takes UTXOs by value ascending (smallest first)
     /// - Prioritizes exact matches using smaller denominations
     /// - Falls back to minimal change if no exact match exists
     /// - Helps reduce UTXO set size over time
@@ -604,166 +549,246 @@ impl CoinSelector {
     /// - During low-fee periods when consolidation is cheaper
     /// - For wallets that receive many small payments
     /// - When exact change is preferred to minimize privacy leaks
-    fn optimal_consolidation_with_size<'a>(
+    fn optimal_consolidation(
         &self,
-        utxos: &[&'a Utxo],
+        coins: Vec<Utxo>,
         target_amount: u64,
-        fee_rate: FeeRate,
-        base_size: usize,
-        change_output_size: usize,
+        sizes: Sizes,
     ) -> Result<SelectionResult, SelectionError> {
-        // First, try to find an exact match using smaller UTXOs
-        // Sort by value ascending to prioritize using smaller UTXOs
-        let mut sorted_asc: Vec<&'a Utxo> = utxos.to_vec();
-        sorted_asc.sort_by_key(|u| u.value());
-
-        // Try combinations of up to 10 UTXOs for exact match
-
-        // Try to find exact match with smaller UTXOs first
-        for max_inputs in 1..=10.min(sorted_asc.len()) {
-            if let Some(combination) = self.find_exact_combination(
-                &sorted_asc, // Check all UTXOs
-                target_amount,
-                fee_rate,
-                base_size,
-                max_inputs,
-            ) {
-                let estimated_size = base_size + (TX_INPUT_SIZE * combination.len());
-                let estimated_fee = fee_rate.calculate_fee(estimated_size);
-
-                return Ok(SelectionResult {
-                    selected: combination.clone(),
-                    total_value: combination.iter().map(|u| u.value()).sum(),
-                    target_amount,
-                    change_amount: 0,
-                    estimated_size,
-                    estimated_fee,
-                    exact_match: true,
-                });
-            }
+        if let Some(selected) = find_exact_combination(&coins, target_amount, sizes) {
+            let total_value = total_value(&selected);
+            return Ok(sizes.selection(selected, total_value, target_amount, 0, true));
         }
-
         // Minimize change while consolidating small UTXOs. `base_size` already budgets the
         // change output.
-        let mut best_selection: Option<Vec<Utxo>> = None;
-        let mut best_change = u64::MAX;
-
-        for i in 1..=sorted_asc.len().min(10) {
-            let mut current = Vec::new();
-            let mut current_total = 0u64;
-
-            for utxo in &sorted_asc[..i] {
-                current.push((*utxo).clone());
-                current_total += utxo.value();
+        match self.least_change(&coins, target_amount, sizes) {
+            Some((count, change)) => {
+                let selected = first_coins(&coins, count);
+                let total_value = total_value(&selected);
+                Ok(sizes.selection(selected, total_value, target_amount, change, false))
             }
+            // Fall back to accumulate; `base_size` already budgets the change output.
+            None => self.accumulate(coins, target_amount, sizes),
+        }
+    }
 
-            let estimated_size = base_size + (TX_INPUT_SIZE * current.len());
-            let estimated_fee = fee_rate.calculate_fee(estimated_size);
-            let required = target_amount + estimated_fee;
-
-            if current_total >= required {
-                let change = current_total - required;
+    /// How many of the first ten coins to take for the least change above dust, and that change.
+    fn least_change(
+        &self,
+        coins: &[Utxo],
+        target_amount: u64,
+        sizes: Sizes,
+    ) -> Option<(usize, u64)> {
+        let mut best = None;
+        let mut best_change = u64::MAX;
+        let mut total = 0;
+        let mut count = 0;
+        while count < coins.len() && count < MAX_COMBINED_INPUTS {
+            total += coins[count].value();
+            count += 1;
+            let required = target_amount + sizes.fee_rate.calculate_fee(sizes.with_inputs(count));
+            if total >= required {
+                let change = total - required;
                 if change < best_change && change > self.dust_threshold {
-                    best_selection = Some(current);
+                    best = Some((count, change));
                     best_change = change;
                 }
             }
         }
+        best
+    }
+}
 
-        if let Some(selected) = best_selection {
-            let estimated_size = base_size + (TX_INPUT_SIZE * selected.len());
-            let estimated_fee = fee_rate.calculate_fee(estimated_size);
-            let total_value: u64 = selected.iter().map(|u| u.value()).sum();
+/// The most inputs an optimal consolidation combines.
+const MAX_COMBINED_INPUTS: usize = 10;
 
-            return Ok(SelectionResult {
-                selected,
-                total_value,
-                target_amount,
-                change_amount: best_change,
-                estimated_size,
-                estimated_fee,
-                exact_match: false,
+/// What a transaction costs apart from its inputs. `base_size` includes the change output, whose
+/// size is `change_output_size` (`0` if none is budgeted).
+#[derive(Clone, Copy)]
+struct Sizes {
+    fee_rate: FeeRate,
+    base_size: usize,
+    change_output_size: usize,
+}
+
+impl Sizes {
+    fn with_inputs(&self, count: usize) -> usize {
+        self.base_size + TX_INPUT_SIZE * count
+    }
+
+    /// The fee of `count` inputs without a change output.
+    fn fee_no_change(&self, count: usize) -> u64 {
+        let size = self.with_inputs(count).saturating_sub(self.change_output_size);
+        self.fee_rate.calculate_fee(size)
+    }
+
+    /// The result for `selected`, whose fee covers a change output.
+    fn selection(
+        &self,
+        selected: Vec<Utxo>,
+        total_value: u64,
+        target_amount: u64,
+        change_amount: u64,
+        exact_match: bool,
+    ) -> SelectionResult {
+        let estimated_size = self.with_inputs(selected.len());
+        let estimated_fee = self.fee_rate.calculate_fee(estimated_size);
+        SelectionResult {
+            selected,
+            total_value,
+            target_amount,
+            change_amount,
+            estimated_size,
+            estimated_fee,
+            exact_match,
+        }
+    }
+}
+
+pub(super) fn total_value(coins: &[Utxo]) -> u64 {
+    let mut total = 0;
+    for coin in coins {
+        total += coin.value();
+    }
+    total
+}
+
+fn first_coins(coins: &[Utxo], count: usize) -> Vec<Utxo> {
+    let mut first = Vec::new();
+    let mut index = 0;
+    while index < count {
+        first.push(coins[index].clone());
+        index += 1;
+    }
+    first
+}
+
+fn smallest_first(mut coins: Vec<Utxo>) -> Vec<Utxo> {
+    coins.sort_by_key(Utxo::value);
+    coins
+}
+
+fn largest_first(mut coins: Vec<Utxo>) -> Vec<Utxo> {
+    coins.sort_by_key(|coin| Reverse(coin.value()));
+    coins
+}
+
+/// The `count` smallest coins, smallest first, then the rest, largest first.
+fn smallest_then_largest(coins: Vec<Utxo>, count: usize) -> Vec<Utxo> {
+    let mut first = smallest_first(coins);
+    if first.len() <= count {
+        return first;
+    }
+    let rest = first.split_off(count);
+    first.extend(largest_first(rest));
+    first
+}
+
+/// The coins worth more than `input_fee`, what spending one costs, by effective value. Effective
+/// values — value net of the fee to spend it — make the acceptance test independent of how many
+/// inputs are chosen. Sizing the fee from a guessed input count is what produced the old
+/// off-by-one.
+fn bnb_candidates(coins: &[Utxo], input_fee: u64) -> Vec<BnbCandidate> {
+    let mut candidates = Vec::new();
+    let mut index = 0;
+    while index < coins.len() {
+        let value = coins[index].value();
+        if value > input_fee {
+            candidates.push(BnbCandidate {
+                index,
+                effective_value: value - input_fee,
             });
         }
-
-        // Fall back to accumulate; `base_size` already budgets the change output.
-        self.accumulate_coins_with_size(
-            sorted_asc,
-            target_amount,
-            fee_rate,
-            base_size,
-            change_output_size,
-        )
+        index += 1;
     }
+    most_effective_first(candidates)
+}
 
-    /// Find exact combination of UTXOs
-    fn find_exact_combination(
-        &self,
-        utxos: &[&Utxo],
-        target: u64,
-        fee_rate: FeeRate,
-        base_size: usize,
-        max_inputs: usize,
-    ) -> Option<Vec<Utxo>> {
-        // Simple subset sum solver for exact matches
-        // This is a simplified version - could be optimized with dynamic programming
+fn most_effective_first(mut candidates: Vec<BnbCandidate>) -> Vec<BnbCandidate> {
+    candidates.sort_by_key(|c| Reverse(c.effective_value));
+    candidates
+}
 
-        for num_inputs in 1..=max_inputs.min(utxos.len()) {
-            let estimated_size = base_size + (TX_INPUT_SIZE * num_inputs);
-            let estimated_fee = fee_rate.calculate_fee(estimated_size);
-            let required = target + estimated_fee;
-
-            // Try combinations of this size
-            if let Some(combo) =
-                Self::find_combination_recursive(utxos, required, num_inputs, 0, Vec::new(), 0)
-            {
-                return Some(combo);
-            }
-        }
-
-        None
+/// `suffix[i]` is what the candidates from `i` onwards add up to.
+fn suffix_sums(candidates: &[BnbCandidate]) -> Vec<u64> {
+    let mut suffix: Vec<u64> = vec![0; candidates.len() + 1];
+    let mut index = candidates.len();
+    while index > 0 {
+        index -= 1;
+        suffix[index] = suffix[index + 1].saturating_add(candidates[index].effective_value);
     }
+    suffix
+}
 
-    /// Recursive helper to find exact combination
-    fn find_combination_recursive(
-        utxos: &[&Utxo],
-        target: u64,
-        remaining_picks: usize,
-        start_index: usize,
-        current: Vec<Utxo>,
-        current_sum: u64,
-    ) -> Option<Vec<Utxo>> {
-        if remaining_picks == 0 {
-            return if current_sum == target {
-                Some(current)
-            } else {
-                None
-            };
-        }
-
-        if start_index >= utxos.len() || current_sum > target {
-            return None;
-        }
-
-        for i in start_index..=utxos.len().saturating_sub(remaining_picks) {
-            let mut new_current = current.clone();
-            new_current.push(utxos[i].clone());
-            let new_sum = current_sum + utxos[i].value();
-
-            if let Some(result) = Self::find_combination_recursive(
-                utxos,
-                target,
-                remaining_picks - 1,
-                i + 1,
-                new_current,
-                new_sum,
-            ) {
-                return Some(result);
-            }
-        }
-
-        None
+fn coins_at(coins: &[Utxo], candidates: &[BnbCandidate], chosen: &[usize]) -> Vec<Utxo> {
+    let mut selected = Vec::new();
+    for index in chosen {
+        selected.push(coins[candidates[*index].index].clone());
     }
+    selected
+}
+
+/// Up to ten coins that add up to exactly the target plus their fee, as few as possible.
+///
+/// Simple subset sum solver for exact matches
+/// This is a simplified version - could be optimized with dynamic programming
+fn find_exact_combination(coins: &[Utxo], target: u64, sizes: Sizes) -> Option<Vec<Utxo>> {
+    let mut found = None;
+    let mut count = 1;
+    while count <= coins.len() && count <= MAX_COMBINED_INPUTS && found.is_none() {
+        let required = target + sizes.fee_rate.calculate_fee(sizes.with_inputs(count));
+        let mut chosen = Vec::new();
+        if find_combination(coins, required, count, 0, &mut chosen, 0) {
+            found = Some(coins_with(coins, &chosen));
+        }
+        count += 1;
+    }
+    found
+}
+
+fn coins_with(coins: &[Utxo], chosen: &[usize]) -> Vec<Utxo> {
+    let mut selected = Vec::new();
+    for index in chosen {
+        selected.push(coins[*index].clone());
+    }
+    selected
+}
+
+/// Adds to `chosen` the first `remaining` coins from `start` that bring `sum` to exactly
+/// `target`. Returns whether there are any; `chosen` is unchanged otherwise.
+fn find_combination(
+    coins: &[Utxo],
+    target: u64,
+    remaining: usize,
+    start: usize,
+    chosen: &mut Vec<usize>,
+    sum: u64,
+) -> bool {
+    if remaining == 0 {
+        return sum == target;
+    }
+    if start >= coins.len() || sum > target {
+        return false;
+    }
+    let last = coins.len().saturating_sub(remaining);
+    let mut found = false;
+    let mut index = start;
+    while index <= last && !found {
+        chosen.push(index);
+        found = find_combination(
+            coins,
+            target,
+            remaining - 1,
+            index + 1,
+            chosen,
+            sum + coins[index].value(),
+        );
+        if !found {
+            chosen.pop();
+        }
+        index += 1;
+    }
+    found
 }
 
 /// Errors that can occur during coin selection
@@ -1206,16 +1231,16 @@ mod tests {
 
     /// Run the search over a full budget and report the nodes it visited.
     fn run_bnb(candidates: &[BnbCandidate], suffix: &[u64], target: u64) -> u32 {
-        let mut search = BnbSearch {
-            candidates,
-            suffix,
+        let goal = BnbGoal {
             target,
             window: 546,
+        };
+        let progress = BnbProgress {
             budget: BNB_NODE_BUDGET,
             best: None,
         };
-        search.run(0, &mut Vec::new(), 0);
-        BNB_NODE_BUDGET - search.budget
+        let progress = bnb_search(candidates, suffix, goal, 0, &mut Vec::new(), 0, progress);
+        BNB_NODE_BUDGET - progress.budget
     }
 
     /// The mirror of the near-total case: a low target leaves a huge feasible space

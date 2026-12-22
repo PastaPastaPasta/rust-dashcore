@@ -6,26 +6,23 @@
 use crate::managed_account::reservation::{ReservationSet, ReservationToken};
 use crate::managed_account::ManagedCoreFundsAccount;
 use crate::signer::SignerMethod;
-use crate::wallet::managed_wallet_info::coin_selection::{
-    CoinSelector, SelectionStrategy, CHANGE_OUTPUT_SIZE, TX_INPUT_SIZE, TX_OUTPUT_SIZE,
+use crate::wallet::managed_wallet_info::build_request::{
+    fee_paid, funding_from, outpoints_of, owned_among, waiting_value, BuildRequest, Wanted,
 };
+use crate::wallet::managed_wallet_info::coin_selection::SelectionStrategy;
 use crate::wallet::managed_wallet_info::fee::FeeRate;
 use crate::{Account, DerivationPath, Signer, Utxo, Wallet};
 use core::fmt;
 use dashcore::blockdata::opcodes;
-use dashcore::blockdata::script::{Builder, PushBytes, ScriptBuf};
+use dashcore::blockdata::script::{Builder, PushBytes};
 use dashcore::blockdata::transaction::special_transaction::TransactionPayload;
 use dashcore::blockdata::transaction::{OutPoint, Transaction};
 use dashcore::ecdsa::{EcdsaPublicKey, EcdsaSignature};
 use dashcore::sighash::{EcdsaSighashType, LegacySighash, SighashCache};
 use dashcore::Address;
-use dashcore::{Network, TxIn, TxOut};
-use std::cmp::Ordering;
+use dashcore::TxOut;
 use std::collections::HashSet;
 
-/// A transaction with more inputs would exceed the relay standard-size cap (~100 KB at ~148
-/// bytes/signed input) and be rejected by the network
-const MAX_STANDARD_TX_INPUTS: usize = 500;
 /// Most inputs Dash Core relays in an asset lock (`MAX_STANDARD_ASSET_LOCK_INPUTS`).
 pub const MAX_STANDARD_ASSET_LOCK_INPUTS: usize = 100;
 /// Largest asset lock in bytes that Dash Core relays.
@@ -34,40 +31,6 @@ pub const MAX_STANDARD_ASSET_LOCK_SIZE: usize = 20_480;
 /// Public so callers can reject an over-long payload before handing over a builder
 /// `add_op_return` would consume.
 pub const MAX_STANDARD_OP_RETURN_BYTES: usize = 80;
-/// Most OP_RETURN outputs Dash Core relays in one transaction (`multi-op-return`).
-const MAX_STANDARD_OP_RETURN_OUTPUTS: usize = 1;
-
-/// Calculate varint size for a given number
-fn varint_size(n: usize) -> usize {
-    match n {
-        0..=0xFC => 1,
-        0xFD..=0xFFFF => 3,
-        0x10000..=0xFFFFFFFF => 5,
-        _ => 9,
-    }
-}
-
-fn serialized_output_size(output: &TxOut) -> usize {
-    serialized_script_output_size(&output.script_pubkey)
-}
-
-fn serialized_script_output_size(script_pubkey: &ScriptBuf) -> usize {
-    let script_len = script_pubkey.as_bytes().len();
-    8 + varint_size(script_len) + script_len
-}
-
-fn addresses_share_network(left: &Address, right: &Address) -> bool {
-    // Checked addresses retain their encoded network prefix, not a unique Network value:
-    // legacy testnet/devnet/regtest addresses intentionally share one prefix. Treat two
-    // addresses as compatible when at least one supported network accepts both encodings.
-    [Network::Mainnet, Network::Testnet, Network::Devnet, Network::Regtest].into_iter().any(
-        |network| {
-            left.as_unchecked().is_valid_for_network(network)
-                && right.as_unchecked().is_valid_for_network(network)
-        },
-    )
-}
-
 /// A payload-finalization hook set via [`TransactionBuilder::set_payload_finalizer`]: it
 /// receives the assembled unsigned transaction and returns the finalized special payload.
 /// Boxed so it can live on the builder like the other `set_*` state; captures must be owned
@@ -81,17 +44,7 @@ pub type PayloadFinalizer =
 /// to ensure deterministic ordering and improve privacy by preventing information leakage
 /// through predictable input/output ordering patterns.
 pub struct TransactionBuilder {
-    inputs: Vec<Utxo>,
-    change_addr: Option<Address>,
-    outputs: Vec<TxOut>,
-    fee_rate: FeeRate,
-    current_height: u32,
-    selection_strategy: SelectionStrategy,
-    require_final_inputs: bool,
-    preserve_output_order: bool,
-    change_to_first_input: bool,
-    /// Special transaction payload for Dash-specific transactions
-    special_payload: Option<TransactionPayload>,
+    request: BuildRequest,
     /// Finalizes `special_payload` after input selection, for payloads that
     /// commit to the chosen inputs. See [`Self::set_payload_finalizer`].
     payload_finalizer: Option<PayloadFinalizer>,
@@ -100,11 +53,6 @@ pub struct TransactionBuilder {
     /// account that holds the UTXO, so each account reserves its own share of
     /// the chosen inputs — all under the one token this build is stamped with.
     funding: Vec<(ReservationSet, HashSet<OutPoint>)>,
-    /// Outpoints a funding account holds locked, such as masternode
-    /// collateral, captured by `add_funding`. Coin selection never sees them,
-    /// whether the account offered them or `add_inputs` seeded them, before
-    /// the funding call or after it: see `prepare`.
-    locked: HashSet<OutPoint>,
 }
 
 impl Default for TransactionBuilder {
@@ -117,19 +65,9 @@ impl TransactionBuilder {
     /// Create a new transaction builder
     pub fn new() -> Self {
         Self {
-            inputs: Vec::new(),
-            change_addr: None,
-            outputs: Vec::new(),
-            fee_rate: FeeRate::normal(),
-            current_height: 0,
-            selection_strategy: SelectionStrategy::BranchAndBound,
-            require_final_inputs: false,
-            preserve_output_order: false,
-            change_to_first_input: false,
-            special_payload: None,
+            request: BuildRequest::new(),
             payload_finalizer: None,
             funding: Vec::new(),
-            locked: HashSet::new(),
         }
     }
 
@@ -140,17 +78,17 @@ impl TransactionBuilder {
     /// credits) must never spend other mempool outputs, including our
     /// own trusted change.
     pub fn require_final_inputs(mut self) -> Self {
-        self.require_final_inputs = true;
+        self.request.require_final_inputs = true;
         self
     }
 
     pub fn set_current_height(mut self, current_height: u32) -> Self {
-        self.current_height = current_height;
+        self.request.current_height = current_height;
         self
     }
 
     pub fn set_selection_strategy(mut self, strategy: SelectionStrategy) -> Self {
-        self.selection_strategy = strategy;
+        self.request.selection_strategy = strategy;
         self
     }
 
@@ -174,7 +112,7 @@ impl TransactionBuilder {
     /// A change address already set by [`set_change_address`](Self::set_change_address)
     /// wins: the funding account is only asked for one when the builder has none.
     pub fn add_funding(self, funds_acc: &mut ManagedCoreFundsAccount, acc: &Account) -> Self {
-        self.fund_from(funds_acc, acc, |_| true)
+        self.fund_from(funds_acc, acc, &Wanted::All)
     }
 
     /// Take on the account's reservation bookkeeping and change address without
@@ -198,7 +136,7 @@ impl TransactionBuilder {
         funds_acc: &mut ManagedCoreFundsAccount,
         acc: &Account,
     ) -> Self {
-        self.fund_from(funds_acc, acc, |_| false)
+        self.fund_from(funds_acc, acc, &Wanted::None)
     }
 
     /// Like [`Self::add_funding`], but offer only `outpoints` as candidates, read from the
@@ -227,60 +165,29 @@ impl TransactionBuilder {
             }
             wanted.insert(outpoint);
         }
-        Ok(self.fund_from(funds_acc, acc, |outpoint| wanted.contains(outpoint)))
+        Ok(self.fund_from(funds_acc, acc, &Wanted::Only(wanted)))
     }
 
     fn fund_from(
         mut self,
         funds_acc: &mut ManagedCoreFundsAccount,
         acc: &Account,
-        offers: impl Fn(&OutPoint) -> bool,
+        wanted: &Wanted,
     ) -> Self {
-        let reserved = funds_acc.reservations().reserved(self.current_height);
-        // An outpoint the builder already holds — seeded by `add_inputs`, or
-        // offered by an earlier `add_funding` of an overlapping account — must
-        // not become a second candidate for the SAME outpoint. Coin selection
-        // does not deduplicate (and `SelectionStrategy::All` takes every
-        // candidate), so a duplicate would be spent twice in one transaction and
-        // Core rejects duplicate prevouts. This is additive funding's hazard
-        // specifically: the `set_funding` it replaced overwrote `inputs`, so a
-        // pre-seeded outpoint was silently dropped instead of duplicated.
-        let present: HashSet<OutPoint> = self.inputs.iter().map(|utxo| utxo.outpoint).collect();
-        let mut candidates: Vec<Utxo> = Vec::new();
-        // Every unreserved UTXO this account owns that ends up in the candidate
-        // pool — including one pre-seeded by `add_inputs` — so that if selection
-        // picks it, THIS account reserves it. Recording only the UTXOs added
-        // here would leave a pre-seeded input unreserved and free for a
-        // concurrent build to select.
-        let mut owned: HashSet<OutPoint> = HashSet::new();
-        for utxo in funds_acc.utxos.values() {
-            // `prepare` drops every outpoint recorded here, so a locked coin
-            // is not spent through a copy seeded by `add_inputs` either: such
-            // a copy carries whatever lock flag it was cloned with.
-            if utxo.is_locked {
-                self.locked.insert(utxo.outpoint);
-            }
-            if reserved.contains(&utxo.outpoint) {
-                continue;
-            }
-            owned.insert(utxo.outpoint);
-            if present.contains(&utxo.outpoint) {
-                continue;
-            }
-            if offers(&utxo.outpoint) {
-                candidates.push(utxo.clone());
-            }
-        }
-        self.funding.push((funds_acc.reservations().clone(), owned));
-        self.inputs.extend(candidates);
-        if self.change_addr.is_none() {
-            self.change_addr = funds_acc.next_change_address(Some(&acc.account_xpub)).ok();
+        let reserved = funds_acc.reservations().reserved(self.request.current_height);
+        let present = outpoints_of(&self.request.inputs);
+        let funding = funding_from(&funds_acc.utxos, &reserved, &present, wanted);
+        self.funding.push((funds_acc.reservations().clone(), funding.owned));
+        self.request.locked.extend(funding.locked);
+        self.request.inputs.extend(funding.candidates);
+        if self.request.change_addr.is_none() {
+            self.request.change_addr = funds_acc.next_change_address(Some(&acc.account_xpub)).ok();
         }
         self
     }
 
     pub fn set_change_address(mut self, change_addr: Address) -> Self {
-        self.change_addr = Some(change_addr);
+        self.request.change_addr = Some(change_addr);
         self
     }
 
@@ -290,7 +197,7 @@ impl TransactionBuilder {
     /// locked is dropped just before coin selection, whether it was added
     /// before the funding call or after it.
     pub fn add_inputs(mut self, inputs: impl IntoIterator<Item = Utxo>) -> Self {
-        self.inputs.extend(inputs);
+        self.request.inputs.extend(inputs);
         self
     }
 
@@ -303,7 +210,7 @@ impl TransactionBuilder {
     /// Call [`Self::preserve_output_order`] to keep insertion order instead.
     pub fn add_output(mut self, address: &Address, amount: u64) -> Self {
         let script_pubkey = address.script_pubkey();
-        self.outputs.push(TxOut {
+        self.request.outputs.push(TxOut {
             value: amount,
             script_pubkey,
         });
@@ -326,7 +233,7 @@ impl TransactionBuilder {
                 len: data.len(),
                 max: MAX_STANDARD_OP_RETURN_BYTES,
             })?;
-        self.outputs.push(TxOut {
+        self.request.outputs.push(TxOut {
             value: 0,
             script_pubkey: Builder::new()
                 .push_opcode(opcodes::all::OP_RETURN)
@@ -338,23 +245,23 @@ impl TransactionBuilder {
 
     /// Preserve outputs in insertion order instead of applying BIP-69 sorting.
     pub fn preserve_output_order(mut self) -> Self {
-        self.preserve_output_order = true;
+        self.request.preserve_output_order = true;
         self
     }
 
     /// Route change to the address of the first selected input (post-sort).
     pub fn change_to_first_input(mut self) -> Self {
-        self.change_to_first_input = true;
+        self.request.change_to_first_input = true;
         self
     }
 
     pub fn set_fee_rate(mut self, fee_rate: FeeRate) -> Self {
-        self.fee_rate = fee_rate;
+        self.request.fee_rate = fee_rate;
         self
     }
 
     pub fn set_special_payload(mut self, payload: TransactionPayload) -> Self {
-        self.special_payload = Some(payload);
+        self.request.special_payload = Some(payload);
         self
     }
 
@@ -394,105 +301,6 @@ impl TransactionBuilder {
         self
     }
 
-    /// Effective `tx.output` count: for AssetLock the only on-chain output is
-    /// the OP_RETURN burn (credit outputs live in the payload), otherwise it's
-    /// the user-provided outputs.
-    fn effective_outputs_count(&self) -> usize {
-        match &self.special_payload {
-            Some(TransactionPayload::AssetLockPayloadType(_)) => 1,
-            _ => self.outputs.len(),
-        }
-    }
-
-    fn should_estimate_change_output(&self) -> bool {
-        self.change_addr.is_some() || self.change_to_first_input
-    }
-
-    /// Dust threshold for an output of `output_size` serialized bytes, mirroring Dash Core's
-    /// `GetDustThreshold`: the output is dust when spending it would cost more than a third of
-    /// its value at the dust relay fee, i.e. `3 * (output_size + 148)` duffs for the 148-byte
-    /// P2PKH input that would spend it.
-    ///
-    /// The flat 546 this replaces is exactly this formula for a 34-byte P2PKH output, so nothing
-    /// moves for the ordinary path. It matters for `change_to_first_input`, where change is
-    /// routed to whatever script VIN0 uses, such as a 32-byte P2SH output with a 540-duff
-    /// threshold.
-    fn dust_threshold(output_size: usize) -> u64 {
-        3 * (output_size as u64 + 148)
-    }
-
-    fn estimated_change_output_size(&self) -> usize {
-        if self.change_to_first_input {
-            // Coin selection may choose any spendable input, then BIP-69 determines VIN0.
-            // Reserve the largest eligible routing script so every possible winner is covered.
-            self.inputs
-                .iter()
-                .filter(|utxo| utxo.is_spendable(self.current_height))
-                .map(|utxo| serialized_script_output_size(&utxo.address.script_pubkey()))
-                .max()
-                .unwrap_or(CHANGE_OUTPUT_SIZE)
-        } else {
-            self.change_addr
-                .as_ref()
-                .map(|address| serialized_script_output_size(&address.script_pubkey()))
-                .unwrap_or(0)
-        }
-    }
-
-    fn effective_outputs_size(&self) -> usize {
-        match &self.special_payload {
-            // The asset-lock burn output is sized at the flat TX_OUTPUT_SIZE rather than its
-            // real ~11 serialized bytes. The real size is smaller, so this over-estimates and
-            // over-pays slightly — deliberately kept identical to the pre-OP_RETURN behaviour
-            // so identity funding fees do not move as a side effect of Maya support.
-            Some(TransactionPayload::AssetLockPayloadType(_)) => TX_OUTPUT_SIZE,
-            _ => self.outputs.iter().map(serialized_output_size).sum(),
-        }
-    }
-
-    /// Calculate the base transaction size excluding inputs
-    /// Based on dashsync/DashSync/shared/Models/Transactions/Base/DSTransaction.m
-    fn calculate_base_size(&self) -> usize {
-        // Base: version (2) + type (2) + locktime (4) = 8 bytes
-        let mut size = 8;
-
-        // Add varint for input count (will be added later, typically 1 byte)
-        size += 1;
-
-        let outputs_count = self.effective_outputs_count();
-
-        // Add varint for output count
-        size += varint_size(
-            outputs_count
-                + if self.should_estimate_change_output() {
-                    1
-                } else {
-                    0
-                },
-        );
-
-        // Add serialized output sizes. A P2PKH output still measures TX_OUTPUT_SIZE;
-        // non-standard outputs such as OP_RETURN are sized from their real script.
-        size += self.effective_outputs_size();
-
-        // Add change using the actual configured script size, or the largest eligible input
-        // script when change will be routed to VIN0.
-        if self.should_estimate_change_output() {
-            size += self.estimated_change_output_size();
-        }
-
-        // Add special payload size if present. The fee is fixed here from the placeholder's
-        // signed-size bound, which a `set_payload_finalizer` payload may not exceed.
-        if let Some(ref payload) = self.special_payload {
-            let payload_size = payload.max_signed_size();
-
-            // Add varint for payload length
-            size += varint_size(payload_size) + payload_size;
-        }
-
-        size
-    }
-
     /// Select inputs, build the unsigned transaction, and reserve the chosen
     /// inputs. The optional [`ReservationToken`] is `Some` exactly when a
     /// reservation set was attached (via [`add_funding`]) and identifies the
@@ -505,11 +313,10 @@ impl TransactionBuilder {
     fn assemble_unsigned(
         self,
     ) -> Result<(Transaction, Vec<Utxo>, Option<ReservationToken>), BuilderError> {
-        let trial = self.require_final_inputs.then(|| self.with_waiting_coins());
-        let funding = self.funding.clone();
-        let current_height = self.current_height;
+        let trial = self.request.require_final_inputs.then(|| self.request.with_waiting_coins());
+        let current_height = self.request.current_height;
 
-        let (transaction, selected_inputs) = match self.prepare() {
+        let (transaction, selected_inputs) = match Self::prepare(self.request, &self.funding) {
             Ok(prepared) => prepared,
             // Waiting coins can only make up for a funding failure.
             Err(
@@ -524,15 +331,11 @@ impl TransactionBuilder {
                     ..
                 }),
             ) => {
-                if let Some(Ok((_, inputs))) = trial.map(Self::prepare) {
-                    let waiting = inputs
-                        .iter()
-                        .filter(|utxo| !(utxo.is_confirmed || utxo.is_instantlocked))
-                        .map(Utxo::value)
-                        .sum();
-
+                if let Some(Ok((_, inputs))) =
+                    trial.map(|request| Self::prepare(request, &self.funding))
+                {
                     return Err(BuilderError::FundsAwaitingFinality {
-                        waiting,
+                        waiting: waiting_value(&inputs),
                     });
                 }
 
@@ -548,14 +351,10 @@ impl TransactionBuilder {
         // one its coin selection consults. Keep the stamped owner token so the
         // caller can release only this reservation if the build is later
         // abandoned (see `release_if_owner`).
-        let reservation_token = (!funding.is_empty()).then(|| {
+        let reservation_token = (!self.funding.is_empty()).then(|| {
             let owner = ReservationToken::next();
-            for (reservations, candidates) in &funding {
-                let outpoints: Vec<OutPoint> = selected_inputs
-                    .iter()
-                    .map(|utxo| utxo.outpoint)
-                    .filter(|outpoint| candidates.contains(outpoint))
-                    .collect();
+            for (reservations, owned) in &self.funding {
+                let outpoints = owned_among(&selected_inputs, owned);
                 reservations.reserve(&outpoints, current_height, owner);
             }
             owner
@@ -564,297 +363,18 @@ impl TransactionBuilder {
         Ok((transaction, selected_inputs, reservation_token))
     }
 
-    /// This build with non-final coins as candidates too.
-    fn with_waiting_coins(&self) -> Self {
-        Self {
-            inputs: self.inputs.clone(),
-            change_addr: self.change_addr.clone(),
-            outputs: self.outputs.clone(),
-            fee_rate: self.fee_rate,
-            current_height: self.current_height,
-            selection_strategy: self.selection_strategy,
-            require_final_inputs: false,
-            preserve_output_order: self.preserve_output_order,
-            change_to_first_input: self.change_to_first_input,
-            special_payload: self.special_payload.clone(),
-            payload_finalizer: None,
-            funding: self.funding.clone(),
-            locked: self.locked.clone(),
-        }
-    }
-
     /// Select inputs and build the unsigned transaction, without reserving them.
-    fn prepare(mut self) -> Result<(Transaction, Vec<Utxo>), BuilderError> {
-        let op_return_outputs =
-            self.outputs.iter().filter(|out| out.script_pubkey.is_op_return()).count();
-        if let Some(TransactionPayload::AssetLockPayloadType(p)) = &self.special_payload {
-            if p.credit_outputs.is_empty() {
-                return Err(BuilderError::NoOutputs);
-            }
-            // The burn output replaces the caller's outputs, so a memo would be dropped.
-            if op_return_outputs > 0 {
-                return Err(BuilderError::OpReturnOnAssetLock);
-            }
-        } else if self.outputs.is_empty() && self.special_payload.is_none() {
-            return Err(BuilderError::NoOutputs);
-        }
-        if op_return_outputs > MAX_STANDARD_OP_RETURN_OUTPUTS {
-            return Err(BuilderError::TooManyOpReturnOutputs {
-                count: op_return_outputs,
-                max: MAX_STANDARD_OP_RETURN_OUTPUTS,
-            });
-        }
-
-        // A drain (`All`) never emits change; drop the change address before sizing so the fee
-        // estimate doesn't include a phantom (~34-byte) change output.
-        if self.selection_strategy == SelectionStrategy::All {
-            self.change_addr = None;
-            self.change_to_first_input = false;
-        }
-
-        // For AssetLock the on-chain spend equals the OP_RETURN burn, which
-        // mirrors the sum of the credit_outputs carried in the payload. For
-        // every other tx type, it's just the sum of user-provided outputs.
-        let total_output: u64 = match &self.special_payload {
-            Some(TransactionPayload::AssetLockPayloadType(p)) => {
-                p.credit_outputs.iter().map(|o| o.value).sum()
-            }
-            _ => self.outputs.iter().map(|o| o.value).sum(),
-        };
-
-        if self.require_final_inputs {
-            self.inputs.retain(|utxo| utxo.is_confirmed || utxo.is_instantlocked);
-        }
-
-        let is_asset_lock =
-            matches!(self.special_payload, Some(TransactionPayload::AssetLockPayloadType(_)));
-        let max_inputs = if is_asset_lock {
-            MAX_STANDARD_ASSET_LOCK_INPUTS
-        } else {
-            MAX_STANDARD_TX_INPUTS
-        };
-
-        if !self.funding.is_empty() {
-            // Every UTXO a funding account offers is unreserved, but a seeded
-            // one need not be: `add_inputs` consults neither the reservation
-            // sets nor the accounts' locks, and may run after the funding
-            // call. Drop those here, just before selection, so no path into
-            // the builder can spend an outpoint another in-flight build holds
-            // or one the wallet has locked, such as masternode collateral.
-            let height = self.current_height;
-            let reserved: HashSet<OutPoint> = self
-                .funding
-                .iter()
-                .flat_map(|(reservations, _)| reservations.reserved(height))
-                .collect();
-            let locked = &self.locked;
-            self.inputs.retain(|utxo| {
-                !reserved.contains(&utxo.outpoint) && !locked.contains(&utxo.outpoint)
-            });
-        }
-
-        // Must match `calculate_base_size`, including the conservative VIN0 routing-script size.
-        let change_output_size = self.estimated_change_output_size();
-
-        let selection = CoinSelector::new(self.selection_strategy)
-            .select_coins_with_size(
-                self.inputs.iter(),
-                total_output,
-                self.fee_rate,
-                self.current_height,
-                self.calculate_base_size(),
-                change_output_size,
-            )
-            .map_err(BuilderError::CoinSelection)?;
-
-        let mut selected_inputs = selection.selected;
-
-        if selected_inputs.len() > max_inputs {
-            return Err(BuilderError::TooManyInputs {
-                count: selected_inputs.len(),
-                max: max_inputs,
-            });
-        }
-
-        if is_asset_lock {
-            // `TX_INPUT_SIZE` bounds a signed P2PKH input, so this bounds the signed size.
-            let size = self.calculate_base_size() + selected_inputs.len() * TX_INPUT_SIZE;
-            if size > MAX_STANDARD_ASSET_LOCK_SIZE {
-                return Err(BuilderError::TransactionTooLarge {
-                    size,
-                    max: MAX_STANDARD_ASSET_LOCK_SIZE,
-                });
-            }
-        }
-
-        let total_input: u64 = selected_inputs.iter().map(|u| u.value()).sum();
-
-        if total_input < total_output + selection.estimated_fee {
-            return Err(BuilderError::InsufficientFunds {
-                available: total_input,
-                required: total_output + selection.estimated_fee,
-            });
-        }
-
-        selected_inputs.sort_by(bip69_input_sorter);
-
-        let change_amount =
-            total_input.saturating_sub(total_output).saturating_sub(selection.estimated_fee);
-        // Computed before `self.outputs` is moved out below.
-        let change_dust_threshold = Self::dust_threshold(self.estimated_change_output_size());
-        let mut tx_outputs = match &self.special_payload {
-            Some(TransactionPayload::AssetLockPayloadType(_)) => vec![TxOut {
-                value: total_output,
-                script_pubkey: ScriptBuf::new_op_return(&[]),
-            }],
-            _ => self.outputs,
-        };
-
-        if self.selection_strategy == SelectionStrategy::All {
-            // Drain: the single VALUE-CARRYING output takes the whole balance minus fee (the
-            // caller's amount is ignored); no change.
-            let drained = total_input.saturating_sub(selection.estimated_fee);
-            if drained == 0 {
-                return Err(BuilderError::InsufficientFunds {
-                    available: total_input,
-                    required: selection.estimated_fee,
-                });
-            }
-            // Zero-value data carriers ride along with a drain. A MAYAChain deposit is the
-            // motivating case: the memo MUST be on-chain as an OP_RETURN beside the vault
-            // output, so refusing every second output made "swap my whole balance" impossible
-            // to express — callers had to guess the fee, subtract it themselves and send an
-            // explicit amount, which under-pays the destination whenever the guess is low.
-            // Data outputs claim none of the drained balance, and `effective_outputs_size`
-            // already prices their bytes into the fee, so the drain arithmetic is unchanged.
-            //
-            // An asset lock is the exception: ITS single output IS an OP_RETURN (the burn
-            // mirroring the payload credits), so it stays the value carrier.
-            if !is_asset_lock
-                && tx_outputs.iter().any(|out| out.script_pubkey.is_op_return() && out.value != 0)
-            {
-                return Err(BuilderError::InvalidData(
-                    "SelectionStrategy::All requires OP_RETURN outputs to be zero-value: a data \
-                     carrier with a value would claim part of the drained balance"
-                        .into(),
-                ));
-            }
-            let value_carriers = if is_asset_lock {
-                tx_outputs.len()
-            } else {
-                tx_outputs.iter().filter(|out| !out.script_pubkey.is_op_return()).count()
-            };
-            if value_carriers != 1 {
-                return Err(BuilderError::InvalidData(
-                    "SelectionStrategy::All requires exactly one spendable output (the \
-                     destination); only zero-value OP_RETURN data outputs may accompany it"
-                        .into(),
-                ));
-            }
-            // The count above already proves a carrier exists, so neither arm can
-            // come back empty today. Resolve it fallibly anyway: this is library
-            // code, and a later change to that invariant should surface as a typed
-            // error rather than a panic in a caller's process.
-            let carrier = if is_asset_lock {
-                tx_outputs.first_mut()
-            } else {
-                tx_outputs.iter_mut().find(|out| !out.script_pubkey.is_op_return())
-            };
-            let Some(out) = carrier else {
-                return Err(BuilderError::InvalidData(
-                    "SelectionStrategy::All found no spendable output to receive the drained \
-                     balance"
-                        .into(),
-                ));
-            };
-            out.value = drained;
-            // An asset-lock drain must also rewrite the payload's credit
-            // output: the on-chain OP_RETURN burn (`out` above) mirrors the
-            // payload credit sum, and a mismatch is consensus-invalid.
-            if let Some(TransactionPayload::AssetLockPayloadType(payload)) =
-                &mut self.special_payload
-            {
-                let [credit] = payload.credit_outputs.as_mut_slice() else {
-                    return Err(BuilderError::InvalidData(
-                        "SelectionStrategy::All with an asset-lock payload requires exactly one \
-                         credit output"
-                            .into(),
-                    ));
-                };
-                credit.value = drained;
-            }
-        } else if change_amount > change_dust_threshold {
-            // Add change output if above dust threshold
-            let change_script_pubkey = if self.change_to_first_input {
-                let Some(first_input) = selected_inputs.first() else {
-                    return Err(BuilderError::NoInputs);
-                };
-                if self.change_addr.as_ref().is_some_and(|change_addr| {
-                    !addresses_share_network(&first_input.address, change_addr)
-                }) {
-                    return Err(BuilderError::InvalidData(
-                        "Input-derived change address network does not match configured change address"
-                            .into(),
-                    ));
-                }
-                first_input.address.script_pubkey()
-            } else {
-                let Some(change_addr) = self.change_addr else {
-                    return Err(BuilderError::NoChangeAddress);
-                };
-                change_addr.script_pubkey()
-            };
-
-            tx_outputs.push(TxOut {
-                value: change_amount,
-                script_pubkey: change_script_pubkey,
-            });
-        }
-
-        if !self.preserve_output_order
-            && !matches!(self.special_payload, Some(TransactionPayload::AssetLockPayloadType(_)))
-        {
-            tx_outputs.sort_by(bip69_output_sorter);
-        }
-        let tx_inputs: Vec<TxIn> = selected_inputs
+    fn prepare(
+        request: BuildRequest,
+        funding: &[(ReservationSet, HashSet<OutPoint>)],
+    ) -> Result<(Transaction, Vec<Utxo>), BuilderError> {
+        request.check()?;
+        let height = request.current_height;
+        let reserved = funding
             .iter()
-            .map(|utxo| TxIn {
-                previous_output: utxo.outpoint,
-                script_sig: ScriptBuf::new(),
-                sequence: 0xffffffff, // Dash doesn't use RBF, so we use the standard sequence number
-                witness: dashcore::blockdata::witness::Witness::new(),
-            })
-            .collect();
-
-        let transaction = Transaction {
-            version: 3,
-            lock_time: 0,
-            input: tx_inputs,
-            output: tx_outputs,
-            special_transaction_payload: self.special_payload,
-        };
-
-        return Ok((transaction, selected_inputs));
-
-        // BIP-69: Sort outputs by amount first, then by scriptPubKey
-        // lexicographically.
-        fn bip69_output_sorter(a: &TxOut, b: &TxOut) -> Ordering {
-            match a.value.cmp(&b.value) {
-                Ordering::Equal => a.script_pubkey.as_bytes().cmp(b.script_pubkey.as_bytes()),
-                other => other,
-            }
-        }
-
-        // BIP-69: Sort inputs by transaction hash and then by output index.
-        fn bip69_input_sorter(a: &Utxo, b: &Utxo) -> Ordering {
-            let tx_hash_a = a.outpoint.txid.to_byte_array();
-            let tx_hash_b = b.outpoint.txid.to_byte_array();
-
-            match tx_hash_a.cmp(&tx_hash_b) {
-                Ordering::Equal => a.outpoint.vout.cmp(&b.outpoint.vout),
-                other => other,
-            }
-        }
+            .flat_map(|(reservations, _)| reservations.reserved(height))
+            .collect::<HashSet<OutPoint>>();
+        request.build(&reserved)
     }
 
     /// Build the unsigned transaction, returning it alongside the fee it pays
@@ -895,10 +415,9 @@ impl TransactionBuilder {
             }
         }
 
-        let total_input: u64 = inputs.iter().map(|utxo| utxo.value()).sum();
-        let total_output: u64 = tx.output.iter().map(|out| out.value).sum();
+        let fee = fee_paid(&inputs, &tx.output);
 
-        Ok((tx, total_input.saturating_sub(total_output), reservation))
+        Ok((tx, fee, reservation))
     }
 
     /// Build and sign the transaction. The `path_resolver` maps each input
@@ -988,7 +507,7 @@ impl TransactionBuilder {
     /// A payload finalizer without a placeholder payload cannot be priced into
     /// the fee — refuse before selection reserves anything.
     fn require_placeholder_for_finalizer(&self) -> Result<(), BuilderError> {
-        if self.payload_finalizer.is_some() && self.special_payload.is_none() {
+        if self.payload_finalizer.is_some() && self.request.special_payload.is_none() {
             return Err(BuilderError::InvalidData(
                 "payload finalizer requires a placeholder payload: call set_special_payload with \
                  the same variant (selection-dependent fields zeroed) so selection prices its \
@@ -1294,13 +813,20 @@ mod tests {
     use crate::managed_account::managed_account_trait::ManagedAccountTrait;
     use crate::signer::TransactionCategory;
     use crate::test_utils::TestWalletContext;
+    use crate::wallet::managed_wallet_info::build_request::{
+        dust_threshold, serialized_script_output_size, varint_size, MAX_STANDARD_OP_RETURN_OUTPUTS,
+        MAX_STANDARD_TX_INPUTS,
+    };
+    use crate::wallet::managed_wallet_info::coin_selection::{CoinSelector, CHANGE_OUTPUT_SIZE};
     use crate::ChildIndex;
     use crate::Network;
+    use dashcore::blockdata::script::ScriptBuf;
     use dashcore::blockdata::transaction::special_transaction::asset_lock::AssetLockPayload;
     use dashcore::bls_sig_utils::BLSSignature;
     use dashcore::consensus::serialize;
-    use dashcore::{OutPoint, Txid};
+    use dashcore::{OutPoint, TxIn, Txid};
     use dashcore_hashes::sha256d;
+    use std::cmp::Ordering;
     use std::sync::Mutex;
     use test_case::test_case;
 
@@ -1310,38 +836,39 @@ mod tests {
     }
 
     fn build_unsigned_legacy(mut builder: TransactionBuilder) -> (Transaction, u64) {
-        if let Some(TransactionPayload::AssetLockPayloadType(p)) = &builder.special_payload {
+        if let Some(TransactionPayload::AssetLockPayloadType(p)) = &builder.request.special_payload
+        {
             assert!(!p.credit_outputs.is_empty(), "legacy helper expects outputs");
-        } else if builder.outputs.is_empty() && builder.special_payload.is_none() {
+        } else if builder.request.outputs.is_empty() && builder.request.special_payload.is_none() {
             panic!("legacy helper expects outputs");
         }
 
-        if builder.selection_strategy == SelectionStrategy::All {
-            builder.change_addr = None;
+        if builder.request.selection_strategy == SelectionStrategy::All {
+            builder.request.change_addr = None;
         }
 
-        let total_output: u64 = match &builder.special_payload {
+        let total_output: u64 = match &builder.request.special_payload {
             Some(TransactionPayload::AssetLockPayloadType(p)) => {
                 p.credit_outputs.iter().map(|o| o.value).sum()
             }
-            _ => builder.outputs.iter().map(|o| o.value).sum(),
+            _ => builder.request.outputs.iter().map(|o| o.value).sum(),
         };
 
-        if builder.require_final_inputs {
-            builder.inputs.retain(|utxo| utxo.is_confirmed || utxo.is_instantlocked);
+        if builder.request.require_final_inputs {
+            builder.request.inputs.retain(|utxo| utxo.is_confirmed || utxo.is_instantlocked);
         }
 
-        let selection = CoinSelector::new(builder.selection_strategy)
+        let selection = CoinSelector::new(builder.request.selection_strategy)
             .select_coins_with_size(
-                builder.inputs.iter(),
+                builder.request.inputs.iter(),
                 total_output,
-                builder.fee_rate,
-                builder.current_height,
-                builder.calculate_base_size(),
+                builder.request.fee_rate,
+                builder.request.current_height,
+                builder.request.calculate_base_size(),
                 // The selector's last argument is the change-output size. The legacy path
                 // budgeted one only when a change address was set — reproduce exactly that,
                 // so the comparison isolates the output-sizing change.
-                if builder.change_addr.is_some() {
+                if builder.request.change_addr.is_some() {
                     CHANGE_OUTPUT_SIZE
                 } else {
                     0
@@ -1354,28 +881,31 @@ mod tests {
         let change_amount =
             total_input.saturating_sub(total_output).saturating_sub(selection.estimated_fee);
 
-        let mut tx_outputs = match &builder.special_payload {
+        let mut tx_outputs = match &builder.request.special_payload {
             Some(TransactionPayload::AssetLockPayloadType(_)) => vec![TxOut {
                 value: total_output,
                 script_pubkey: ScriptBuf::new_op_return(&[]),
             }],
-            _ => builder.outputs,
+            _ => builder.request.outputs,
         };
 
-        if builder.selection_strategy == SelectionStrategy::All {
+        if builder.request.selection_strategy == SelectionStrategy::All {
             let [out] = tx_outputs.as_mut_slice() else {
                 panic!("legacy helper expects a single drain output");
             };
             out.value = total_input.saturating_sub(selection.estimated_fee);
         } else if change_amount > 546 {
-            let change_addr = builder.change_addr.expect("legacy change address");
+            let change_addr = builder.request.change_addr.expect("legacy change address");
             tx_outputs.push(TxOut {
                 value: change_amount,
                 script_pubkey: change_addr.script_pubkey(),
             });
         }
 
-        if !matches!(builder.special_payload, Some(TransactionPayload::AssetLockPayloadType(_))) {
+        if !matches!(
+            builder.request.special_payload,
+            Some(TransactionPayload::AssetLockPayloadType(_))
+        ) {
             tx_outputs.sort_by(|a, b| match a.value.cmp(&b.value) {
                 Ordering::Equal => a.script_pubkey.as_bytes().cmp(b.script_pubkey.as_bytes()),
                 other => other,
@@ -1405,7 +935,7 @@ mod tests {
                 })
                 .collect(),
             output: tx_outputs,
-            special_transaction_payload: builder.special_payload,
+            special_transaction_payload: builder.request.special_payload,
         };
 
         let total_output: u64 = tx.output.iter().map(|out| out.value).sum();
@@ -1539,7 +1069,7 @@ mod tests {
             .add_inputs(utxos);
 
         // Test calculate_base_size
-        let base_size = builder.calculate_base_size();
+        let base_size = builder.request.calculate_base_size();
         // Base (8) + input varint (1) + output varint (1) + 1 output (34) + 1 change (34) = 78 bytes
         assert!(
             base_size > 70 && base_size < 85,
@@ -1800,7 +1330,7 @@ mod tests {
 
         let routed_output_size = serialized_script_output_size(&routed_address.script_pubkey());
         assert!(routed_output_size < CHANGE_OUTPUT_SIZE);
-        assert_eq!(builder.estimated_change_output_size(), routed_output_size);
+        assert_eq!(builder.request.estimated_change_output_size(), routed_output_size);
 
         let (tx, fee, _reservation) =
             builder.build_unsigned_reserved().expect("P2SH-routed change transaction");
@@ -1866,11 +1396,11 @@ mod tests {
             .set_change_address(Address::dummy(Network::Testnet, 13))
             .add_output(&Address::dummy(Network::Testnet, 11), 80_000)
             .add_output(&Address::dummy(Network::Testnet, 12), 60_000);
-        assert_eq!(plain.calculate_base_size(), legacy_base_size(2, true, 0));
+        assert_eq!(plain.request.calculate_base_size(), legacy_base_size(2, true, 0));
 
         let no_change =
             TransactionBuilder::new().add_output(&Address::dummy(Network::Testnet, 11), 80_000);
-        assert_eq!(no_change.calculate_base_size(), legacy_base_size(1, false, 0));
+        assert_eq!(no_change.request.calculate_base_size(), legacy_base_size(1, false, 0));
 
         let asset_lock = TransactionBuilder::new()
             .set_change_address(Address::dummy(Network::Testnet, 13))
@@ -1883,7 +1413,7 @@ mod tests {
             }));
         let payload_size = 1 + varint_size(1) + 34;
         assert_eq!(
-            asset_lock.calculate_base_size(),
+            asset_lock.request.calculate_base_size(),
             legacy_base_size(1, true, payload_size),
             "asset-lock sizing must stay byte-identical to the pre-OP_RETURN estimate"
         );
@@ -1895,15 +1425,15 @@ mod tests {
     #[test]
     fn test_dust_threshold_follows_the_change_output_size() {
         assert_eq!(
-            TransactionBuilder::dust_threshold(CHANGE_OUTPUT_SIZE),
+            dust_threshold(CHANGE_OUTPUT_SIZE),
             546,
             "P2PKH change must keep the historical 546-duff threshold"
         );
         // A 43-byte output costs the same 148-byte input to spend, so its threshold
         // is 3 * (43 + 148). A 550-duff change output clears 546 but is dust at this size.
-        assert_eq!(TransactionBuilder::dust_threshold(43), 573);
-        assert!(550 > TransactionBuilder::dust_threshold(CHANGE_OUTPUT_SIZE));
-        assert!(550 < TransactionBuilder::dust_threshold(43));
+        assert_eq!(dust_threshold(43), 573);
+        assert!(550 > dust_threshold(CHANGE_OUTPUT_SIZE));
+        assert!(550 < dust_threshold(43));
     }
 
     /// Pins the boundary itself, not just an under-sized fixture: exactly
@@ -2130,12 +1660,13 @@ mod tests {
             .set_change_address(explicit.clone())
             .add_funding(&mut funds, &account);
 
-        let candidates: Vec<OutPoint> = builder.inputs.iter().map(|utxo| utxo.outpoint).collect();
+        let candidates: Vec<OutPoint> =
+            builder.request.inputs.iter().map(|utxo| utxo.outpoint).collect();
         assert!(!candidates.contains(&reserved.outpoint));
         assert!(candidates.contains(&free.outpoint));
 
         assert_eq!(
-            builder.change_addr.as_ref(),
+            builder.request.change_addr.as_ref(),
             Some(&explicit),
             "funding must not override a change address the caller chose"
         );
@@ -2477,7 +2008,8 @@ mod tests {
             .add_funding(&mut funds, &account)
             .add_output(&ctx.receive_address, 100_000);
 
-        let candidates: Vec<OutPoint> = builder.inputs.iter().map(|utxo| utxo.outpoint).collect();
+        let candidates: Vec<OutPoint> =
+            builder.request.inputs.iter().map(|utxo| utxo.outpoint).collect();
         assert_eq!(
             candidates.iter().filter(|op| **op == seeded.outpoint).count(),
             1,
@@ -2715,7 +2247,7 @@ mod tests {
             .expect("memo within the ceiling")
             .set_selection_strategy(SelectionStrategy::All);
         // Reach past the builder API, which cannot express this, to prove the guard holds.
-        builder.outputs.last_mut().expect("the data output").value = 5_000;
+        builder.request.outputs.last_mut().expect("the data output").value = 5_000;
 
         match builder.build_unsigned_reserved() {
             Err(BuilderError::InvalidData(message)) => {
