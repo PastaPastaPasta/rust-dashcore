@@ -1,0 +1,87 @@
+//! A ZMQ SUB peer written from RFC 23/ZMTP 3.1 and RFC 29/PUBSUB, as libzmq 4.3's SUB speaks to a
+//! PUB: the NULL mechanism, READY with `Socket-Type: SUB`, and each subscription as a message
+//! `0x01` + prefix. Core's notifications are three frames: topic, body, LE `uint32` sequence.
+
+use std::io::{self, Read as _, Write as _};
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+
+pub struct Sub {
+    stream: TcpStream,
+}
+
+/// One notification: topic, body and sequence number.
+pub type Message = (String, Vec<u8>, u32);
+
+impl Sub {
+    /// Connects to `addr`, exchanges greetings and READYs, and subscribes to each of `topics`.
+    pub fn connect(addr: SocketAddr, topics: &[&str], timeout: Duration) -> Sub {
+        let stream = TcpStream::connect(addr).expect("the PUB socket listens");
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        let mut out = vec![0xFF, 0, 0, 0, 0, 0, 0, 0, 1, 0x7F, 3, 1];
+        out.extend(b"NULL");
+        out.extend([0; 48]);
+        let mut ready = b"\x05READY\x0bSocket-Type".to_vec();
+        ready.extend(3u32.to_be_bytes());
+        ready.extend(b"SUB");
+        out.extend([0x04, ready.len() as u8]);
+        out.extend(ready);
+        for topic in topics {
+            out.extend([0x00, topic.len() as u8 + 1, 0x01]);
+            out.extend(topic.as_bytes());
+        }
+        let mut sub = Sub {
+            stream,
+        };
+        sub.stream.write_all(&out).unwrap();
+        let mut greeting = [0; 64];
+        sub.stream.read_exact(&mut greeting).unwrap();
+        assert_eq!((greeting[0], greeting[9], greeting[10]), (0xFF, 0x7F, 3), "a ZMTP 3 greeting");
+        assert_eq!(&greeting[12..17], b"NULL\0");
+        let (flags, body) = sub.frame().unwrap();
+        assert_eq!(flags, 0x04, "READY");
+        assert!(body.starts_with(b"\x05READY\x0bSocket-Type\0\0\0\x03PUB"));
+        sub
+    }
+
+    pub fn set_timeout(&self, timeout: Duration) {
+        self.stream.set_read_timeout(Some(timeout)).unwrap();
+    }
+
+    /// RFC 23 §"Framing": flags, a 1-byte or (LONG) 8-byte big-endian size, the body.
+    fn frame(&mut self) -> io::Result<(u8, Vec<u8>)> {
+        let mut flags = [0];
+        self.stream.read_exact(&mut flags)?;
+        let len = if flags[0] & 0x02 != 0 {
+            let mut size = [0; 8];
+            self.stream.read_exact(&mut size)?;
+            usize::try_from(u64::from_be_bytes(size)).unwrap()
+        } else {
+            let mut size = [0];
+            self.stream.read_exact(&mut size)?;
+            usize::from(size[0])
+        };
+        let mut body = vec![0; len];
+        self.stream.read_exact(&mut body)?;
+        Ok((flags[0], body))
+    }
+
+    /// The next notification, skipping commands.
+    pub fn recv(&mut self) -> io::Result<Message> {
+        let mut parts = Vec::new();
+        loop {
+            let (flags, body) = self.frame()?;
+            if flags & 0x04 != 0 {
+                continue;
+            }
+            parts.push(body);
+            if flags & 0x01 == 0 {
+                break;
+            }
+        }
+        let [topic, body, sequence] = <[Vec<u8>; 3]>::try_from(parts).expect("three frames");
+        let topic = String::from_utf8(topic).expect("an ASCII topic");
+        let sequence = u32::from_le_bytes(sequence[..].try_into().expect("a 4-byte sequence"));
+        Ok((topic, body, sequence))
+    }
+}
