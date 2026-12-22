@@ -499,13 +499,17 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"matrix={json.dumps({'include': include})}\n")
 
-      # The rdashd shard runs its targets one after another; rpc_diff and the *_rpc_diff suites took
-      # ~48 of its ~83 test minutes in T594 (job 103 min). They run in rdashd-diff, a copy of the
-      # rdashd entry with only those targets. Both shards ask for the same packages and features, so
-      # they restore and build one selection: the build list "Build every selection" reads from the
-      # plan, and so CACHE_GEN, are unchanged. The rest, the test-hooks step and the dbcrash nightly's
-      # selection stay with rdashd.
-      - name: Split the rdashd shard
+      # The long shards are cut here, after the plan, into parts that build the plan's own selection
+      # (same packages and features), so the build list "Build every selection" reads, and CACHE_GEN,
+      # are unchanged. A part is a complement of the others by construction, so no test drops out:
+      #   rdashd           its targets run one after another; rpc_diff, rpc_diff_evo and the other
+      #                    *_rpc_diff suites (~27, ~25 and ~24 min in T610) get a shard each. The rest,
+      #                    the test-hooks step and the dbcrash nightly's selection stay with rdashd.
+      #   app-pure-shared  dashd-chainstate's lib tests (~22 of its ~35 test minutes) run in
+      #                    chainstate-lib; `only`/`skip` name the test binary the test step's cargo
+      #                    runner picks or leaves out.
+      #   gate-lib         dashd-chainstate's run (~31 of ~56 min) moves to gate-lib-chainstate.
+      - name: Split the long shards
         id: split
         shell: python3 {0}
         env:
@@ -513,25 +517,47 @@ jobs:
         run: |
           import json, os
           include = json.loads(os.environ["MATRIX"])["include"]
-          rdashd = [e for e in include if e["shard"] == "rdashd"]
-          if len(rdashd) != 1:
-              raise SystemExit(f"split: the plan has {len(rdashd)} rdashd shards")
-          if any(x["shard"] == "rdashd-diff" for x in include):
-              raise SystemExit("split: the plan already has an rdashd-diff shard")
-          e = rdashd[0]
+          def entry(shard):
+              found = [e for e in include if e["shard"] == shard]
+              if len(found) != 1:
+                  raise SystemExit(f"split: the plan has {len(found)} {shard} shards")
+              return found[0]
+          def add(after, part):
+              if any(x["shard"] == part["shard"] for x in include):
+                  raise SystemExit(f"split: the plan already has a {part['shard']} shard")
+              include.insert(include.index(after) + 1, part)
+          e = entry("rdashd")
           words = e["targets"].split()
           pairs = list(zip(words[::2], words[1::2]))
           if len(words) % 2 or any(kind not in ("--bin", "--test") for kind, _ in pairs):
               raise SystemExit(f"split: cannot read the rdashd shard's targets: {e['targets']}")
-          diff = [(k, n) for k, n in pairs if k == "--test" and (n == "rpc_diff" or n.endswith("_rpc_diff"))]
-          rest = [p for p in pairs if p not in diff]
-          if not diff or not rest:
-              raise SystemExit(f"split: rdashd-diff would get {len(diff)} targets and rdashd {len(rest)}")
-          e["targets"] = " ".join(f"{k} {n}" for k, n in rest)
-          include.insert(include.index(e) + 1, {**e, "shard": "rdashd-diff", "runs": [],
-                                                "targets": " ".join(f"{k} {n}" for k, n in diff)})
-          for x in (e, include[include.index(e) + 1]):
-              print(f"{x['shard']}: {x['targets']}")
+          def part_of(kind, name):
+              if kind == "--test" and name in ("rpc_diff", "rpc_diff_evo"):
+                  return {"rpc_diff": "rdashd-diff", "rpc_diff_evo": "rdashd-diff-evo"}[name]
+              return "rdashd-diff-rest" if kind == "--test" and name.endswith("_rpc_diff") else "rdashd"
+          parts = {}
+          for kind, name in pairs:
+              parts.setdefault(part_of(kind, name), []).append(f"{kind} {name}")
+          if set(parts) != {"rdashd", "rdashd-diff", "rdashd-diff-evo", "rdashd-diff-rest"}:
+              raise SystemExit(f"split: the rdashd targets fill only {sorted(parts)}")
+          for name in ("rdashd-diff-rest", "rdashd-diff-evo", "rdashd-diff"):
+              add(e, {**e, "shard": name, "runs": [], "targets": " ".join(parts[name])})
+          e["targets"] = " ".join(parts["rdashd"])
+          e = entry("app-pure-shared")
+          if e["targets"] or "dashd-chainstate" not in e["packages"].split():
+              raise SystemExit("split: app-pure-shared does not run all of dashd-chainstate")
+          add(e, {**e, "shard": "chainstate-lib", "runs": [], "targets": "--lib", "only": "dashd_chainstate"})
+          e["skip"] = "dashd_chainstate"
+          e = entry("gate-lib")
+          own = [r for r in e["lib"] if r["crate"] == "dashd-chainstate"]
+          rest = [r for r in e["lib"] if r["crate"] != "dashd-chainstate"]
+          if not own or not rest:
+              raise SystemExit(f"split: gate-lib would keep {len(rest)} runs and give {len(own)} away")
+          add(e, {**e, "shard": "gate-lib-chainstate", "lib": own})
+          e["lib"] = rest
+          for x in include:
+              print(f"{x['shard']}: {x['targets'] or x['kind']}" + "".join(f" {k}={x[k]}" for k in ("only", "skip") if x.get(k))
+                    + "".join(f" {r['crate']}{r['tag']}" for r in x.get("lib", ())))
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               out.write(f"matrix={json.dumps({'include': include})}\n")
 
@@ -914,15 +940,39 @@ jobs:
         if: matrix.kind == 'test'
         env:
           DASHD_TEST_RETAIN_DIR: ${{ runner.temp }}/dashd-test-logs
+          SPLIT_ONLY: ${{ matrix.only }}
+          SPLIT_SKIP: ${{ matrix.skip }}
         run: |
           # The dashd tests return early, and pass, when SKIP_DASHD_TESTS is set; libtest keeps their
           # skip line out of the log, so a set variable fails the shard instead (BL-608).
           [ -z "${SKIP_DASHD_TESTS+x}" ] || { echo "::error::SKIP_DASHD_TESTS is set: the dashd tests would pass without running"; exit 1; }
+          # A part of a split shard: cargo hands every test binary to this runner, which runs or leaves
+          # out the one crate's unit test binary `only` or `skip` names. Cargo still prints "Running"
+          # for a binary left out; the runner's own line follows it.
+          if [ -n "$SPLIT_ONLY$SPLIT_SKIP" ]; then
+            cat > "$RUNNER_TEMP/split-runner" <<'SH'
+          #!/usr/bin/env bash
+          name=$(basename "$1")
+          if [[ "$name" =~ ^${SPLIT_ONLY:-$SPLIT_SKIP}-[0-9a-f]{16}$ ]]; then match=1; else match=; fi
+          if [ "${SPLIT_ONLY:+1}" = "$match" ]; then
+            [ -z "$match" ] || echo "$name" >> "$SPLIT_LOG"
+            exec "$@"
+          fi
+          echo "split: $name runs in another shard"
+          [ -z "$match" ] || echo "$name" >> "$SPLIT_LOG"
+          SH
+            chmod +x "$RUNNER_TEMP/split-runner"
+            export SPLIT_LOG=$RUNNER_TEMP/split.log CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$RUNNER_TEMP/split-runner
+            : > "$SPLIT_LOG"
+          fi
           /usr/bin/time -f 'test_s=%e test_cpu_s=%U+%S test_peak_kb=%M' -a -o "$METRICS" \
             cargo test --locked --no-fail-fast ${{ matrix.packages }} ${{ matrix.features }} ${{ matrix.targets }} 2>&1 | tee "$RUNNER_TEMP/test.log"
           rc=${PIPESTATUS[0]}
           grep -E "^test result" "$RUNNER_TEMP/test.log" | awk '{p+=$4; f+=$6; i+=$8} END {printf "tests_passed=%d tests_failed=%d tests_ignored=%d\n", p, f, i}' | tee -a "$METRICS"
           echo "skipped_lines=$(grep -ciE 'skipped|skipping' "$RUNNER_TEMP/test.log")" | tee -a "$METRICS"
+          if [ -n "$SPLIT_ONLY$SPLIT_SKIP" ] && [ "$(wc -l < "$SPLIT_LOG")" -ne 1 ]; then
+            echo "::error::the split matched $(wc -l < "$SPLIT_LOG") test binaries of ${SPLIT_ONLY:-$SPLIT_SKIP}, not 1"; exit 1
+          fi
           exit "$rc"
 
       # rdashd's targets that require `test-hooks` alone (hooks; CH3b F01's f01_restart): no workspace
@@ -1022,6 +1072,8 @@ jobs:
       # LQ4b m2-r: dkg-runtime is a default feature, so no other step builds the no-DKG paths.
       - name: clippy no-dkg
         if: ${{ matrix.kind == 'clippy' && !cancelled() }}
+        env:
+          ROCKSDB_LIB_DIR: /nonexistent-clippy-links-nothing  # as in "rustdoc default features"
         run: |
           /usr/bin/time -f 'clippy_nodkg_s=%e' -a -o "$METRICS" \
             cargo clippy --locked --no-default-features -p rdashd -p dashd-node -p dashd-quorums -- -D warnings
