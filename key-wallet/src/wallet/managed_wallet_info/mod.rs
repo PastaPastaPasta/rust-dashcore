@@ -14,6 +14,7 @@ pub(crate) mod locked_outpoints;
 pub use locked_outpoints::masternode_collateral;
 pub mod managed_account_operations;
 pub mod managed_accounts;
+mod restoring;
 pub mod transaction_builder;
 pub mod transaction_building;
 pub mod wallet_info_interface;
@@ -411,24 +412,7 @@ impl ManagedWalletInfo {
         &mut self,
         outpoints: &[(OutPoint, Option<Txid>)],
     ) -> Vec<OutPoint> {
-        for (outpoint, claimant) in outpoints {
-            let held = self.spent_claims.entry(*outpoint).or_insert(*claimant);
-            if held != claimant {
-                *held = None;
-            }
-        }
-        let mut still_held = BTreeSet::new();
-        for mut account in self.accounts.all_accounts_mut() {
-            let Some(funds) = account.as_funds_mut() else {
-                continue;
-            };
-            for (outpoint, _) in outpoints {
-                if funds.utxos.contains_key(outpoint) {
-                    still_held.insert(*outpoint);
-                }
-                funds.keep_recorded_output_for_claim(outpoint);
-            }
-        }
+        let still_held = self.restore_claims(outpoints);
         if !still_held.is_empty() {
             tracing::warn!(
                 count = still_held.len(),
@@ -436,7 +420,7 @@ impl ManagedWalletInfo {
                  a claim guards an outpoint only once it has left the UTXO set"
             );
         }
-        still_held.into_iter().collect()
+        still_held
     }
 
     /// Restore `utxos` the host stored, each into the funds account whose
@@ -489,56 +473,7 @@ impl ManagedWalletInfo {
         utxos: impl IntoIterator<Item = Utxo>,
     ) -> crate::error::Result<Vec<Utxo>> {
         let utxos: Vec<Utxo> = utxos.into_iter().collect();
-        let network = self.network;
-        let mut accounts = funds_accounts_wallet_first(&mut self.accounts);
-        // Each UTXO's owner is the index in `accounts` of the first account
-        // holding its script. Every pass matches all UTXOs again after the
-        // pools grew, so an account tried earlier claims a UTXO once its pool
-        // reaches it.
-        let owners = loop {
-            let owners: Vec<Option<usize>> = utxos
-                .iter()
-                .map(|utxo| {
-                    let script = &utxo.txout.script_pubkey;
-                    let address = Address::from_script(script, network).ok();
-                    let mut owner = None;
-                    for (index, account) in accounts.iter_mut().enumerate() {
-                        if account.contains_script_pub_key(script) {
-                            if let Some(address) = &address {
-                                account.mark_address_used(address);
-                            }
-                            owner.get_or_insert(index);
-                        }
-                    }
-                    owner
-                })
-                .collect();
-            if !extend_pools(wallet, &mut accounts)? {
-                break owners;
-            }
-        };
-        let mut unmatched = Vec::new();
-        let mut matched = Vec::new();
-        for (utxo, owner) in utxos.into_iter().zip(owners) {
-            let Some(owner) = owner else {
-                unmatched.push(utxo);
-                continue;
-            };
-            let outpoint = utxo.outpoint;
-            matched.push(outpoint);
-            let mut copies = Vec::new();
-            for (index, account) in accounts.iter_mut().enumerate() {
-                if index != owner {
-                    if let Some(copy) = account.utxos.remove(&outpoint) {
-                        copies.push(copy);
-                    }
-                }
-            }
-            let account = &mut accounts[owner];
-            account.take_in_output(utxo, copies, &self.observed_spent_outpoints, None, None);
-        }
-        self.refresh_lock_flags(&matched);
-        Ok(unmatched)
+        self.restore_coins(wallet, &utxos)
     }
 
     /// Invalidate the wallet's sync certificate when an account is added.
@@ -705,48 +640,6 @@ impl ManagedWalletInfo {
 
         Ok(())
     }
-}
-
-/// Extend every pool of `accounts` that has a public key source to its gap
-/// limit. Returns whether any pool grew.
-fn extend_pools(
-    wallet: &Wallet,
-    accounts: &mut [&mut crate::managed_account::ManagedCoreFundsAccount],
-) -> crate::error::Result<bool> {
-    let mut any_grew = false;
-    for account in accounts.iter_mut() {
-        let key_source =
-            wallet.key_source_for_account(account.managed_account_type().to_account_type());
-        if matches!(key_source, crate::KeySource::NoKeySource) {
-            continue;
-        }
-        for pool in account.managed_account_type_mut().address_pools_mut() {
-            any_grew |= !pool.maintain_gap_limit(&key_source)?.is_empty();
-        }
-    }
-    Ok(any_grew)
-}
-
-/// The wallet's own funds accounts, in [`ManagedAccountCollection::all_funding_accounts`]
-/// order, then the DashPay contact accounts.
-fn funds_accounts_wallet_first(
-    accounts: &mut ManagedAccountCollection,
-) -> Vec<&mut crate::managed_account::ManagedCoreFundsAccount> {
-    let ManagedAccountCollection {
-        standard_bip44_accounts,
-        standard_bip32_accounts,
-        coinjoin_accounts,
-        dashpay_receival_accounts,
-        dashpay_external_accounts,
-        ..
-    } = accounts;
-    standard_bip44_accounts
-        .values_mut()
-        .chain(standard_bip32_accounts.values_mut())
-        .chain(coinjoin_accounts.values_mut())
-        .chain(dashpay_receival_accounts.values_mut())
-        .chain(dashpay_external_accounts.values_mut())
-        .collect()
 }
 
 /// Re-export types from account module for convenience

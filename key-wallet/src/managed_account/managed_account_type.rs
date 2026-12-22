@@ -530,6 +530,17 @@ impl ManagedAccountType {
         }
     }
 
+    /// Extends each pool to its gap limit. Returns whether that derived anything. Fails at the
+    /// first pool that cannot be extended.
+    pub(crate) fn extend_pools(&mut self, key_source: &KeySource) -> Result<bool, Error> {
+        let first = self.first_pool_mut().maintain_gap_limit(key_source)?;
+        let second = match self.second_pool_mut() {
+            Some(pool) => pool.maintain_gap_limit(key_source)?,
+            None => Vec::new(),
+        };
+        Ok(!first.is_empty() || !second.is_empty())
+    }
+
     /// Check if an address belongs to this account type
     pub fn contains_address(&self, address: &crate::Address) -> bool {
         self.first_pool().contains_address(address)
