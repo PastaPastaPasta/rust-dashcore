@@ -508,6 +508,7 @@ jobs:
       #   app-pure-shared  dashd-chainstate's lib tests (~22 of its ~35 test minutes) run in
       #                    chainstate-lib; `only`/`skip` name the test binary the test step's cargo
       #                    runner picks or leaves out.
+      #   conformance      dashd-node's lib tests (11 of its 38 test minutes in T619) run in node-lib.
       #   gate-lib         dashd-chainstate's run (~31 of ~56 min) moves to gate-lib-chainstate.
       - name: Split the long shards
         id: split
@@ -543,11 +544,14 @@ jobs:
           for name in ("rdashd-diff-rest", "rdashd-diff-evo", "rdashd-diff"):
               add(e, {**e, "shard": name, "runs": [], "targets": " ".join(parts[name])})
           e["targets"] = " ".join(parts["rdashd"])
-          e = entry("app-pure-shared")
-          if e["targets"] or "dashd-chainstate" not in e["packages"].split():
-              raise SystemExit("split: app-pure-shared does not run all of dashd-chainstate")
-          add(e, {**e, "shard": "chainstate-lib", "runs": [], "targets": "--lib", "only": "dashd_chainstate"})
-          e["skip"] = "dashd_chainstate"
+          for shard, crate, part in (("app-pure-shared", "dashd-chainstate", "chainstate-lib"),
+                                     ("conformance", "dashd-node", "node-lib")):
+              e = entry(shard)
+              if e["targets"] or crate not in e["packages"].split():
+                  raise SystemExit(f"split: {shard} does not run all of {crate}")
+              binary = crate.replace("-", "_")
+              add(e, {**e, "shard": part, "runs": [], "targets": "--lib", "only": binary})
+              e["skip"] = binary
           e = entry("gate-lib")
           own = [r for r in e["lib"] if r["crate"] == "dashd-chainstate"]
           rest = [r for r in e["lib"] if r["crate"] != "dashd-chainstate"]
@@ -1031,7 +1035,9 @@ jobs:
             if [ "$rc" -eq 0 ]; then
               # shellcheck disable=SC2086
               # libtest's lines alone (stdout): a child process's stderr could split a `test ... ok` line.
-              cargo test --locked --no-fail-fast -p "$crate" --features "$feats" --lib -- $filter | tee "$RUNNER_TEMP/lib.log" || rc=$?
+              cargo test --locked --no-fail-fast -p "$crate" --features "$feats" --lib -- $filter | tee "$RUNNER_TEMP/lib.log"
+              # The step's shell has no pipefail: tee's own status would pass a failed test.
+              rc=${PIPESTATUS[0]}
             fi
             passed=$(awk '/^test result/ {p += $4} END {print p + 0}' "$RUNNER_TEMP/lib.log")
             # BL-763: each test-filter entry must match a passing test, or a renamed module would drop
