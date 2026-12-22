@@ -8,7 +8,7 @@
 #
 # `tests` is `passlist`, or test_runner.py names separated by commas. Each shard is a job of its own;
 # the variants of one test stay together. The run fails when a test fails that isn't an expected
-# failure, or passes without starting rdashd, and when an expected failure passes.
+# failure, is skipped, or passes without starting rdashd, and when an expected failure passes.
 name: functional
 run-name: functional ${{ inputs.snapshot }}
 
@@ -202,7 +202,7 @@ jobs:
                 f"skipped={count['skip']} wall_s={time.time() - t0:.0f} phase={e['PHASE']}")
           for line in bad:
               print("SUITE", line)
-          if count["fail"] or any(s == "pass" and not starts.get(n) for n, s in status.items()):
+          if count["fail"] or count["skip"] or any(s == "pass" and not starts.get(n) for n, s in status.items()):
               rc = rc or 1
           sys.exit(rc)
 
