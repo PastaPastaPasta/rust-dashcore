@@ -1,0 +1,232 @@
+# suites: a lane's heavy test suites and mutation runs on the personal fork, so they don't run on the build host.
+#
+# CI-S0's request worker pushes a checked, parentless snapshot of the lane's head as
+# wip/ci-s0/<lane>-<12-hex> (contrib/node/check-fork-push.sh; never as ci/*, which node-gate.yml runs on)
+# and dispatches this file from the default branch. It never gates a merge: node-gate.yml does.
+#
+# `runs` holds argument lists separated by `;`, and each gets a job of its own:
+#   suite=test      `cargo test --locked --no-fail-fast <args>`, with dashd 23.1.0, the regtest data and
+#                   the v24 dashd in place. A run that passes no test fails.
+#   suite=mutants   `cargo mutants --in-place <args>`, each list cut into `shards` jobs. Missed and timed
+#                   out mutants are listed, not failed on; a baseline that doesn't build or pass fails.
+#
+# The jobs restore the newest dependency closure node-gate.yml's deps job saved, and save no cache.
+name: suites
+run-name: suites ${{ inputs.suite }} ${{ inputs.snapshot }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      snapshot:
+        description: "wip/ci-s0/<name>-<12-hex> or ci/<12-hex> snapshot branch"
+        required: true
+        type: string
+      source:
+        description: "Full SHA the snapshot was made from (checked against its message)"
+        required: true
+        type: string
+      suite:
+        description: "test or mutants"
+        required: true
+        type: choice
+        options: [test, mutants]
+      runs:
+        description: "Argument lists for the suite's cargo command, separated by ;"
+        required: true
+        type: string
+      shards:
+        description: "mutants: jobs per argument list (1 to 8)"
+        required: false
+        type: string
+        default: "1"
+      rdashd:
+        description: "test: build rdashd first and set RDASHD_PATH (dash-testkit needs it)"
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+env:
+  # As in node-gate.yml: the closure's units are only fresh under the same profile and flags.
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_NET_RETRY: "10"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Plan
+        id: plan
+        shell: python3 {0}
+        env:
+          SNAPSHOT: ${{ inputs.snapshot }}
+          SOURCE: ${{ inputs.source }}
+          SUITE: ${{ inputs.suite }}
+          RUNS: ${{ inputs.runs }}
+          SHARDS: ${{ inputs.shards }}
+        run: |
+          import json, os, re
+          e = os.environ
+          def need(ok, what):
+              if not ok:
+                  raise SystemExit(f"::error::{what}")
+          need(re.fullmatch(r"[0-9a-f]{40}", e["SOURCE"]), "source is not a full SHA")
+          m = re.fullmatch(r"(?:ci/|wip/ci-s0/[a-z0-9][a-z0-9._-]*-)([0-9a-f]{12})", e["SNAPSHOT"])
+          need(m and m[1] == e["SOURCE"][:12], "snapshot is not a snapshot branch of source")
+          need(re.fullmatch(r"[1-8]", e["SHARDS"]), "shards is not 1 to 8")
+          runs = [" ".join(r.split()) for r in e["RUNS"].split(";")]
+          need(all(runs), "an argument list is empty")
+          need(all(re.fullmatch(r"[\x20-\x7e]+", r) for r in runs), "an argument list holds a character outside printable ASCII")
+          n = int(e["SHARDS"]) if e["SUITE"] == "mutants" else 1
+          include = [{"id": f"{i}-{k}", "args": r, "shard": f"{k}/{n}",
+                      "name": f"{i}: {r[:80]}" + (f" [{k + 1} of {n}]" if n > 1 else "")}
+                     for i, r in enumerate(runs, 1) for k in range(n)]
+          need(len(include) <= 16, f"{len(include)} jobs (want at most 16)")
+          with open(e["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"matrix={json.dumps({'include': include})}\n")
+          for r in include:
+              print(r["name"])
+
+  run:
+    name: ${{ matrix.name }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: refs/heads/${{ inputs.snapshot }}
+          persist-credentials: false
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
+        with:
+          tool-cache: true
+          docker-images: true
+          large-packages: false  # its apt purge of llvm-* takes libclang, which bindgen needs
+
+      # The closure's key prefix and the v24 dashd version are the snapshot's own node-gate.yml's.
+      - name: Toolchain
+        id: tool
+        env:
+          SOURCE: ${{ inputs.source }}
+        run: |
+          [[ "$(git log -1 --format=%B)" =~ ^ci\ snapshot\ of\ [A-Za-z0-9._/-]+\ $SOURCE$ ]] || { echo "::error::the snapshot is not source's"; exit 1; }
+          channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal
+          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          gate=.github/workflows/node-gate.yml
+          gen=$(sed -n 's/^  CACHE_GEN: //p' "$gate")
+          v24=$(grep -oE 'DASHVERSION: *24\.[0-9a-z.-]+' "$gate" | sed 's/.*: *//' | sort -u)
+          [ -n "$gen" ] && [ "$(grep -c . <<< "$v24")" = 1 ] || { echo "::error::cannot read CACHE_GEN or the v24 dashd version from $gate"; exit 1; }
+          echo "prefix=node-deps-$gen-$RUNNER_OS-$(rustc -Vv | sha256sum | cut -c1-16)-" >> "$GITHUB_OUTPUT"
+          echo "v24=$v24" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the dependency closure
+        id: restore
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          key: ${{ steps.tool.outputs.prefix }}${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '**/Cargo.toml', '.github/ci-groups.yml') }}
+          restore-keys: ${{ steps.tool.outputs.prefix }}
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+
+      - name: Fetch every locked crate
+        run: |
+          echo "closure: ${{ steps.restore.outputs.cache-matched-key || 'none' }}"
+          cargo fetch --locked
+
+      - name: Restore dashd and the regtest data
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          key: node-dashd-v1-${{ runner.os }}-newest
+          restore-keys: node-dashd-v1-${{ runner.os }}-
+          path: ~/.rust-dashcore-test
+
+      - name: dashd and the regtest data
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V24: ${{ steps.tool.outputs.v24 }}
+        run: |
+          set -o pipefail
+          python3 contrib/setup-dashd.py >> "$GITHUB_ENV"
+          v=$(DASHVERSION=$V24 python3 contrib/setup-dashd.py | sed -n 's/^DASHD_PATH=//p')
+          [ -x "$v" ] || { echo "::error::no dashd $V24"; exit 1; }
+          echo "ST2_DASHD=$v" >> "$GITHUB_ENV"
+
+      - name: rdashd-build
+        if: inputs.suite == 'test' && inputs.rdashd
+        run: |
+          cargo build --locked -p rdashd
+          mkdir -p "$RUNNER_TEMP/rdashd-under-test"
+          cp target/debug/rdashd "$RUNNER_TEMP/rdashd-under-test/rdashd"
+          echo "RDASHD_PATH=$RUNNER_TEMP/rdashd-under-test/rdashd" >> "$GITHUB_ENV"
+
+      - name: test
+        if: inputs.suite == 'test'
+        env:
+          ARGS: ${{ matrix.args }}
+          DASHD_TEST_RETAIN_DIR: ${{ runner.temp }}/dashd-test-logs
+        run: |
+          read -ra args <<< "$ARGS"
+          t0=$SECONDS
+          cargo test --locked --no-fail-fast "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/test.log"
+          rc=${PIPESTATUS[0]}
+          read -r passed failed ignored < <(awk '/^test result/ {p += $4; f += $6; i += $8} END {print p + 0, f + 0, i + 0}' "$RUNNER_TEMP/test.log")
+          skipped=$(grep -ciE 'skipping .*test' "$RUNNER_TEMP/test.log" || true)
+          { echo "SUITE rc=$rc passed=$passed failed=$failed ignored=$ignored skip_lines=$skipped wall_s=$((SECONDS - t0)) args: $ARGS"
+            grep -E '^test .* FAILED$' "$RUNNER_TEMP/test.log" | sort -u | sed 's/^/SUITE /' || true; } | tee "$RUNNER_TEMP/suite.txt"
+          [ "$rc" -eq 0 ] || exit "$rc"
+          [ "$passed" -gt 0 ] || { echo "::error::no test ran"; exit 1; }
+
+      - name: Install cargo-mutants
+        if: inputs.suite == 'mutants'
+        uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+        with:
+          tool: cargo-mutants@27.1.0
+
+      # cargo-mutants exits 2 for missed mutants and 3 for timeouts: results, not failures.
+      - name: mutants
+        if: inputs.suite == 'mutants'
+        env:
+          ARGS: ${{ matrix.args }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          read -ra args <<< "$ARGS"
+          rc=0 t0=$SECONDS out=$RUNNER_TEMP/mutants.out
+          cargo mutants --in-place --no-shuffle --shard "$SHARD" --output "$RUNNER_TEMP" "${args[@]}" || rc=$?
+          n() { cat "$out/$1.txt" 2>/dev/null | wc -l; }
+          { echo "SUITE rc=$rc caught=$(n caught) missed=$(n missed) timeout=$(n timeout) unviable=$(n unviable) wall_s=$((SECONDS - t0)) shard=$SHARD args: $ARGS"
+            for k in missed timeout; do sed "s/^/SUITE $k: /" "$out/$k.txt" 2>/dev/null || true; done; } | tee "$RUNNER_TEMP/suite.txt"
+          case $rc in 0|2|3) ;; *) exit "$rc" ;; esac
+          [ $(( $(n caught) + $(n missed) + $(n timeout) + $(n unviable) )) -gt 0 ] || { echo "::error::no mutant ran"; exit 1; }
+
+      - name: Summary
+        if: always()
+        run: cat "$RUNNER_TEMP/suite.txt" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+
+      - name: Upload failed dashd test logs
+        if: failure() && inputs.suite == 'test'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dashd-test-logs-${{ matrix.id }}
+          path: ${{ runner.temp }}/dashd-test-logs/
+          retention-days: 7
+          if-no-files-found: ignore
