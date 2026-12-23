@@ -1,0 +1,264 @@
+//! The node's wallets: made with the node, or not with the wallet disabled; their commands, their
+//! load at start and their end.
+
+use std::io::Write as _;
+use std::path::Path;
+use std::sync::{Arc, Weak};
+
+use dash_args::{ArgsManager, RuntimeError};
+use dash_consensus::BlsCtx;
+use dash_params::ChainSetup;
+use dashd_rpc::psbt::Psbt;
+use dashd_rpc::server::{RpcServer, is_deprecated_rpc_enabled};
+use dashd_rpc::wallet::{ExternalSigner, WalletRpc, register_wallet_commands};
+use dashd_wallet::external_signer::{self, SignError};
+use dashd_wallet::{HdDefaults, ServiceConfig, WalletService};
+use dashd_wallet_api::{SecretBytes, Subscription};
+
+use crate::error::InitFailure;
+use crate::init::wallet::{DEFAULT_MNEMONIC_BITS, enabled, options};
+use crate::rpc::wallet::{Backlog, NodeWalletChain};
+use crate::rpc::{ChainSlot, key_io_params};
+use crate::ui::Ui;
+
+mod notify;
+
+// Core: wallet/scriptpubkeyman.h:35
+const DEFAULT_KEYPOOL_SIZE: i64 = 1000;
+
+/// Core's wallet loader among the node's chain clients. Without a loaded wallet the node has
+/// only its commands and the thread of the timers: no listener on V's signals, no open file.
+pub struct NodeWallets {
+    service: Arc<WalletService>,
+    chain: Arc<NodeWalletChain>,
+    /// `-walletnotify` and `-instantsendnotify`.
+    _commands: Option<Subscription>,
+}
+
+impl Backlog for WalletService {
+    fn backlog(&self) -> usize {
+        WalletService::backlog(self)
+    }
+
+    fn on_backlog_below(&self, n: usize, f: Box<dyn FnOnce() + Send>) {
+        WalletService::on_backlog_below(self, n, f);
+    }
+}
+
+fn keypool(args: &ArgsManager) -> Result<i64, RuntimeError> {
+    args.get_int_arg("-keypool", DEFAULT_KEYPOOL_SIZE)
+}
+
+fn hd_defaults(args: &ArgsManager) -> Result<HdDefaults, RuntimeError> {
+    let secret = |name| Ok(SecretBytes::new(args.get_arg(name, "")?.into_bytes()));
+    Ok(HdDefaults {
+        mnemonic: secret("-mnemonic")?,
+        passphrase: secret("-mnemonicpassphrase")?,
+        // `parameter_interaction` has checked it.
+        mnemonic_bits: args.get_int_arg("-mnemonicbits", DEFAULT_MNEMONIC_BITS)? as u32,
+        allow_long_passphrase: args.get_bool_arg("-allow-deprecated-long-mnemonics", false)?,
+    })
+}
+
+// Core: coinjoin/options.cpp:70
+fn coinjoin_rounds(args: &ArgsManager) -> Result<i32, RuntimeError> {
+    Ok((args.get_int_arg("-coinjoinrounds", 4)? as i32).clamp(2, 16))
+}
+
+/// The device behind `-signer`.
+struct Signer {
+    command: String,
+    chain: &'static str,
+}
+
+impl ExternalSigner for Signer {
+    fn display_address(&self, descriptor: &str) -> Result<(), String> {
+        let device = external_signer::ExternalSigner::connected(&self.command, self.chain)?;
+        device.display_address(descriptor).map(drop)
+    }
+
+    fn sign_transaction(&self, psbt: &Psbt) -> Result<Option<Psbt>, String> {
+        let device = external_signer::ExternalSigner::connected(&self.command, self.chain)?;
+        match device.sign_transaction(psbt) {
+            Ok(signed) => Ok(Some(signed)),
+            Err(SignError::Refused(reason)) => {
+                // `eprintln!` panics when nobody reads it, under the wallet's lock (BL-722).
+                let _ = writeln!(std::io::stderr(), "Failed to sign: {reason}");
+                Ok(None)
+            }
+            Err(SignError::Command(error)) => Err(error),
+        }
+    }
+}
+
+impl NodeWallets {
+    /// `WalletInit::Construct`: none with the wallet disabled.
+    // Core: wallet/init.cpp:195-206
+    pub fn construct(
+        args: &Arc<ArgsManager>,
+        params: &ChainSetup,
+        ui: &Ui,
+        chain: NodeWalletChain,
+    ) -> Result<Option<NodeWallets>, InitFailure> {
+        if !enabled(args, params.network)? {
+            ui.logger().log_printf("Wallet disabled!\n");
+            return Ok(None);
+        }
+        let wallet_dir = match args.is_arg_set("-walletdir") {
+            true => Some(args.get_path_arg("-walletdir", Path::new(""))?),
+            false => None,
+        };
+        let config = ServiceConfig {
+            params: Arc::new(params.clone()),
+            datadir: args.get_data_dir_net()?,
+            wallet_dir,
+            wallet_arg_set: args.is_arg_set("-wallet"),
+            cross_chain: args.get_bool_arg("-walletcrosschain", false)?,
+            unsafe_sync: args.get_bool_arg("-unsafesqlitesync", false)?,
+            options: {
+                let args = Arc::clone(args);
+                Arc::new(move |chain| options(&args, chain.relay_min_fee()))
+            },
+            // Core: wallet/scriptpubkeyman.cpp:2375
+            keypool: keypool(args)?.clamp(1, u32::MAX.into()) as u32,
+            hd: hd_defaults(args)?,
+            signer: args.get_arg("-signer", "")?,
+            coinjoin_enabled: args.get_bool_arg("-enablecoinjoin", true)?,
+            coinjoin_rounds: Arc::new(coinjoin_rounds(args)?.into()),
+        };
+        let chain = Arc::new(chain);
+        let service = WalletService::new(config, Arc::clone(&chain) as _);
+        let backlog: Weak<WalletService> = Arc::downgrade(&service);
+        chain.wait_for(backlog);
+        Ok(Some(NodeWallets {
+            _commands: notify::connect(args, ui.logger(), &*service)?,
+            service,
+            chain,
+        }))
+    }
+
+    /// `registerRpcs`: from here `help` lists the wallet's commands and `slot`'s node waits for
+    /// the wallets where Core waits for its validation queue.
+    // Core: wallet/interfaces.cpp WalletLoaderImpl::registerRpcs
+    pub fn register(
+        &self,
+        table: &RpcServer,
+        args: &ArgsManager,
+        params: &ChainSetup,
+        slot: &Arc<ChainSlot>,
+    ) -> Result<(), InitFailure> {
+        let bls_slot = Arc::clone(slot);
+        let context = WalletRpc {
+            control: Arc::clone(table.control()),
+            loader: Arc::clone(&self.service) as _,
+            chain: Arc::clone(&self.chain) as _,
+            key_io: key_io_params(params),
+            warning_field: is_deprecated_rpc_enabled(args, "walletwarningfield"),
+            keypool: keypool(args)?,
+            service: is_deprecated_rpc_enabled(args, "service"),
+            long_mnemonics: args.get_bool_arg("-allow-deprecated-long-mnemonics", false)?,
+            avoid_partial_spends: args.get_bool_arg("-avoidpartialspends", false)?,
+            // Core's flag starts legacy.
+            bls: Box::new(move || bls_slot.bls().unwrap_or(BlsCtx::LEGACY)),
+            signer: Arc::new(Signer {
+                command: args.get_arg("-signer", "")?,
+                chain: params.network.network_id(),
+            }),
+        };
+        register_wallet_commands(table, Arc::new(context));
+        slot.attach_wallets(Arc::clone(&self.service) as _);
+        Ok(())
+    }
+
+    /// Tells whether anything still owns the wallets' chain, as each wallet command does.
+    #[cfg(test)]
+    pub(crate) fn chain_owners(&self) -> std::sync::Weak<NodeWalletChain> {
+        Arc::downgrade(&self.chain)
+    }
+
+    /// `VerifyWallets`. The user has been told why when it fails.
+    // Core: init.cpp:1635-1640
+    pub fn verify(&self, args: &ArgsManager) -> Result<(), InitFailure> {
+        for name in args.get_settings_list("-wallet") {
+            name.get_str()?;
+        }
+        self.service.verify_startup_wallets().map_err(|_| InitFailure::Reported)
+    }
+
+    /// `LoadWallets`, once [`verify`](Self::verify) has passed. The user has been told why when it
+    /// fails.
+    // Core: init.cpp:2324-2328
+    pub fn load(&self) -> Result<(), InitFailure> {
+        self.chain.start_timers().map_err(|e| {
+            InitFailure::Error(format!("The wallets' timer thread did not start: {e}"))
+        })?;
+        self.service.load_startup_wallets().map(drop).map_err(|_| InitFailure::Reported)
+    }
+
+    /// `StartWallets`, once the node is ready.
+    // Core: init.cpp:2805-2807
+    pub fn start(&self) {
+        self.chain.started();
+        self.service.start_wallets();
+    }
+
+    /// `FlushWallets` and `UnloadWallets` in one: each wallet's file ends at the last block that
+    /// wallet has seen, and its next load goes on from there. Call it with no command running.
+    // Core: init.cpp:339-341, :466-468
+    pub fn shutdown(&self) {
+        if let Err(e) = self.service.shutdown() {
+            tracing::error!("the wallets did not close: {e}");
+        }
+        self.chain.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dash_consensus::primitives::{OutPoint, Transaction, TxHash, TxIn, TxType};
+    use dash_types::Numeric as _;
+    use dashd_rpc::descriptor::KeyOrigin;
+
+    use super::*;
+
+    /// A device that refuses has not signed; any other failure keeps its text.
+    #[test]
+    fn a_refusal_is_no_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("signer");
+        let signer = Signer {
+            command: format!("sh {}", script.display()),
+            chain: "regtest",
+        };
+        let coin = OutPoint::new(TxHash::from_lendian([1; 32]), 0);
+        let input = TxIn::new(coin, Vec::new().into(), 0);
+        let tx = Transaction::new(2, TxType::Spend, vec![input], Vec::new(), 0, Vec::new());
+        let mut psbt = Psbt::new(tx);
+        let origin = KeyOrigin {
+            fingerprint: [0, 0, 0, 1],
+            path: Vec::new(),
+        };
+        psbt.inputs[0].hd_keypaths.insert(vec![2; 33], origin);
+        let sign = |answer: &str| {
+            let list = r#"[{"fingerprint":"00000001"}]"#;
+            // `<cmd> --stdin --fingerprint 00000001 --chain regtest`, with the PSBT on the input.
+            let text = format!(
+                "[ \"$1\" = enumerate ] && echo '{list}' && exit\n\
+                 [ \"$1 $5\" = '--stdin regtest' ] || exit 9\n{answer}\n"
+            );
+            std::fs::write(&script, text).unwrap();
+            signer.sign_transaction(&psbt).map(|signed| signed.is_some())
+        };
+        assert_eq!(sign(r#"echo '{"error":"denied"}'"#), Ok(false));
+        assert!(sign("exit 1").unwrap_err().contains("returned 1"));
+        let same = r#"read -r c p; echo "{\"psbt\":\"$p\"}""#;
+        assert_eq!(sign(same), Ok(true));
+        let none = Signer {
+            command: String::new(),
+            chain: "regtest",
+        };
+        let unset = "GetExternalSigner: restart dashd with -signer=<cmd>";
+        assert_eq!(none.sign_transaction(&psbt).map(drop), Err(unset.into()));
+        assert_eq!(none.display_address("pkh(x)"), Err(unset.into()));
+    }
+}
