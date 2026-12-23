@@ -1,0 +1,614 @@
+diff --git a/test/functional/feature_blocksdir.py b/test/functional/feature_blocksdir.py
+index 28e6d6cdf92af59d3877c129df41c8d253a316a8..4101733377cfaa79928c5c92850c3eb87c43ce9c 100755
+--- a/test/functional/feature_blocksdir.py
++++ b/test/functional/feature_blocksdir.py
+@@ -22,6 +22,7 @@ class BlocksdirTest(BitcoinTestFramework):
+         assert not os.path.isdir(os.path.join(self.nodes[0].datadir, "blocks"))
+         shutil.rmtree(self.nodes[0].datadir)
+         initialize_datadir(self.options.tmpdir, 0, self.chain)
++        self.rust_nodes.adapt(self.nodes[0])  # the new dash.conf
+         self.log.info("Starting with nonexistent blocksdir ...")
+         blocksdir_path = os.path.join(self.options.tmpdir, 'blocksdir')
+         self.nodes[0].assert_start_raises_init_error([f"-blocksdir={blocksdir_path}"], f'Error: Specified blocks directory "{blocksdir_path}" does not exist.')
+@@ -31,7 +32,9 @@ class BlocksdirTest(BitcoinTestFramework):
+         self.log.info("mining blocks..")
+         self.generatetoaddress(self.nodes[0], 10, self.nodes[0].get_deterministic_priv_key().address)
+         assert os.path.isfile(os.path.join(blocksdir_path, self.chain, "blocks", "blk00000.dat"))
+-        assert os.path.isdir(os.path.join(self.nodes[0].datadir, self.chain, "blocks", "index"))
++        # rdashd keeps the block index in its chainstate database.
++        index = ["chainstate"] if self.rust_nodes.selects(0) else ["blocks", "index"]
++        assert os.path.isdir(os.path.join(self.nodes[0].datadir, self.chain, *index))
+ 
+ 
+ if __name__ == '__main__':
+diff --git a/test/functional/feature_reindex.py b/test/functional/feature_reindex.py
+index 4c6cfe661260192e0ef528998cbf2674e0eb6ed0..82a49eaa12a43a8935610e2dd1090394992db00c 100755
+--- a/test/functional/feature_reindex.py
++++ b/test/functional/feature_reindex.py
+@@ -118,7 +118,9 @@ class ReindexTest(BitcoinTestFramework):
+         self.kill_after_reindex(False)
+         self.kill_after_reindex(True)
+ 
+-        self.no_repair_after_fresh_sync()
++        # rdashd has no masternode list diff repair: it never wrote diffs that need one (BL-718).
++        if not self.rust_nodes.runs(node):
++            self.no_repair_after_fresh_sync()
+ 
+ 
+ if __name__ == '__main__':
+diff --git a/test/functional/interface_zmq.py b/test/functional/interface_zmq.py
+index fc9e34dd460989b29d986a811b96ce787d971a46..34b5e53d37bb15ed3bb2888bcd6ca164b6b4bbe2 100755
+--- a/test/functional/interface_zmq.py
++++ b/test/functional/interface_zmq.py
+@@ -110,8 +110,6 @@ class ZMQTest (BitcoinTestFramework):
+     def skip_test_if_missing_module(self):
+         self.skip_if_no_py3_zmq()
+         self.skip_if_no_bitcoind_zmq()
+-        # TODO: drop this check after migration to MiniWallet, see bitcoin/bitcoin#24653
+-        self.skip_if_no_bdb()
+ 
+     def run_test(self):
+         self.wallet = MiniWallet(self.nodes[0])
+diff --git a/test/functional/rust_expected_failures.txt b/test/functional/rust_expected_failures.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..9efa8805b923c32f8f3be8c31c20740f6d0b978b
+--- /dev/null
++++ b/test/functional/rust_expected_failures.txt
+@@ -0,0 +1,6 @@
++# Tests that fail against rdashd (func-compat), one per line: `test | reason | owner`.
++# The owner is the rust-dashcore BACKLOG row or PLAN task that makes the test pass; the
++# runner's ratchet refuses an entry whose owner does not exist, and one whose test passes
++# (move it to rust_passlist.txt). The list only shrinks (NFR-CEQ-05: empty at release).
++rpc_signer.py | -keypool is refused, and rdashd has no -signer or enumeratesigners (at start) | WL7
++wallet_signer.py --descriptors | -keypool is refused, and rdashd has no -signer (at start) | WL7
+diff --git a/test/functional/rust_passlist.txt b/test/functional/rust_passlist.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a9bad7abc5bee696a98de0c5a9f51d4865b2236
+--- /dev/null
++++ b/test/functional/rust_passlist.txt
+@@ -0,0 +1,166 @@
++# Tests that pass against rdashd (func-compat); the runner refuses a run where one does not.
++# Grown by `contrib/node/func-compat/func-compat.py ratchet --update`, never shrunk by hand.
++feature_logging.py
++feature_settings.py
++rpc_bind.py --ipv4
++feature_filelock.py
++feature_bind_extra.py
++rpc_uptime.py
++rpc_bind.py --nonloopback
++rpc_preciousblock.py
++rpc_signmessagewithprivkey.py
++feature_shutdown.py
++interface_rpc.py
++rpc_getblockstats.py
++rpc_dumptxoutset.py
++rpc_invalidateblock.py
++rpc_getblockfilter.py
++feature_utxo_set_hash.py
++rpc_packages.py
++p2p_dstx.py
++p2p_net_deadlock.py --v1transport
++p2p_net_deadlock.py --v2transport
++p2p_invalid_messages.py
++feature_asmap.py
++feature_includeconf.py
++interface_http.py
++p2p_permissions.py
++rpc_deriveaddresses.py
++rpc_deriveaddresses.py --usecli
++rpc_generate.py
++rpc_getchaintips.py
++rpc_getdescriptorinfo.py
++rpc_named_arguments.py
++rpc_users.py
++rpc_whitelist.py
++feature_bip68_sequence.py
++mining_basic.py
++mining_getblocktemplate_longpoll.py
++rpc_createmultisig.py
++mining_prioritisetransaction.py
++feature_block.py
++feature_coinstatsindex.py
++p2p_compactblocks.py
++p2p_compactblocks_blocksonly.py
++p2p_compactblocks_hb.py --v1transport
++p2p_compactblocks_hb.py --v2transport
++p2p_eviction.py
++p2p_filter.py
++p2p_fingerprint.py
++p2p_getdata.py
++p2p_invalid_locator.py
++p2p_leak.py
++p2p_nobloomfilter_messages.py
++p2p_disconnect_ban.py --v1transport
++p2p_disconnect_ban.py --v2transport
++rpc_setban.py --v1transport
++rpc_setban.py --v2transport
++p2p_message_capture.py
++feature_maxuploadtarget.py
++p2p_blocksonly.py
++p2p_timeouts.py --v1transport
++p2p_timeouts.py --v2transport
++p2p_tx_download.py
++p2p_tx_privacy.py
++p2p_leak_tx.py --v1transport
++p2p_leak_tx.py --v2transport
++p2p_govsync_bloom.py
++p2p_ibd_txrelay.py
++feature_maxtipage.py
++feature_addrman.py
++p2p_add_connections.py
++p2p_addrfetch.py
++p2p_getaddr_caching.py
++feature_fastprune.py
++p2p_blockfilters.py
++p2p_ibd_stalling.py --v1transport
++p2p_ibd_stalling.py --v2transport
++feature_pruning.py
++p2p_node_network_limited.py --v1transport
++p2p_node_network_limited.py --v2transport
++rpc_getblockfrompeer.py
++interface_rest.py
++interface_zmq.py
++feature_dbcrash.py
++p2p_v2_transport.py
++p2p_v2_misbehaving.py
++feature_anchors.py
++feature_timestampindex.py
++rpc_misc.py
++rpc_estimatefee.py
++feature_fee_estimation.py
++feature_masternode_params.py
++feature_masternode_params_devnet.py
++rpc_txoutproof.py
++feature_abortnode.py
++feature_assumevalid.py
++feature_config_args.py
++feature_csv_activation.py
++feature_index_prune.py
++feature_new_quorum_type_activation.py
++feature_proxy.py
++feature_sporks.py
++feature_startupnotify.py
++feature_versionbits_warning.py
++mempool_accept.py
++mempool_datacarrier.py
++mempool_dust.py
++mempool_expiry.py
++mempool_limit.py
++mempool_package_limits.py
++mempool_package_onemore.py
++mempool_packages.py
++mempool_persist.py --descriptors
++mempool_reorg.py
++mempool_resurrect.py
++mempool_spend_coinbase.py
++mempool_updatefromblock.py
++p2p_addr_relay.py
++p2p_addrv2_relay.py
++p2p_block_sync.py --v1transport
++p2p_block_sync.py --v2transport
++p2p_connect_to_devnet.py
++p2p_dns_seeds.py
++p2p_initial_headers_sync.py
++p2p_invalid_block.py --v1transport
++p2p_invalid_block.py --v2transport
++p2p_mutated_blocks.py
++p2p_ping.py
++p2p_sendheaders.py
++p2p_sendheaders_compressed.py
++p2p_v2_encrypted.py
++rpc_decodescript.py
++rpc_deprecated.py
++rpc_getmerkleblocks.py
++rpc_getpeerinfo_deprecation.py
++rpc_invalid_address_message.py
++rpc_mempool_info.py
++rpc_rawtransaction.py --legacy-wallet
++rpc_scantxoutset.py
++rpc_signrawtransactionwithkey.py
++feature_cltv.py
++feature_dersig.py
++feature_minchainwork.py
++p2p_dos_header_tree.py
++p2p_unrequested_blocks.py
++rpc_blockchain.py --v1transport
++rpc_blockchain.py --v2transport
++interface_bitcoin_cli.py --descriptors
++interface_bitcoin_cli.py --legacy-wallet
++mempool_unbroadcast.py
++p2p_invalid_tx.py --v1transport
++p2p_invalid_tx.py --v2transport
++feature_blocksdir.py
++rpc_help.py
++feature_loadblock.py
++feature_reindex.py
++rpc_scanblocks.py
++p2p_i2p_ports.py
++p2p_i2p_sessions.py
++feature_quorum_proof_chain.py
++feature_nulldummy.py
++feature_dirsymlinks.py
++feature_posix_fs_permissions.py
++feature_remove_pruned_files_on_startup.py
++feature_discover.py
++rpc_external_queue.py
+diff --git a/test/functional/test_framework/rust_nodes.py b/test/functional/test_framework/rust_nodes.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a02edc0dc959e8626ff0111addcd80f737397c48
+--- /dev/null
++++ b/test/functional/test_framework/rust_nodes.py
+@@ -0,0 +1,212 @@
++#!/usr/bin/env python3
++# Copyright (c) 2026 The Dash Core developers
++# Distributed under the MIT software license, see the accompanying
++# file COPYING or http://www.opensource.org/licenses/mit-license.php.
++"""Per-node-index binary selection for rust-dashcore's rdashd (node/func-compat only).
++
++This file and its call sites in test_framework.py and test_node.py are the
++func-compat patch set; rust-dashcore's runner (contrib/node/func-compat/) sets:
++
++  RDASHD        path to rdashd
++  RDASH_CLI     path to rdash-cli (unset: the framework's dash-cli)
++  RDASHD_NODES  the node indexes that run rdashd: "all", or a comma list of
++                indexes and ranges such as "0,2-3"; empty or unset means none
++
++A test's `--rust-nodes=<mask>` overrides RDASHD_NODES. Only nodes the framework
++picks the binary for are switched: a test that passes `binary=` or `versions=`
++keeps what it asked for. The chain cache is always built by the framework's
++dashd (DASHD); rdashd refuses a copied Core datadir until its import lands
++(CH5), so cached-chain tests are expected failures meanwhile.
++
++ADAPTATIONS and RPC_ADAPTATIONS work around what rdashd does not take yet, on
++rdashd nodes only; each names its owner, and the runner's tripwire fails a run
++once rdashd takes one, so it is dropped. MESSAGE_ADAPTATIONS swap the package
++name in expected init errors for rdashd's (DEC-83); the tripwire fails once
++rdashd's message no longer has the adapted text.
++"""
++
++import os
++import sys
++import tempfile
++import unittest
++from unittest import mock
++
++
++ALL = "all"
++
++# Options the framework sets for every node (dash.conf or command line) that rdashd still
++# refuses: the rust-dashcore task that implements each, and the value the framework sets (rdashd
++# may accept one value as inert before it implements the option). They are dropped for rdashd
++# nodes; rust-dashcore's runner fails once rdashd accepts the value, so each entry goes when its
++# owner lands. rdashd writes no block files (ST2) and refuses wallet options even under
++# -disablewallet (WL2a).
++ADAPTATIONS = {
++    "tinyblk": ("ST2", "1"),
++    "keypool": ("WL2a", "1"), "createwalletbackups": ("WL2a", "0"),
++}
++
++
++# Methods the framework calls on every node that rdashd does not serve yet, and their owners; each
++# needs a stand-in at its call site on rdashd nodes. None now: rdashd serves getmempoolinfo and
++# getrawmempool (MP1a). The runner fails once rdashd serves one of them, so each entry goes when
++# its owner lands.
++RPC_ADAPTATIONS = {}
++
++
++# Init errors a test expects verbatim, which rdashd words with its own name (DEC-83: honest
++# identity, so this is an adaptation, not a gap): on rdashd nodes the framework's text becomes
++# rdashd's. Each entry is {probe: (owner, framework text, rdashd text)}; rust-dashcore's runner
++# triggers the error per probe and fails once rdashd's message stops containing the rdashd text.
++MESSAGE_ADAPTATIONS = {
++    "datadir-lock": ("ND1", "Dash Core is probably already running.", "rdashd is probably already running."),
++}
++
++
++def adapt_message(expected_msg, binary):
++    """`expected_msg` with MESSAGE_ADAPTATIONS applied if `binary` is rdashd."""
++    if expected_msg is None or binary != os.getenv("RDASHD"):
++        return expected_msg
++    for _, framework, rdashd in MESSAGE_ADAPTATIONS.values():
++        expected_msg = expected_msg.replace(framework, rdashd)
++    return expected_msg
++
++
++def default_datadir_name():
++    """The directory under $HOME the node uses without -datadir. rdashd has its own (DEC-03), so
++    that it never opens Core's by accident; util.get_temp_default_datadir's callers use node 0."""
++    return ".rdashcore" if RustNodes.from_env().selects(0) else ".dashcore"
++
++
++def runner_name(argv):
++    """The test's name in test_runner.py: its script and its own arguments, which test_runner.py
++    passes before its flags (the first of which is --cachedir=)."""
++    own = []
++    for arg in argv[1:]:
++        if arg.startswith("--cachedir="):
++            break
++        own.append(arg)
++    return " ".join([os.path.basename(argv[0])] + own)
++
++
++def record_start(binary, argv=None):
++    """Append the test's runner name to the file $RDASHD_STARTS names each time a node starts
++    rdashd. rust-dashcore's runner counts the lines: a passlisted test that passed without
++    starting rdashd (an empty mask, or a test's own binary=) proves nothing, and is refused."""
++    path = os.getenv("RDASHD_STARTS")
++    if path and binary == os.getenv("RDASHD"):
++        with open(path, "a", encoding="utf8") as f:
++            f.write(runner_name(argv or sys.argv) + "\n")
++
++
++def adapted(option):
++    """Whether `option` (`name=value` in dash.conf, `-name[=value]` on the command line) is dropped."""
++    return option.strip().lstrip("-").split("=", 1)[0] in ADAPTATIONS
++
++
++def parse_mask(spec):
++    """Return ALL, or the frozenset of node indexes `spec` names."""
++    spec = (spec or "").strip()
++    if spec == ALL:
++        return ALL
++    indexes = set()
++    for part in filter(None, (p.strip() for p in spec.split(","))):
++        first, sep, last = part.partition("-")
++        if not first.isdigit() or (sep and not last.isdigit()):
++            raise ValueError(f"bad rust node mask {spec!r}: {part!r} is not an index or a range")
++        low, high = int(first), int(last) if sep else int(first)
++        if high < low:
++            raise ValueError(f"bad rust node mask {spec!r}: empty range {part!r}")
++        indexes.update(range(low, high + 1))
++    return frozenset(indexes)
++
++
++class RustNodes:
++    def __init__(self, mask, rdashd, rdash_cli):
++        self.mask = parse_mask(mask)
++        self.rdashd = rdashd
++        self.rdash_cli = rdash_cli
++        if self.mask and not rdashd:
++            raise ValueError("rust nodes requested but RDASHD is not set")
++
++    @classmethod
++    def from_env(cls, mask_option=None):
++        mask = mask_option if mask_option is not None else os.getenv("RDASHD_NODES", "")
++        return cls(mask, os.getenv("RDASHD"), os.getenv("RDASH_CLI"))
++
++    def selects(self, index):
++        return self.mask == ALL or index in self.mask
++
++    def binaries(self, index, bitcoind, bitcoincli):
++        """The (daemon, cli) pair for node `index`, given the framework's defaults."""
++        if not self.selects(index):
++            return bitcoind, bitcoincli
++        return self.rdashd, self.rdash_cli or bitcoincli
++
++    def adapt(self, node):
++        """Drop ADAPTATIONS from the dash.conf and arguments of `node` if it runs rdashd."""
++        if not self.runs(node):
++            return
++        path = os.path.join(node.datadir, "dash.conf")
++        with open(path, encoding="utf8") as f:
++            lines = f.read().splitlines(keepends=True)
++        with open(path, "w", encoding="utf8") as f:
++            f.writelines(line for line in lines if not adapted(line))
++        node.args = [a for a in node.args if not adapted(a)]
++
++    def runs(self, node):
++        """Whether the TestNode `node` runs rdashd."""
++        return bool(self.rdashd) and node.binary == self.rdashd
++
++
++class TestRustNodes(unittest.TestCase):
++    def test_parse_mask(self):
++        self.assertEqual(parse_mask(None), frozenset())
++        self.assertEqual(parse_mask(" "), frozenset())
++        self.assertEqual(parse_mask("all"), ALL)
++        self.assertEqual(parse_mask("0,2-4, 7"), frozenset({0, 2, 3, 4, 7}))
++        for bad in ("x", "1-", "-1", "3-2", "1;2", "ALL"):
++            with self.assertRaises(ValueError):
++                parse_mask(bad)
++
++    def test_binaries(self):
++        rust = RustNodes("1", "/r/rdashd", None)
++        self.assertEqual(rust.binaries(0, "dashd", "dash-cli"), ("dashd", "dash-cli"))
++        self.assertEqual(rust.binaries(1, "dashd", "dash-cli"), ("/r/rdashd", "dash-cli"))
++        rust = RustNodes("all", "/r/rdashd", "/r/rdash-cli")
++        self.assertEqual(rust.binaries(5, "dashd", "dash-cli"), ("/r/rdashd", "/r/rdash-cli"))
++        with self.assertRaises(ValueError):
++            RustNodes("0", None, None)
++        self.assertFalse(RustNodes("", None, None).selects(0))
++
++    def test_adapted(self):
++        for option in ("tinyblk=1", "keypool=1\n", "-createwalletbackups=0", "-keypool"):
++            self.assertTrue(adapted(option), option)
++        for option in ("port=1", "bind=127.0.0.1\n", "fallbackfee=0.00001\n", "rpcport=1", "-keypoolx=1", "[regtest]\n", "-datadir=/keypool"):
++            self.assertFalse(adapted(option), option)
++
++    def test_adapt_message(self):
++        lock = "Error: Cannot obtain a lock on data directory /d. Dash Core is probably already running."
++        # test_runner.py runs this in its own process: the environment must be left as it was.
++        with mock.patch.dict(os.environ, {"RDASHD": "/r/rdashd"}):
++            self.assertEqual(adapt_message(lock, "/r/rdashd"),
++                             "Error: Cannot obtain a lock on data directory /d. rdashd is probably already running.")
++            self.assertEqual(adapt_message(lock, "/c/dashd"), lock)
++            self.assertIsNone(adapt_message(None, "/r/rdashd"))
++
++    def test_default_datadir_name(self):
++        for mask, name in (("all", ".rdashcore"), ("0", ".rdashcore"), ("1-2", ".dashcore"), ("", ".dashcore")):
++            with mock.patch.dict(os.environ, {"RDASHD": "/r/rdashd", "RDASHD_NODES": mask}):
++                self.assertEqual(default_datadir_name(), name)
++
++    def test_record_start(self):
++        argv = ["/t/functional/rpc_bind.py", "--ipv4", "--cachedir=/c", "--portseed=3", "--tmpdir=/x"]
++        self.assertEqual(runner_name(argv), "rpc_bind.py --ipv4")
++        with tempfile.TemporaryDirectory() as d:
++            path = os.path.join(d, "starts")
++            with mock.patch.dict(os.environ, {"RDASHD": "/r/rdashd", "RDASHD_STARTS": path}):
++                record_start("/c/dashd", argv)  # a test's own binary= (or a node the mask leaves)
++                self.assertFalse(os.path.exists(path))
++                record_start("/r/rdashd", argv)
++                record_start("/r/rdashd", argv)
++            with open(path, encoding="utf8") as f:
++                self.assertEqual(f.read(), "rpc_bind.py --ipv4\nrpc_bind.py --ipv4\n")
+diff --git a/test/functional/test_framework/test_framework.py b/test/functional/test_framework/test_framework.py
+index 20f9e57837222b536940260c4d30c6cf924fe423..d29e1393c05c577b33269b3daa443ea4386ec258 100755
+--- a/test/functional/test_framework/test_framework.py
++++ b/test/functional/test_framework/test_framework.py
+@@ -38,6 +38,7 @@ from .messages import (
+ )
+ from .script import hash160
+ from .p2p import NetworkThread
++from .rust_nodes import RustNodes
+ from .test_node import TestNode
+ from .util import (
+     PortSeed,
+@@ -231,6 +232,8 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
+                             help="use BIP324 v2 connections between all nodes by default")
+         parser.add_argument("--v1transport", dest="v1transport", default=False, action="store_true",
+                             help="Explicitly use v1 transport (can be used to overwrite global --v2transport option)")
++        parser.add_argument("--rust-nodes", dest="rust_nodes", default=None,
++                            help="node indexes that run rdashd (RDASHD): 'all' or e.g. '0,2-3'; overrides RDASHD_NODES")
+ 
+         self.add_options(parser)
+         self.options = parser.parse_args()
+@@ -297,6 +300,7 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
+         config = self.config
+ 
+         self.set_binary_paths()
++        self.rust_nodes = RustNodes.from_env(self.options.rust_nodes)
+ 
+         self.extra_args_from_options = self.options.dashd_extra_args
+ 
+@@ -554,16 +558,19 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
+                 extra_args[i] = extra_args[i] + ["-whitelist=noban,in,out@127.0.0.1"]
+         if versions is None:
+             versions = [None] * num_nodes
++        old_num_nodes = len(self.nodes)
++        # Nodes whose binary the framework picks may run rdashd (rust_nodes.py).
++        defaults = [self.rust_nodes.binaries(old_num_nodes + i, self.options.bitcoind, self.options.bitcoincli) for i in range(num_nodes)]
+         if binary is None:
+-            binary = [get_bin_from_version(v, 'dashd', self.options.bitcoind) for v in versions]
++            binary = [get_bin_from_version(v, 'dashd', d[0]) for v, d in zip(versions, defaults)]
+         if binary_cli is None:
+-            binary_cli = [get_bin_from_version(v, 'dash-cli', self.options.bitcoincli) for v in versions]
++            binary_cli = [get_bin_from_version(v, 'dash-cli', d[1] if binary[i] == d[0] else self.options.bitcoincli)
++                          for i, (v, d) in enumerate(zip(versions, defaults))]
+         assert_equal(len(extra_confs), num_nodes)
+         assert_equal(len(extra_args), num_nodes)
+         assert_equal(len(versions), num_nodes)
+         assert_equal(len(binary), num_nodes)
+         assert_equal(len(binary_cli), num_nodes)
+-        old_num_nodes = len(self.nodes)
+         for i in range(num_nodes):
+             test_node_i = TestNode(
+                 old_num_nodes + i,
+@@ -589,6 +596,7 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
+                 uses_wallet=self.uses_wallet,
+             )
+             self.nodes.append(test_node_i)
++            self.rust_nodes.adapt(test_node_i)
+             if not test_node_i.version_is_at_least(160000):
+                 # adjust conf for pre 16
+                 test_node_i.replace_in_config([('[regtest]', '')])
+@@ -600,11 +608,12 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
+             extra_confs = [[]]
+         if extra_args is None:
+             extra_args = [[]]
++        old_num_nodes = len(self.nodes)
++        default_bin, default_cli = self.rust_nodes.binaries(old_num_nodes, self.options.bitcoind, self.options.bitcoincli)
+         if binary is None:
+-            binary = [self.options.bitcoind]
++            binary = [default_bin]
+         assert_equal(len(extra_confs), 1)
+         assert_equal(len(binary), 1)
+-        old_num_nodes = len(self.nodes)
+ 
+         p0 = old_num_nodes
+         p1 = get_datadir_path(self.options.tmpdir, old_num_nodes)
+@@ -614,7 +623,7 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
+         p5 = self.rpc_timeout
+         p6 = self.options.timeout_factor
+         p7 = binary[0]
+-        p8 = self.options.bitcoincli
++        p8 = default_cli if binary[0] == default_bin else self.options.bitcoincli
+         p9 = self.mocktime
+         p10 = self.options.coveragedir
+         p11 = self.options.tmpdir
+@@ -626,6 +635,7 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
+ 
+         t_node = TestNode(p0, p1, p2, chain=p3, rpchost=p4, timewait=p5, timeout_factor=p6, bitcoind=p7, bitcoin_cli=p8, mocktime=p9, coverage_dir=p10, cwd=p11, extra_conf=p12, extra_args=p13, use_cli=p14, start_perf=p15, use_valgrind=p16)
+         self.nodes.append(t_node)
++        self.rust_nodes.adapt(t_node)
+         return t_node
+ 
+     # TODO: move it to DashTestFramework where it belongs
+@@ -970,6 +980,7 @@ class BitcoinTestFramework(metaclass=BitcoinTestMetaClass):
+                     rpchost=None,
+                     timewait=self.rpc_timeout,
+                     timeout_factor=self.options.timeout_factor,
++                    # Always dashd, whatever --rust-nodes says (rust_nodes.py).
+                     bitcoind=self.options.bitcoind,
+                     bitcoin_cli=self.options.bitcoincli,
+                     mocktime=self.mocktime,
+diff --git a/test/functional/test_framework/test_node.py b/test/functional/test_framework/test_node.py
+index 329abe68c484a9aca9681eba2a9ab73206530391..dfb7a3e4aeec4c192c931ae5364e5f20f9dd14e9 100755
+--- a/test/functional/test_framework/test_node.py
++++ b/test/functional/test_framework/test_node.py
+@@ -29,6 +29,7 @@ from .authproxy import (
+ from .descriptors import descsum_create
+ from .messages import NODE_P2P_V2
+ from .p2p import P2P_SERVICES, P2P_SUBVERSION
++from .rust_nodes import adapt_message, record_start
+ from .util import (
+     MAX_NODES,
+     assert_equal,
+@@ -279,6 +280,7 @@ class TestNode():
+             subp_env.update(env)
+ 
+         self.process = subprocess.Popen(all_args, env=subp_env, stdout=stdout, stderr=stderr, cwd=cwd, **kwargs)
++        record_start(self.binary)
+ 
+         self.running = True
+         self.log.debug("dashd started, waiting for RPC to come up")
+@@ -668,6 +670,7 @@ class TestNode():
+         Will throw if dashd starts without an error.
+         Will throw if an expected_msg is provided and it does not match dashd's stdout."""
+         assert not self.running
++        expected_msg = adapt_message(expected_msg, self.binary)
+         with tempfile.NamedTemporaryFile(dir=self.stderr_dir, delete=False) as log_stderr, \
+              tempfile.NamedTemporaryFile(dir=self.stdout_dir, delete=False) as log_stdout:
+             try:
+diff --git a/test/functional/test_framework/util.py b/test/functional/test_framework/util.py
+index 18c86d5ef90bfbea63883daba3b5381402bf203c..2e3b5d75ee1148aba6de979b1db0ddadf2ed4c07 100644
+--- a/test/functional/test_framework/util.py
++++ b/test/functional/test_framework/util.py
+@@ -23,6 +23,7 @@ import urllib.parse
+ 
+ from . import coverage
+ from .authproxy import AuthServiceProxy, JSONRPCException
++from .rust_nodes import default_datadir_name
+ from typing import Callable, Optional, Tuple
+ 
+ logger = logging.getLogger("TestFramework.utils")
+@@ -464,7 +465,7 @@ def get_temp_default_datadir(temp_dir: pathlib.Path) -> Tuple[dict, pathlib.Path
+         if sys.platform == "darwin":
+             datadir = temp_dir / "Library/Application Support/DashCore"
+         else:
+-            datadir = temp_dir / ".dashcore"
++            datadir = temp_dir / default_datadir_name()
+     return env, datadir
+ 
+ 
+diff --git a/test/functional/test_runner.py b/test/functional/test_runner.py
+index 001ae3b0d3349e8dc6eea413b12573ecae50cc34..8b5e7e32d10e697b0d7093b50b3a0befdd6ae690 100755
+--- a/test/functional/test_runner.py
++++ b/test/functional/test_runner.py
+@@ -83,6 +83,7 @@ TEST_FRAMEWORK_MODULES = [
+     "crypto.muhash",
+     "crypto.poly1305",
+     "crypto.ripemd160",
++    "rust_nodes",
+     "script",
+     "segwit_addr",
+ ]
