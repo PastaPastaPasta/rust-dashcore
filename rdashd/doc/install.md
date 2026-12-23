@@ -1,0 +1,50 @@
+# Installing rdashd
+
+The release archives are for Linux on x86_64 and aarch64 with glibc 2.31 or later (Debian 11, Ubuntu
+20.04). The binaries load no other library.
+
+## As a service
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+tar -xzf rdashd-<version>-x86_64-linux-gnu.tar.gz
+cd rdashd-<version>
+sudo install -m 0755 bin/rdashd bin/rdash-cli bin/rdash-wallet /usr/bin/
+sudo install -m 0644 share/rdashd.service /lib/systemd/system/
+sudo useradd --system --user-group --home-dir /var/lib/rdashd --shell /usr/sbin/nologin rdashd
+sudo install -d -m 0710 -g rdashd /etc/rdashd
+sudo test -e /etc/rdashd/dash.conf ||
+  sudo install -m 0640 -g rdashd /dev/null /etc/rdashd/dash.conf   # then add your settings
+sudo systemctl daemon-reload
+sudo systemctl enable --now rdashd
+```
+
+`systemctl start` returns once the node has started. Then ask it something:
+
+```bash
+sudo -u rdashd rdash-cli -conf=/etc/rdashd/dash.conf -datadir=/var/lib/rdashd getblockchaininfo
+```
+
+| Path | What |
+|---|---|
+| `/etc/rdashd/dash.conf` | Your settings. The service's user can read it, other users can't |
+| `/var/lib/rdashd` | The data directory |
+| `/lib/systemd/system/rdashd.service` | Replaced by the next release: change it with `sudo systemctl edit rdashd` |
+
+To move from Dash Core, import its blocks before the first start: see [migrate.md](migrate.md).
+
+## Without a service
+
+```bash
+bin/rdashd -daemonwait
+bin/rdash-cli getblockchaininfo
+bin/rdash-cli stop
+```
+
+This uses `~/.rdashcore` for data and `~/.rdashcore/dash.conf` for settings. `-daemonwait` returns once
+the node has started, and with a non-zero exit code if it couldn't.
+
+## macOS
+
+There is no release archive for macOS. `contrib/node/release/org.dash.rdashd.plist` is a launchd agent
+for a build of your own.
