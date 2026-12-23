@@ -1,0 +1,844 @@
+//! SPV mode's RPC handlers over the client and its event caches (SB18 S3).
+//!
+//! Every handler that touches the SPV runtime, store or wallet goes through [`RpcSlot::call`]
+//! (`spv_call`), which bounds the wait, aborts the task on expiry and drops the client handle
+//! before sending its answer so shutdown's `Arc::try_unwrap` succeeds.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant};
+
+use dash_clock::{Clock as _, SystemClock};
+use dash_consensus::primitives::decode_block;
+use dash_consensus::{BlsCtx, CoreSerialize as _};
+use dash_primitives::{BlockHash, TxHash};
+use dash_rpc_spec::{Class, Gating, RpcCommand};
+use dash_spv::{HeaderInfo, SyncState};
+use dashd_node::rpc::DEFAULT_SOCKET_EVENTS;
+use dashd_node::warnings::Warnings;
+use dashd_rpc::UniValue;
+use dashd_rpc::blockchain::{
+    BestChainLock, BlockReadError, HeaderFacts, TipInfo, best_chainlock_to_json, block_read_error,
+    blockchain_info_to_json, format_getblock_result, format_getblockheader_result,
+    parse_getblock_args, parse_getblockheader_args,
+};
+use dashd_rpc::core_write::TxJsonParams;
+use dashd_rpc::dash::mnsync_status_to_json;
+use dashd_rpc::mempool::{max_fee_exceeded_error, parse_sendrawtransaction_args};
+use dashd_rpc::peers::{ConnectionCounts, NetworkInfo, NetworkReach, network_info_to_json};
+use dashd_rpc::protocol::{
+    RPC_DESERIALIZATION_ERROR, RPC_INTERNAL_ERROR, RPC_INVALID_PARAMETER, RPC_TRANSACTION_ERROR,
+    RpcError,
+};
+use dashd_rpc::rawtransaction::{IsLockView, IsReadFailed};
+use dashd_rpc::request::{get_int_i32, param};
+use dashd_rpc::server::{Command, NodeControl, RpcServer};
+use dashd_rpc::warnings::NodeWarnings as _;
+use key_wallet::managed_account::managed_account_trait::ManagedAccountTrait as _;
+use key_wallet::managed_account::managed_account_type::ManagedAccountType;
+use key_wallet::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface as _;
+use key_wallet_manager::WalletInterface as _;
+
+use super::events::SpvCache;
+use super::{Shared, SpvClient, Wallets};
+
+pub(super) const CALL_BOUND: Duration = Duration::from_secs(10);
+pub(super) const BROADCAST_BOUND: Duration = Duration::from_secs(30);
+const STALL_POLL: Duration = Duration::from_secs(1);
+const ABORT_DRAIN: Duration = Duration::from_millis(50);
+pub(super) const NOT_RESPONDING: &str = "SPV client not responding";
+
+/// Core's `MASTERNODE_SYNC_BLOCKCHAIN` / `MASTERNODE_SYNC_FINISHED`.
+const MASTERNODE_SYNC_BLOCKCHAIN: i32 = 1;
+const MASTERNODE_SYNC_FINISHED: i32 = 999;
+
+/// Hidden spec for `getspvinfo` (omitted from `help`'s overview).
+static GETSPVINFO_SPEC: RpcCommand = RpcCommand {
+    name: "getspvinfo",
+    category: "hidden",
+    whitelist_name: "getspvinfo",
+    gating: Gating::Always,
+    class: Class::Wont,
+    args: &[],
+    help: "getspvinfo\n\nReturns cached SPV client sync progress, peer count and wallet receive \
+           addresses.\n",
+};
+
+/// Static client and chain parameters captured once at `SpvNode::start`.
+#[derive(Clone)]
+pub(super) struct SpvStaticInfo {
+    pub(super) chain_name: String,
+    pub(super) genesis_time: i64,
+    pub(super) spv_dir: PathBuf,
+    pub(super) tx_json: TxJsonParams,
+    pub(super) subversion: String,
+    pub(super) local_services: u64,
+    pub(super) local_relay: bool,
+    pub(super) filters_enabled: bool,
+    pub(super) has_wallet: bool,
+}
+
+type ClientTarget = (Arc<SpvClient>, tokio::runtime::Handle);
+
+/// Shared state between `SpvNode`, `RdashdEvents` and the registered RPC handlers.
+pub(super) struct RpcSlot {
+    target: Mutex<Option<ClientTarget>>,
+    info: Mutex<Option<SpvStaticInfo>>,
+    shared: Arc<Shared>,
+    cache: Arc<SpvCache>,
+    warnings: Arc<Warnings>,
+}
+
+impl RpcSlot {
+    pub(super) fn new(shared: Arc<Shared>, cache: Arc<SpvCache>, warnings: Arc<Warnings>) -> Self {
+        Self {
+            target: Mutex::new(None),
+            info: Mutex::new(None),
+            shared,
+            cache,
+            warnings,
+        }
+    }
+
+    pub(super) fn cache(&self) -> Arc<SpvCache> {
+        Arc::clone(&self.cache)
+    }
+
+    pub(super) fn attach(
+        &self,
+        client: Arc<SpvClient>,
+        runtime: tokio::runtime::Handle,
+        info: SpvStaticInfo,
+    ) {
+        *self.info.lock().unwrap_or_else(PoisonError::into_inner) = Some(info);
+        *self.target.lock().unwrap_or_else(PoisonError::into_inner) = Some((client, runtime));
+    }
+
+    pub(super) fn detach(&self) {
+        self.target.lock().unwrap_or_else(PoisonError::into_inner).take();
+        self.info.lock().unwrap_or_else(PoisonError::into_inner).take();
+    }
+
+    pub(super) fn is_running(&self) -> bool {
+        self.target
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|(client, _)| client.is_running())
+    }
+
+    pub(super) fn info(&self) -> Result<SpvStaticInfo, RpcError> {
+        self.info.lock().unwrap_or_else(PoisonError::into_inner).clone().ok_or_else(not_responding)
+    }
+
+    pub(super) fn processed_cap(&self) -> Result<Option<u32>, RpcError> {
+        Ok(self.processed_cap_for(self.info()?.filters_enabled))
+    }
+
+    pub(super) fn processed_cap_for(&self, filters_enabled: bool) -> Option<u32> {
+        filters_enabled
+            .then(|| self.cache.progress().filters().map(|f| f.committed_height()).unwrap_or(0))
+    }
+
+    /// Runs `f` on the client's runtime with `bound`. The only way an RPC handler reaches the
+    /// client.
+    pub(super) fn call<T, F, Fut>(&self, bound: Duration, f: F) -> Result<T, RpcError>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<SpvClient>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, RpcError>> + Send + 'static,
+    {
+        call_bounded(&self.target, &self.shared.runtime_stalled, bound, f)
+    }
+}
+
+fn not_responding() -> RpcError {
+    RpcError::new(RPC_INTERNAL_ERROR, NOT_RESPONDING)
+}
+
+fn store_err(e: impl std::fmt::Display) -> RpcError {
+    RpcError::new(RPC_INTERNAL_ERROR, e.to_string())
+}
+
+/// Core of `spv_call`, generic over the client type for unit testing without a full client.
+fn call_bounded<C, T, F, Fut>(
+    slot: &Mutex<Option<(Arc<C>, tokio::runtime::Handle)>>,
+    stalled: &AtomicBool,
+    bound: Duration,
+    f: F,
+) -> Result<T, RpcError>
+where
+    C: Send + Sync + 'static,
+    T: Send + 'static,
+    F: FnOnce(Arc<C>) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, RpcError>> + Send + 'static,
+{
+    if stalled.load(Ordering::SeqCst) {
+        return Err(not_responding());
+    }
+    let (client, runtime) = {
+        let guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.as_ref().map(|(c, rt)| (Arc::clone(c), rt.clone()))
+    }
+    .ok_or_else(not_responding)?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let task = runtime.spawn(async move {
+        let answer = {
+            let fut = f(client);
+            fut.await
+        };
+        let _ = tx.send(answer);
+    });
+    let deadline = Instant::now() + bound;
+    loop {
+        let now = Instant::now();
+        if stalled.load(Ordering::SeqCst) || now >= deadline {
+            task.abort();
+            if !stalled.load(Ordering::SeqCst) {
+                let _ = rx.recv_timeout(ABORT_DRAIN);
+            }
+            return Err(not_responding());
+        }
+        let step = (deadline - now).min(STALL_POLL);
+        match rx.recv_timeout(step) {
+            Ok(answer) => return answer,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(not_responding()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+/// Registers SPV mode's chain and network commands on `table`.
+pub(super) fn register(table: &Arc<RpcServer>, state: Arc<RpcSlot>) {
+    let s = Arc::clone(&state);
+    table.append_command(Command::new("getblockcount", move |_| getblockcount(&s)));
+    let s = Arc::clone(&state);
+    table.append_command(Command::new("getbestblockhash", move |_| getbestblockhash(&s)));
+    let s = Arc::clone(&state);
+    table.append_command(Command::new("getblockhash", move |r| getblockhash(&s, &r.params)));
+    let s = Arc::clone(&state);
+    table.append_command(Command::new("getblockheader", move |r| getblockheader(&s, &r.params)));
+    let s = Arc::clone(&state);
+    table.append_command(Command::new("getblockchaininfo", move |_| getblockchaininfo(&s)));
+    let s = Arc::clone(&state);
+    let control = Arc::clone(table.control());
+    table.append_command(Command::new("getblock", move |r| getblock(&s, &*control, &r.params)));
+    let s = Arc::clone(&state);
+    table.append_command(Command::new("getbestchainlock", move |_| getbestchainlock(&s)));
+    let s = Arc::clone(&state);
+    table.append_command(Command::new("getconnectioncount", move |_| getconnectioncount(&s)));
+    let s = Arc::clone(&state);
+    table.append_command(Command::new("getnetworkinfo", move |_| getnetworkinfo(&s)));
+    let s = Arc::clone(&state);
+    table.append_command(Command::new("getpeerinfo", move |_| getpeerinfo(&s)));
+    let s = Arc::clone(&state);
+    table.append_command(Command::new("sendrawtransaction", move |r| {
+        sendrawtransaction(&s, &r.params)
+    }));
+    let s = Arc::clone(&state);
+    table.append_command(Command::new("mnsync", move |r| mnsync(&s, &r.params)));
+    table.append_command(Command::with_spec(&GETSPVINFO_SPEC, move |_| getspvinfo(&state)));
+}
+
+fn header_facts(info: HeaderInfo, n_tx: u32) -> HeaderFacts {
+    HeaderFacts {
+        hash: info.hash,
+        header: info.header,
+        height: info.height,
+        confirmations: info.confirmations,
+        median_time_past: info.median_time_past,
+        chain_work: info.chain_work,
+        n_tx,
+        next: info.next,
+        chainlock: info.chainlock,
+    }
+}
+
+/// No-op InstantSend view for `getblock` verbosity 2/3 in SPV mode (SPV keeps no node IS store).
+struct NoIsLocks;
+
+impl IsLockView for NoIsLocks {
+    fn is_locked(&self, _: &TxHash) -> Result<bool, IsReadFailed> {
+        Ok(false)
+    }
+
+    fn lock_count(&self) -> usize {
+        0
+    }
+
+    fn has_manager(&self) -> bool {
+        false
+    }
+
+    fn lock_by_txid(&self, _: &TxHash) -> Result<Option<dash_evo::locks::IsdLock>, IsReadFailed> {
+        Ok(None)
+    }
+}
+
+fn getblockcount(state: &RpcSlot) -> Result<UniValue, RpcError> {
+    let cap = state.processed_cap()?;
+    let tip = state
+        .call(CALL_BOUND, move |c| async move { c.processed_tip(cap).await.map_err(store_err) })?
+        .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "No blocks in chain"))?;
+    Ok(i64::from(tip.height).into())
+}
+
+fn getbestblockhash(state: &RpcSlot) -> Result<UniValue, RpcError> {
+    let cap = state.processed_cap()?;
+    let tip = state
+        .call(CALL_BOUND, move |c| async move { c.processed_tip(cap).await.map_err(store_err) })?
+        .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "No blocks in chain"))?;
+    Ok(tip.hash.to_string().into())
+}
+
+fn getblockhash(state: &RpcSlot, params: &UniValue) -> Result<UniValue, RpcError> {
+    let height = get_int_i32(param(params, 0))?;
+    if height < 0 {
+        return Err(RpcError::new(RPC_INVALID_PARAMETER, "Block height out of range"));
+    }
+    let cap = state.processed_cap()?;
+    let h = height as u32;
+    let hash = state
+        .call(
+            CALL_BOUND,
+            move |c| async move { c.active_hash_up_to(h, cap).await.map_err(store_err) },
+        )?
+        .ok_or_else(|| RpcError::new(RPC_INVALID_PARAMETER, "Block height out of range"))?;
+    Ok(hash.to_string().into())
+}
+
+fn getblockheader(state: &RpcSlot, params: &UniValue) -> Result<UniValue, RpcError> {
+    let (hash, verbose) = parse_getblockheader_args(params)?;
+    let cap = state.processed_cap()?;
+    let info = state
+        .call(
+            CALL_BOUND,
+            move |c| async move { c.header_info(hash, cap).await.map_err(store_err) },
+        )?
+        .ok_or_else(|| block_read_error(BlockReadError::NotFound))?;
+    Ok(format_getblockheader_result(&header_facts(info, 0), verbose))
+}
+
+fn getblockchaininfo(state: &RpcSlot) -> Result<UniValue, RpcError> {
+    let info = state.info()?;
+    let cap = state.processed_cap_for(info.filters_enabled);
+    let synced = state.cache.progress().is_synced();
+    let tip = state
+        .call(CALL_BOUND, move |c| async move { c.processed_tip(cap).await.map_err(store_err) })?
+        .ok_or_else(|| RpcError::new(RPC_INTERNAL_ERROR, "No blocks in chain"))?;
+    let now = SystemClock.node_now().secs();
+    let verification_progress =
+        verification_progress_from_time(info.genesis_time, i64::from(tip.header.time()), now);
+    let tip_info = TipInfo {
+        height: tip.height,
+        hash: tip.hash,
+        bits: tip.header.bits(),
+        time: tip.header.time(),
+        median_time_past: tip.median_time_past,
+        headers: tip.header_tip,
+        verification_progress,
+        initial_block_download: !synced,
+        chain_work: tip.chain_work,
+        prune: None,
+    };
+    let size_on_disk = dir_size(&info.spv_dir);
+    let warnings = state.warnings.get_warnings(false);
+    Ok(blockchain_info_to_json(&info.chain_name, &tip_info, size_on_disk, None, &warnings))
+}
+
+fn getblock(
+    state: &RpcSlot,
+    control: &dyn NodeControl,
+    params: &UniValue,
+) -> Result<UniValue, RpcError> {
+    let (hash, verbosity) = parse_getblock_args(params)?;
+    let info = state.info()?;
+    let cap = state.processed_cap_for(info.filters_enabled);
+    let (hdr, hashed_block) = state.call(CALL_BOUND, move |c| async move {
+        let hdr = c
+            .header_info(hash, cap)
+            .await
+            .map_err(store_err)?
+            .ok_or_else(|| block_read_error(BlockReadError::NotFound))?;
+        if !hdr.is_active {
+            return Err(block_read_error(BlockReadError::NotOnDisk));
+        }
+        let block = c
+            .stored_block_at(hdr.height)
+            .await
+            .map_err(store_err)?
+            .filter(|b| b.hash().as_byte_array() == hash.as_bytes())
+            .ok_or_else(|| block_read_error(BlockReadError::NotOnDisk))?;
+        Ok((hdr, block))
+    })?;
+    let raw = dashcore::consensus::serialize(hashed_block.block());
+    let mut cursor = raw.as_slice();
+    let block = decode_block(&mut cursor)
+        .map_err(|e| RpcError::new(RPC_INTERNAL_ERROR, format!("Stored block decode failed: {e}")))?
+        .into_value();
+    let facts = header_facts(hdr, block.txs().len() as u32);
+    format_getblock_result(
+        control,
+        &NoIsLocks,
+        &facts,
+        &block,
+        verbosity,
+        None,
+        &info.tx_json,
+        BlsCtx::BASIC,
+    )
+}
+
+fn getbestchainlock(state: &RpcSlot) -> Result<UniValue, RpcError> {
+    let best = state.call(CALL_BOUND, move |c| async move {
+        let Some(cl) = c.best_verified_chainlock().await else {
+            return Ok(None);
+        };
+        let block_hash = BlockHash::from(*cl.block_hash.as_byte_array());
+        let known_block = c.header_info(block_hash, None).await.map_err(store_err)?.is_some();
+        Ok(Some(BestChainLock {
+            height: cl.block_height as i32,
+            block_hash,
+            sig: cl.signature.to_bytes(),
+            known_block,
+        }))
+    })?;
+    best_chainlock_to_json(best)
+}
+
+fn getconnectioncount(state: &RpcSlot) -> Result<UniValue, RpcError> {
+    let _ = state.info()?;
+    Ok((state.cache.peer_count() as u64).into())
+}
+
+fn getpeerinfo(state: &RpcSlot) -> Result<UniValue, RpcError> {
+    let _ = state.info()?;
+    let mut arr = UniValue::new_array();
+    for peer in state.cache.peers() {
+        let mut obj = UniValue::new_object();
+        obj.push_kv_end("id", peer.id.into());
+        obj.push_kv_end("addr", peer.addr.to_string().into());
+        obj.push_kv_end("inbound", false.into());
+        obj.push_kv_end("conntime", peer.conntime.into());
+        arr.push_back(obj);
+    }
+    Ok(arr)
+}
+
+fn sendrawtransaction(state: &RpcSlot, params: &UniValue) -> Result<UniValue, RpcError> {
+    let args = parse_sendrawtransaction_args(params)?;
+    let txid = args.tx.txid();
+    let raw = args.tx.core_serialize();
+    let dashcore_tx: dashcore::Transaction =
+        dashcore::consensus::deserialize(&raw).map_err(|_| {
+            RpcError::new(
+                RPC_DESERIALIZATION_ERROR,
+                "TX decode failed. Make sure the tx has at least one input.",
+            )
+        })?;
+    let max_tx_fee = args.max_tx_fee;
+    state.call(BROADCAST_BOUND, move |c| async move {
+        if max_tx_fee > 0 {
+            let fee = {
+                let wallets = c.wallet().read().await;
+                wallet_owned_tx_fee(&wallets, &dashcore_tx)
+            };
+            if let Some(fee) = fee
+                && fee > max_tx_fee as u128
+            {
+                return Err(max_fee_exceeded_error());
+            }
+        }
+        c.broadcast_transaction(&dashcore_tx)
+            .await
+            .map_err(|e| RpcError::new(RPC_TRANSACTION_ERROR, e.to_string()))?;
+        Ok(())
+    })?;
+    Ok(txid.to_string().into())
+}
+
+/// Computes `tx`'s fee in duffs when the wallet owns every input; returns `None` when any input
+/// is not wallet-owned or no wallet is loaded.
+fn wallet_owned_tx_fee(wallets: &Wallets, tx: &dashcore::Transaction) -> Option<u128> {
+    if tx.input.is_empty() || wallets.wallet_count() == 0 {
+        return None;
+    }
+    let utxos = wallets.get_all_utxos();
+    let mut total_in = 0u128;
+    for input in &tx.input {
+        let outpoint = input.previous_output;
+        let value = utxos
+            .iter()
+            .find(|u| u.outpoint == outpoint)
+            .map(|u| u.txout.value)
+            .or_else(|| wallet_history_output_value(wallets, outpoint))?;
+        total_in = total_in.checked_add(u128::from(value))?;
+    }
+    let mut total_out = 0u128;
+    for output in &tx.output {
+        total_out = total_out.checked_add(u128::from(output.value))?;
+    }
+    Some(total_in.saturating_sub(total_out))
+}
+
+fn wallet_history_output_value(wallets: &Wallets, outpoint: dashcore::OutPoint) -> Option<u64> {
+    for info in wallets.get_all_wallet_infos().values() {
+        let scripts = info.monitored_script_pubkeys();
+        for record in info.transaction_history() {
+            if record.txid == outpoint.txid
+                && let Some(txout) = record.transaction.output.get(outpoint.vout as usize)
+                && scripts.contains(&txout.script_pubkey)
+            {
+                return Some(txout.value);
+            }
+        }
+    }
+    None
+}
+
+fn getnetworkinfo(state: &RpcSlot) -> Result<UniValue, RpcError> {
+    let info = state.info()?;
+    let peers = state.cache.peer_count() as u64;
+    let net_info = NetworkInfo {
+        version: dashd_node::CLIENT_VERSION,
+        build_version: dashd_node::FULL_VERSION.to_owned(),
+        subversion: info.subversion,
+        protocol_version: dashd_p2p::fingerprint::PROTOCOL_VERSION.get(),
+        local_services: info.local_services,
+        local_relay: info.local_relay,
+        time_offset: 0,
+        network_active: true,
+        connections: ConnectionCounts {
+            inbound: 0,
+            outbound: peers,
+        },
+        connections_mn: ConnectionCounts::default(),
+        socket_events: DEFAULT_SOCKET_EVENTS,
+        networks: vec![
+            NetworkReach {
+                name: "ipv4",
+                reachable: true,
+                proxy: None,
+            },
+            NetworkReach {
+                name: "ipv6",
+                reachable: true,
+                proxy: None,
+            },
+            NetworkReach {
+                name: "onion",
+                reachable: false,
+                proxy: None,
+            },
+            NetworkReach {
+                name: "i2p",
+                reachable: false,
+                proxy: None,
+            },
+            NetworkReach {
+                name: "cjdns",
+                reachable: false,
+                proxy: None,
+            },
+        ],
+        relay_fees: None,
+        local_addresses: Vec::new(),
+    };
+    Ok(network_info_to_json(&net_info, &*state.warnings))
+}
+
+fn mnsync(state: &RpcSlot, params: &UniValue) -> Result<UniValue, RpcError> {
+    let mode = param(params, 0).get_str()?;
+    if mode != "status" {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!("mnsync '{mode}' is not supported in SPV mode"),
+        ));
+    }
+    let _ = state.info()?;
+    let snap = state.cache.progress_snapshot();
+    let is_synced = snap.progress.is_synced();
+    let (asset_id, asset_name) = if is_synced {
+        (MASTERNODE_SYNC_FINISHED, "MASTERNODE_SYNC_FINISHED")
+    } else {
+        (MASTERNODE_SYNC_BLOCKCHAIN, "MASTERNODE_SYNC_BLOCKCHAIN")
+    };
+    Ok(mnsync_status_to_json(asset_id, asset_name, snap.asset_start_time, 0, is_synced, is_synced))
+}
+
+fn sync_state_name(state: Option<SyncState>) -> &'static str {
+    match state {
+        Some(SyncState::WaitForEvents) => "WaitForEvents",
+        Some(SyncState::WaitingForConnections) => "WaitingForConnections",
+        Some(SyncState::Syncing) => "Syncing",
+        Some(SyncState::Synced) => "Synced",
+        Some(SyncState::Error) => "Error",
+        None => "Disabled",
+    }
+}
+
+fn wallet_spv_info(wallets: &Wallets) -> (u32, Vec<String>) {
+    let synced_height = wallets.synced_height();
+    let mut addresses = Vec::new();
+    for info in wallets.get_all_wallet_infos().values() {
+        let Some(account) = info.accounts().standard_bip44_accounts.get(&0) else {
+            continue;
+        };
+        if let ManagedAccountType::Standard {
+            external_addresses,
+            ..
+        } = account.managed_account_type()
+        {
+            addresses
+                .extend(external_addresses.unused_addresses().into_iter().map(|a| a.to_string()));
+        }
+    }
+    (synced_height, addresses)
+}
+
+fn getspvinfo(state: &RpcSlot) -> Result<UniValue, RpcError> {
+    let info = state.info()?;
+    let progress = state.cache.progress();
+    let peers = state.cache.peer_count() as u64;
+    let running = state.is_running();
+    let (wallet_synced_height, receive_addresses) = if info.has_wallet {
+        state.call(CALL_BOUND, move |c| async move {
+            let wallets = c.wallet().read().await;
+            Ok(wallet_spv_info(&wallets))
+        })?
+    } else {
+        (0, Vec::new())
+    };
+    let mut o = UniValue::new_object();
+    o.push_kv_end(
+        "headers",
+        u64::from(progress.headers().map(|h| h.current_height()).unwrap_or(0)).into(),
+    );
+    o.push_kv_end(
+        "filter_headers",
+        u64::from(progress.filter_headers().map(|fh| fh.current_height()).unwrap_or(0)).into(),
+    );
+    o.push_kv_end(
+        "filters_committed",
+        u64::from(progress.filters().map(|f| f.committed_height()).unwrap_or(0)).into(),
+    );
+    o.push_kv_end(
+        "masternodes",
+        sync_state_name(progress.masternodes().ok().map(|m| m.state())).into(),
+    );
+    o.push_kv_end(
+        "chainlock_height",
+        u64::from(progress.chainlocks().map(|c| c.best_validated_height()).unwrap_or(0)).into(),
+    );
+    o.push_kv_end("wallet_synced_height", u64::from(wallet_synced_height).into());
+    o.push_kv_end("synced", progress.is_synced().into());
+    o.push_kv_end("mempool", sync_state_name(progress.mempool().ok().map(|m| m.state())).into());
+    o.push_kv_end("peers", peers.into());
+    o.push_kv_end("running", running.into());
+    o.push_kv_end(
+        "receive_addresses",
+        UniValue::Arr(receive_addresses.into_iter().map(Into::into).collect()),
+    );
+    Ok(o)
+}
+
+/// Estimates verification progress in `[0.0, 1.0]` from the processed tip header timestamp.
+fn verification_progress_from_time(genesis_time: i64, header_time: i64, now: i64) -> f64 {
+    if now <= genesis_time || header_time >= now {
+        return 1.0;
+    }
+    if header_time <= genesis_time {
+        return 0.0;
+    }
+    ((header_time - genesis_time) as f64 / (now - genesis_time) as f64).clamp(0.0, 1.0)
+}
+
+/// Total size in bytes of files under `dir`.
+fn dir_size(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            total = total.saturating_add(dir_size(&entry.path()));
+        } else if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+    }
+
+    #[test]
+    fn spv_call_stalled_empty_ok_and_timeout_restore_handle_count() {
+        let rt = test_runtime();
+        let handle = Arc::new(42u32);
+        let slot = Mutex::new(None);
+        let stalled = AtomicBool::new(false);
+
+        // Empty slot fails immediately.
+        let err = call_bounded(&slot, &stalled, Duration::from_secs(1), |_: Arc<u32>| async {
+            Ok::<_, RpcError>(1)
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), RPC_INTERNAL_ERROR);
+        assert!(format!("{err:?}").contains(NOT_RESPONDING));
+
+        // Attach handle (count becomes 2: local + slot).
+        *slot.lock().unwrap() = Some((Arc::clone(&handle), rt.handle().clone()));
+        assert_eq!(Arc::strong_count(&handle), 2);
+
+        // Normal completion drops the task's clone before returning.
+        let val = call_bounded(&slot, &stalled, Duration::from_secs(1), |c| async move { Ok(*c) })
+            .unwrap();
+        assert_eq!(val, 42);
+        assert_eq!(Arc::strong_count(&handle), 2);
+
+        // Timeout aborts the task and drops its clone so handle count returns to slot + local.
+        let started = Instant::now();
+        let err = call_bounded(&slot, &stalled, Duration::from_millis(60), |c| async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok::<_, RpcError>(*c)
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), RPC_INTERNAL_ERROR);
+        assert!(format!("{err:?}").contains(NOT_RESPONDING));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(Arc::strong_count(&handle), 2, "aborted task must release its client clone");
+
+        // Stalled flag fails immediately without cloning the handle.
+        stalled.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        let err = call_bounded(&slot, &stalled, Duration::from_secs(10), |c| async move {
+            Ok::<_, RpcError>(*c)
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), RPC_INTERNAL_ERROR);
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert_eq!(Arc::strong_count(&handle), 2);
+
+        // Detaching the slot leaves strong_count == 1 (as shutdown's Arc::try_unwrap requires).
+        slot.lock().unwrap().take();
+        assert_eq!(Arc::strong_count(&handle), 1);
+    }
+
+    #[test]
+    fn verification_progress_bounds() {
+        assert_eq!(verification_progress_from_time(100, 100, 200), 0.0);
+        assert_eq!(verification_progress_from_time(100, 150, 200), 0.5);
+        assert_eq!(verification_progress_from_time(100, 200, 200), 1.0);
+        assert_eq!(verification_progress_from_time(100, 250, 200), 1.0);
+        assert_eq!(verification_progress_from_time(200, 100, 150), 1.0);
+    }
+
+    #[test]
+    fn wallet_owned_tx_fee_only_computes_when_all_inputs_are_owned() {
+        use dashcore::hashes::Hash as _;
+        use dashcore::{OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid};
+        use key_wallet::wallet::initialization::WalletAccountCreationOptions;
+        use key_wallet::wallet::managed_wallet_info::transaction_building::AccountTypePreference;
+
+        let mut wallets = Wallets::new(dashcore::Network::Regtest);
+        let id = wallets
+            .create_wallet_from_mnemonic(
+                "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
+                 abandon about",
+                0,
+                WalletAccountCreationOptions::Default,
+            )
+            .unwrap();
+        let addr =
+            wallets.next_receive_address(&id, 0, AccountTypePreference::BIP44, false).unwrap();
+
+        // Fund the wallet with a synthetic transaction via mempool processing.
+        let funding = Transaction {
+            version: 2,
+            lock_time: 0,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([1; 32]), 0),
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: 100_000_000,
+                script_pubkey: addr.script_pubkey(),
+            }],
+            special_transaction_payload: None,
+        };
+        let rt = test_runtime();
+        rt.block_on(wallets.process_mempool_transaction(&funding, None));
+        let owned_outpoint = OutPoint::new(funding.txid(), 0);
+        let external_outpoint = OutPoint::new(Txid::from_byte_array([9; 32]), 0);
+
+        let all_owned = Transaction {
+            version: 2,
+            lock_time: 0,
+            input: vec![TxIn {
+                previous_output: owned_outpoint,
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: 80_000_000,
+                script_pubkey: ScriptBuf::new(),
+            }],
+            special_transaction_payload: None,
+        };
+        assert_eq!(wallet_owned_tx_fee(&wallets, &all_owned), Some(20_000_000));
+
+        let mixed = Transaction {
+            input: vec![
+                TxIn {
+                    previous_output: owned_outpoint,
+                    ..Default::default()
+                },
+                TxIn {
+                    previous_output: external_outpoint,
+                    ..Default::default()
+                },
+            ],
+            ..all_owned.clone()
+        };
+        assert_eq!(wallet_owned_tx_fee(&wallets, &mixed), None);
+
+        let empty_wallets = Wallets::new(dashcore::Network::Regtest);
+        assert_eq!(wallet_owned_tx_fee(&empty_wallets, &all_owned), None);
+    }
+
+    #[test]
+    fn getspvinfo_spec_is_hidden_and_wallet_info_returns_first_unused_address() {
+        use key_wallet::wallet::initialization::WalletAccountCreationOptions;
+        use key_wallet::wallet::managed_wallet_info::transaction_building::AccountTypePreference;
+
+        assert!(GETSPVINFO_SPEC.is_hidden());
+        assert_eq!(GETSPVINFO_SPEC.name, "getspvinfo");
+
+        let mut wallets = Wallets::new(dashcore::Network::Regtest);
+        let id = wallets
+            .create_wallet_from_mnemonic(
+                "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
+                 abandon about",
+                0,
+                WalletAccountCreationOptions::Default,
+            )
+            .unwrap();
+        let expected_first = wallets
+            .next_receive_address(&id, 0, AccountTypePreference::BIP44, false)
+            .unwrap()
+            .to_string();
+        let (synced, addrs) = wallet_spv_info(&wallets);
+        assert_eq!(synced, 0);
+        assert_eq!(addrs.first().map(String::as_str), Some(expected_first.as_str()));
+    }
+}
