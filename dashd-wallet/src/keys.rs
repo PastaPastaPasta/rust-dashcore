@@ -1,0 +1,953 @@
+//! The wallet's secret keys, which key-wallet holds. No other file of this crate names its types or
+//! `dashcore`'s: a test searches for them.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use dash_consensus::hash::sha256;
+use dash_params::{ChainSetup, Network as Chain};
+use dash_signing::key_io::{Destination, ExtKey, ExtPubKey, Key, hash160};
+use dash_signing::secret::{SecretBytes as KeyBytes, SecretMemory};
+use dashd_lockedpool::Secure;
+use dashd_random::{get_rand_bytes, get_strong_rand_bytes};
+use dashd_wallet_api::{
+    HdSecrets, KeyId, KeyUse, LockState, Pool, SecretBytes, WalletError, WalletKey, flags,
+};
+use key_wallet::crypto::{
+    self, CryptoError, KdfPolicy, RecordKind, SealedRecord, SecretUse, UnlockMode,
+};
+use key_wallet::dashcore::ecdsa::EcdsaSecretKey;
+use key_wallet::dashcore::{PrivateKey, ScriptBuf};
+use key_wallet::mnemonic::{
+    DashCoreMnemonic, MnemonicError, WalletMnemonic, core_check_passphrase,
+};
+use key_wallet::wallet::WalletType;
+use key_wallet::wallet::file::{EntryPart, EntrySecret, WalletParts};
+use key_wallet::wallet::imported::ImportBirth;
+use key_wallet::wallet::initialization::WalletAccountCreationOptions;
+use key_wallet::{
+    AccountCollection, ChildNumber, DerivationPath, ExtendedPrivKey, ExtendedPubKey, Network,
+    Passphrase, Wallet,
+};
+use rusqlite::Connection;
+use rusqlite::types::ValueRef;
+use zeroize::Zeroizing;
+
+use crate::Result;
+use crate::spk::registry::{Source, SourceId};
+use crate::stored::LoadError;
+
+/// The locked pool, for the secret keys that descriptors derive.
+pub(crate) static KEY_MEMORY: SecretMemory = SecretMemory {
+    key: || Box::new(Secure::<32>::zeroed()),
+    hash: || Box::new(Secure::<64>::zeroed()),
+};
+
+/// The seed of a new wallet, as the node's options give it.
+// Core: wallet/init.cpp:111-116
+pub struct HdDefaults {
+    /// `-usehd`, when it is set. Without it a new legacy wallet has an HD chain.
+    pub use_hd: Option<bool>,
+    /// `-hdseed`, when it is set: hex, for a legacy wallet.
+    pub seed: Option<SecretBytes>,
+    /// `-mnemonic`; when empty, the wallet gets a random one.
+    pub mnemonic: SecretBytes,
+    /// `-mnemonicpassphrase`.
+    pub passphrase: SecretBytes,
+    /// `-mnemonicbits`.
+    pub mnemonic_bits: u32,
+    /// `-allow-deprecated-long-mnemonics`.
+    pub allow_long_passphrase: bool,
+}
+
+impl Default for HdDefaults {
+    fn default() -> Self {
+        HdDefaults {
+            use_hd: None,
+            seed: None,
+            mnemonic: SecretBytes::new(Vec::new()),
+            passphrase: SecretBytes::new(Vec::new()),
+            mnemonic_bits: 128,
+            allow_long_passphrase: false,
+        }
+    }
+}
+
+impl HdDefaults {
+    // Core: wallet/wallet.cpp:415-423
+    pub(crate) fn check_passphrase(&self) -> Result<()> {
+        check_passphrase(self.passphrase.as_bytes(), self.allow_long_passphrase)
+            .map_err(WalletError::Wallet)
+    }
+}
+
+/// What Core says about a mnemonic passphrase that is too long for a new seed.
+pub(crate) fn check_passphrase(
+    passphrase: &[u8],
+    allow_long: bool,
+) -> std::result::Result<(), String> {
+    core_check_passphrase(passphrase, allow_long).map_err(|e| e.to_string())
+}
+
+/// `MakeNewKey`: a new random key.
+pub(crate) fn random_key() -> WalletKey {
+    loop {
+        let mut secret = Secure::<32>::zeroed();
+        get_strong_rand_bytes(&mut secret);
+        // None is for a number that is no key.
+        if let Some(key) = WalletKey::new(secret, true) {
+            return key;
+        }
+    }
+}
+
+/// The error of Core's function `place`.
+pub(crate) fn invalid_mnemonic(place: &str) -> WalletError {
+    WalletError::Misc(format!("{place}: invalid mnemonic"))
+}
+
+/// `given`, or a random mnemonic when that is empty.
+fn mnemonic(given: &[u8], bits: u32) -> std::result::Result<DashCoreMnemonic, MnemonicError> {
+    if !given.is_empty() {
+        return DashCoreMnemonic::parse(given);
+    }
+    if !bits.is_multiple_of(32) || !(128..=256).contains(&bits) {
+        return Err(MnemonicError::Bits(bits));
+    }
+    let mut entropy = Secure::<32>::zeroed();
+    get_strong_rand_bytes(&mut entropy);
+    DashCoreMnemonic::from_entropy(&entropy[..bits as usize / 8])
+}
+
+fn network(params: &ChainSetup) -> Network {
+    match params.network {
+        Chain::Main => Network::Mainnet,
+        Chain::Testnet3 => Network::Testnet,
+        Chain::Devnet => Network::Devnet,
+        Chain::Regtest => Network::Regtest,
+    }
+}
+
+fn xpub(key: &ExtendedPubKey) -> Option<ExtPubKey> {
+    let bytes = key.encode_32();
+    ExtPubKey::decode(bytes[4..].try_into().expect("74 bytes after the version"))
+}
+
+/// What a wallet without a seed had in its place.
+pub(crate) struct NoRoot(key_wallet::wallet::encryption::ReplacedRoot);
+
+/// The [`RecordKind::Application`] of a descriptor's secret key.
+const DESCRIPTOR_KEY: u8 = 128;
+
+/// That of an HD seed that did not come from a mnemonic.
+const HD_SEED: u8 = 129;
+
+/// What one derivation of the key from a passphrase takes at least, where the coins are worth
+/// something to somebody.
+const KDF_TIME: Duration = Duration::from_millis(500);
+
+/// How the key is derived from a wallet's passphrase.
+pub(crate) struct Kdf {
+    policy: KdfPolicy,
+    /// Whether what is written is made to take [`KDF_TIME`] on this machine.
+    calibrates: bool,
+    writes: OnceLock<KdfPolicy>,
+}
+
+impl Kdf {
+    pub fn new(params: &ChainSetup) -> Kdf {
+        #[cfg(not(test))]
+        let policy = KdfPolicy::desktop();
+        #[cfg(test)]
+        let policy = KdfPolicy::allow_weak_for_tests();
+        Kdf {
+            policy,
+            calibrates: matches!(params.network, Chain::Main | Chain::Testnet3),
+            writes: OnceLock::new(),
+        }
+    }
+
+    /// A policy that writes more than [`new`](Self::new)'s, and rewrites what that one wrote.
+    #[cfg(test)]
+    pub fn stronger() -> Kdf {
+        let floor = crypto::KdfParams {
+            t: 2,
+            ..crypto::KdfParams::TEST
+        };
+        Kdf {
+            policy: KdfPolicy::weak_for_tests(floor),
+            calibrates: false,
+            writes: OnceLock::new(),
+        }
+    }
+
+    /// One that measures the machine.
+    #[cfg(test)]
+    pub fn calibrating() -> Kdf {
+        Kdf {
+            policy: KdfPolicy::allow_weak_for_tests(),
+            calibrates: true,
+            writes: OnceLock::new(),
+        }
+    }
+
+    /// Measures this machine, the first time where that is wanted. It takes seconds, so it comes
+    /// before any lock.
+    pub fn calibrate(&self) {
+        self.writes.get_or_init(|| {
+            let measured = self.calibrates.then(|| {
+                self.policy.calibrate(KDF_TIME, |params| {
+                    let start = Instant::now();
+                    KdfPolicy::run_once(params)?;
+                    Ok(start.elapsed())
+                })
+            });
+            // Without the memory for one run, the write that follows fails too.
+            measured.and_then(|policy| policy.ok()).unwrap_or(self.policy)
+        });
+    }
+
+    fn writes(&self) -> &KdfPolicy {
+        self.writes.get().unwrap_or(&self.policy)
+    }
+}
+
+/// A secret key that was imported with a descriptor, in the form of the wallet's lock state.
+#[derive(Clone)]
+pub(crate) enum DescriptorKey {
+    Plain(Key),
+    Sealed {
+        pubkey: Vec<u8>,
+        record: SealedRecord,
+    },
+}
+
+impl DescriptorKey {
+    pub fn pubkey(&self) -> Vec<u8> {
+        match self {
+            DescriptorKey::Plain(key) => key.pubkey(),
+            DescriptorKey::Sealed {
+                pubkey,
+                ..
+            } => pubkey.clone(),
+        }
+    }
+
+    /// The columns `secret` and `record` of its row, of which one is null.
+    pub fn columns(&self) -> (Option<&[u8]>, Option<&[u8]>) {
+        match self {
+            DescriptorKey::Plain(key) => (Some(key.secret.bytes()), None),
+            DescriptorKey::Sealed {
+                record,
+                ..
+            } => (None, Some(record.as_bytes())),
+        }
+    }
+}
+
+/// The id of a descriptor key's record. key-wallet binds the record to it, so that one row's
+/// record does not open in another row.
+fn record_id(source: &SourceId, pubkey: &[u8]) -> [u8; 32] {
+    sha256(&[source, pubkey].concat())
+}
+
+fn secret_use(use_: KeyUse) -> SecretUse {
+    match use_ {
+        KeyUse::General => SecretUse::General,
+        KeyUse::CoinJoin => SecretUse::CoinJoin,
+        KeyUse::KeyPoolTopUp => SecretUse::KeyPoolTopUp,
+        KeyUse::Export => SecretUse::Export,
+        KeyUse::MessageSign => SecretUse::MessageSign,
+    }
+}
+
+/// Why a wallet was not unlocked, or its passphrase not changed.
+pub(crate) enum UnlockError {
+    WrongPassphrase,
+    /// The passphrase is right, and the file is not what it was encrypted as.
+    Corrupt,
+    Other(String),
+}
+
+impl From<CryptoError> for UnlockError {
+    fn from(error: CryptoError) -> Self {
+        match error {
+            CryptoError::IncorrectPassphrase => UnlockError::WrongPassphrase,
+            CryptoError::Corrupt | CryptoError::Tampered(_) => UnlockError::Corrupt,
+            other => UnlockError::Other(other.to_string()),
+        }
+    }
+}
+
+/// The keystore's row with another passphrase, for [`Keystore::accept`].
+pub(crate) struct NewPassphrase(Keystore);
+
+impl NewPassphrase {
+    pub fn write(&self, conn: &Connection) -> rusqlite::Result<()> {
+        write_core(&self.0.wallet, conn)
+    }
+}
+
+fn write_core(wallet: &Wallet, conn: &Connection) -> rusqlite::Result<()> {
+    // key-wallet's own error stays here: nothing says that it has no key data.
+    let core = wallet.core_part().map(Zeroizing::new).map_err(|_| {
+        rusqlite::Error::ToSqlConversionFailure("the keystore cannot be encoded".into())
+    })?;
+    conn.execute("INSERT OR REPLACE INTO keystore (id, core) VALUES (1, ?1)", (&core[..],))
+        .map(drop)
+}
+
+pub(crate) struct Keystore {
+    wallet: Wallet,
+    /// The master key, for a wallet with a seed.
+    master: Option<(KeyId, ExtPubKey)>,
+    /// `m_map_keys` and `m_map_crypted_keys` of the imported descriptors.
+    imported: BTreeMap<(SourceId, KeyId), DescriptorKey>,
+    /// Whether an encrypted wallet's keys have been compared with its descriptors, which takes an
+    /// unlock.
+    pub checked: bool,
+}
+
+impl Keystore {
+    fn of(wallet: Wallet) -> Option<Keystore> {
+        let master = match wallet.root_extended_pub_key() {
+            Ok(root) => {
+                let key = xpub(&root.to_extended_pub_key(wallet.network))?;
+                Some((hash160(&key.pubkey.serialize()), key))
+            }
+            Err(_) => None,
+        };
+        Some(Keystore {
+            wallet,
+            master,
+            imported: BTreeMap::new(),
+            checked: false,
+        })
+    }
+
+    /// The keystore of a new wallet that has no seed, and never a secret key if `watch_only`.
+    pub fn empty(watch_only: bool, params: &ChainSetup) -> Keystore {
+        let mut id = [0; 32];
+        get_rand_bytes(&mut id);
+        let network = network(params);
+        Keystore {
+            wallet: if watch_only {
+                Wallet::new_watch_only(network, id, AccountCollection::new())
+            } else {
+                Wallet::new_seedless_with_id(network, id)
+            },
+            master: None,
+            imported: BTreeMap::new(),
+            checked: false,
+        }
+    }
+
+    /// The keys of this wallet, which has no seed, with that of a mnemonic, or of a random one
+    /// when it is empty. `None` when Core refuses the mnemonic.
+    /// [`check_passphrase`](HdDefaults::check_passphrase) comes first.
+    // Core: wallet/wallet.cpp:4465-4483, wallet/hdchain.cpp:62
+    pub fn with_mnemonic(&self, given: &[u8], passphrase: &[u8], bits: u32) -> Option<Keystore> {
+        self.with_loose_keys(Wallet::from_mnemonic_with_passphrase(
+            WalletMnemonic::DashCore(mnemonic(given, bits).ok()?),
+            Passphrase::from_slice(passphrase),
+            self.wallet.network,
+            accounts(),
+        ))
+    }
+
+    /// The same with a seed of any length. Only its master key is kept: the caller stores the seed
+    /// itself.
+    // Core: wallet/hdchain.cpp:127
+    pub fn with_seed(&self, seed: &[u8]) -> Option<Keystore> {
+        let master = ExtKey::from_seed(seed, &KEY_MEMORY)?;
+        let chain_code: [u8; 32] =
+            master.neuter().encode()[9..41].try_into().expect("a chain code has 32 bytes");
+        let master = ExtendedPrivKey {
+            network: self.wallet.network,
+            depth: 0,
+            parent_fingerprint: Default::default(),
+            child_number: ChildNumber::from(0),
+            private_key: EcdsaSecretKey::from_bytes(master.secret.bytes()).ok()?,
+            chain_code: chain_code.into(),
+        };
+        self.with_loose_keys(Wallet::from_extended_key(master, accounts()))
+    }
+
+    /// `new` with the imported keys of this wallet, loose ones and those of descriptors. An
+    /// encrypted wallet keeps them: see [`take_root`](Self::take_root).
+    fn with_loose_keys(&self, new: key_wallet::Result<Wallet>) -> Option<Keystore> {
+        if self.lock_state() != LockState::Unencrypted {
+            return Keystore::of(new.ok()?);
+        }
+        // The new wallet's part has its mnemonic: nothing may fail once it is there.
+        let entries = self.wallet.to_parts().ok()?.entries;
+        let parts = WalletParts {
+            core: new.ok()?.core_part().ok()?,
+            entries,
+        };
+        let mut keys = Wallet::from_parts(parts).ok().and_then(Keystore::of)?;
+        keys.imported.clone_from(&self.imported);
+        Some(keys)
+    }
+
+    /// Gives this encrypted wallet, which is unlocked and has no seed, that of `new`.
+    pub fn take_root(&mut self, mut new: Keystore) -> Option<NoRoot> {
+        new.wallet.accounts = AccountCollection::new();
+        let old = self.wallet.upgrade_to_hd_unlocked(new.wallet, accounts()).ok()?;
+        self.master = new.master;
+        Some(NoRoot(old))
+    }
+
+    /// Takes the seed away again, once the loose keys are those from before it.
+    pub fn take_back_root(&mut self, old: NoRoot) {
+        self.wallet.take_back_root(old.0).expect("an encrypted wallet");
+        self.master = None;
+    }
+
+    /// A copy, which is locked when the wallet is encrypted.
+    pub fn locked_copy(&self) -> Keystore {
+        Keystore {
+            wallet: self.wallet.clone(),
+            master: self.master,
+            imported: self.imported.clone(),
+            checked: self.checked,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn swap_accounts(&mut self, other: &mut Keystore) {
+        std::mem::swap(&mut self.wallet.accounts, &mut other.wallet.accounts);
+    }
+
+    pub fn write(&self, conn: &Connection) -> rusqlite::Result<()> {
+        write_core(&self.wallet, conn)
+    }
+
+    pub fn read(conn: &Connection, wallet_flags: u64) -> std::result::Result<Keystore, LoadError> {
+        let wallet = read_core(conn)?;
+        let keys = wallet.ok().and_then(Keystore::of).ok_or(LoadError::Corrupt)?;
+        if keys.is_watch_only() != (wallet_flags & flags::DISABLE_PRIVATE_KEYS != 0) {
+            return Err(LoadError::Corrupt);
+        }
+        Ok(keys)
+    }
+
+    /// The master key's public half: `None` for a wallet without a seed.
+    pub fn master(&self) -> Option<&ExtPubKey> {
+        self.master.as_ref().map(|(_, key)| key)
+    }
+
+    /// Whether it never has secret keys.
+    pub fn is_watch_only(&self) -> bool {
+        matches!(self.wallet.wallet_type, WalletType::WatchOnly)
+    }
+
+    /// Whether the master key is that of `seed`.
+    pub fn is_from_seed(&self, seed: &[u8]) -> bool {
+        let master = ExtKey::from_seed(seed, &KEY_MEMORY).map(|key| key.neuter().encode());
+        master.is_some() && master == self.master().map(ExtPubKey::encode)
+    }
+
+    /// The account that the keys of one of the wallet's own pools are in.
+    pub fn account(&self, pool: Pool) -> Option<ExtPubKey> {
+        let account = match pool {
+            Pool::External | Pool::Internal => self.wallet.get_bip44_account(0),
+            Pool::CoinJoin => self.wallet.get_coinjoin_account(0),
+        }?;
+        xpub(&account.account_xpub)
+    }
+
+    pub fn lock_state(&self) -> LockState {
+        match self.wallet.lock_state() {
+            crypto::LockState::Unencrypted => LockState::Unencrypted,
+            crypto::LockState::Locked => LockState::Locked,
+            crypto::LockState::UnlockedMixingOnly => LockState::UnlockedMixingOnly,
+            crypto::LockState::Unlocked => LockState::Unlocked,
+        }
+    }
+
+    /// `EnsureWalletIsUnlocked`.
+    // Core: wallet/rpc/util.cpp:96, wallet/scriptpubkeyman.cpp:308
+    pub fn require(&self, use_: KeyUse) -> Result<()> {
+        self.wallet.require(secret_use(use_)).map_err(|_| match use_ {
+            KeyUse::KeyPoolTopUp => WalletError::KeypoolRanOut(
+                "Error: Keypool ran out, please call keypoolrefill first".into(),
+            ),
+            _ => WalletError::UnlockNeeded(
+                "Error: Please enter the wallet passphrase with walletpassphrase first.".into(),
+            ),
+        })
+    }
+
+    /// The secret keys that `source` has, for [`FindKey`](crate::spk::descriptor::FindKey): none
+    /// when the lock state does not allow `use_`. As in Core, a descriptor doesn't use the keys of
+    /// another one.
+    pub fn of_source<'a>(
+        &'a self,
+        source: &Source,
+        use_: KeyUse,
+    ) -> impl Fn(&KeyId) -> Option<Key> + use<'a> {
+        let (own, source) = (source.own.is_some(), *source.descriptor.id());
+        move |id| match own {
+            true => self.master_key(id, use_),
+            false => self.open_key(&source, self.imported.get(&(source, *id))?, use_),
+        }
+    }
+
+    /// Whether `source` has the secret key `id`, also while the wallet is locked.
+    pub fn has_key(&self, source: &Source, id: &KeyId) -> bool {
+        match source.own {
+            Some(_) => self.master.as_ref().is_some_and(|(master, _)| master == id),
+            None => self.imported.contains_key(&(*source.descriptor.id(), *id)),
+        }
+    }
+
+    fn open_key(&self, source: &SourceId, key: &DescriptorKey, use_: KeyUse) -> Option<Key> {
+        let (pubkey, record) = match key {
+            DescriptorKey::Plain(key) => return Some(key.clone()),
+            DescriptorKey::Sealed {
+                pubkey,
+                record,
+            } => (pubkey, record),
+        };
+        // key-wallet leaves both to us.
+        if record.kind() != RecordKind::Application(DESCRIPTOR_KEY)
+            || *record.id() != record_id(source, pubkey)
+        {
+            return None;
+        }
+        let secret = self.wallet.open_record(record, secret_use(use_)).ok()?;
+        let key = Key {
+            secret: KeyBytes::new(secret.as_slice().try_into().ok()?, &KEY_MEMORY)?,
+            compressed: pubkey.len() == 33,
+        };
+        (key.pubkey() == *pubkey).then_some(key)
+    }
+
+    /// Whether every key that was imported with a descriptor opens. The wallet is unlocked, at
+    /// least for mixing.
+    pub fn imported_keys_open(&self) -> bool {
+        let mut keys = self.imported.iter();
+        keys.all(|((source, _), key)| self.open_key(source, key, KeyUse::KeyPoolTopUp).is_some())
+    }
+
+    /// `key` as this wallet keeps it. An encrypted wallet has to be unlocked.
+    pub fn seal(&self, source: &SourceId, key: Key) -> Result<DescriptorKey> {
+        if self.lock_state() == LockState::Unencrypted {
+            return Ok(DescriptorKey::Plain(key));
+        }
+        self.require(KeyUse::General)?;
+        seal(&self.wallet, source, &key)
+            .map_err(|e| WalletError::Wallet(format!("Error: Cannot encrypt a key: {e}")))
+    }
+
+    /// `HavePrivateKeys`.
+    pub fn has_keys(&self, source: &Source) -> bool {
+        match source.own {
+            Some(_) => self.master.is_some(),
+            None => self.imported_ids(source.descriptor.id()).next().is_some(),
+        }
+    }
+
+    /// The ids of the keys that were imported with a descriptor.
+    pub fn imported_ids(&self, source: &SourceId) -> impl Iterator<Item = &KeyId> {
+        self.imported.range((*source, [0; 20])..=(*source, [0xff; 20])).map(|((_, id), _)| id)
+    }
+
+    pub fn imported_count(&self) -> usize {
+        self.imported.len()
+    }
+
+    /// Takes a key that was imported with a descriptor.
+    pub fn insert(&mut self, source: SourceId, id: KeyId, key: DescriptorKey) {
+        self.imported.insert((source, id), key);
+    }
+
+    /// Takes a key from its row. False when it is not the key `id`, or is not in the form that
+    /// the wallet's keys have.
+    pub fn insert_row(
+        &mut self,
+        source: SourceId,
+        id: KeyId,
+        pubkey: Vec<u8>,
+        columns: (Option<&[u8]>, Option<&[u8]>),
+    ) -> bool {
+        let encrypted = self.lock_state() != LockState::Unencrypted;
+        let key = match columns {
+            (Some(secret), None) if !encrypted => {
+                let secret = secret.try_into().ok();
+                let key =
+                    secret.and_then(|secret| KeyBytes::new(secret, &KEY_MEMORY)).map(|secret| {
+                        Key {
+                            secret,
+                            compressed: pubkey.len() == 33,
+                        }
+                    });
+                key.filter(|key| key.pubkey() == pubkey).map(DescriptorKey::Plain)
+            }
+            (None, Some(record)) if encrypted => {
+                SealedRecord::decode(record).ok().map(|record| DescriptorKey::Sealed {
+                    pubkey: pubkey.clone(),
+                    record,
+                })
+            }
+            _ => None,
+        };
+        let Some(key) = key.filter(|_| hash160(&pubkey) == id) else {
+            return false;
+        };
+        self.insert(source, id, key);
+        true
+    }
+
+    /// The keys that were imported with descriptors, for the rows of a new file.
+    pub fn imported(&self) -> impl Iterator<Item = (&SourceId, &KeyId, &DescriptorKey)> {
+        self.imported.iter().map(|((source, id), key)| (source, id, key))
+    }
+
+    pub fn remove(&mut self, source: SourceId, id: KeyId) {
+        self.imported.remove(&(source, id));
+    }
+
+    /// The one secret key that the wallet has of its own: its descriptors derive the others from
+    /// it.
+    pub fn master_key(&self, id: &KeyId, use_: KeyUse) -> Option<Key> {
+        self.master.as_ref().filter(|(master, _)| master == id)?;
+        let master = self.wallet.root_key_for(secret_use(use_)).ok()?;
+        Some(Key {
+            secret: KeyBytes::new(&master.private_key.to_bytes(), &KEY_MEMORY)?,
+            compressed: true,
+        })
+    }
+
+    /// The public key at a path from the master key.
+    pub fn derived_xpub(&self, path: &[u32], use_: KeyUse) -> Option<ExtPubKey> {
+        xpub(&ExtendedPubKey::from_priv(&self.derived(path, use_)?))
+    }
+
+    /// The secret key at a path from the master key.
+    pub fn derived_key(&self, path: &[u32], use_: KeyUse) -> Option<WalletKey> {
+        let key = self.derived(path, use_)?;
+        WalletKey::new(Secure::from_slice(&key.private_key.to_bytes()[..]), true)
+    }
+
+    fn derived(&self, path: &[u32], use_: KeyUse) -> Option<ExtendedPrivKey> {
+        let path: Vec<_> = path.iter().map(|step| ChildNumber::from(*step)).collect();
+        let master = self.wallet.root_key_for(secret_use(use_)).ok()?;
+        master.derive_priv(&DerivationPath::from(path)).ok()
+    }
+
+    /// The public keys of the loose keys.
+    pub fn loose_pubkeys(&self) -> impl Iterator<Item = Vec<u8>> {
+        self.wallet.imported().entries().filter_map(|entry| Some(entry.pubkey()?.to_bytes()))
+    }
+
+    /// Takes loose keys that are not here yet: all of them or none.
+    pub fn import(&mut self, keys: &[WalletKey]) -> Result<()> {
+        // A wallet that never has secret keys refuses the call.
+        if keys.is_empty() {
+            return Ok(());
+        }
+        // A vector of them would leave copies of the secret keys behind.
+        let network = self.wallet.network;
+        let items = keys.iter().map(|key| {
+            let key = PrivateKey {
+                compressed: key.compressed(),
+                network,
+                inner: EcdsaSecretKey::from_bytes(key.secret()).expect("the key is valid"),
+            };
+            // The row has the time.
+            (key, None, ImportBirth::Genesis)
+        });
+        // They can be the key pool's own.
+        let done = self.wallet.import_pool_keys(items);
+        done.map(drop).map_err(|_| WalletError::Misc("the wallet cannot take a secret key".into()))
+    }
+
+    /// Drops a loose key. False when it stays, since the others could not be sealed again.
+    pub fn forget(&mut self, id: &KeyId) -> bool {
+        self.wallet.remove_pool_key(&loose_script(id)).is_ok()
+    }
+
+    /// Err when the stored key is not that of its address, or the wallet is locked.
+    pub fn loose_key(&self, id: &KeyId, use_: KeyUse) -> Result<Option<WalletKey>> {
+        let script = loose_script(id);
+        let found = self.wallet.imported_signing_key(&script, secret_use(use_));
+        let secret = found.map_err(|_| WalletError::Wallet("Wallet corrupted".into()))?;
+        let pubkey = self.wallet.imported().get(&script).and_then(|entry| entry.pubkey());
+        Ok(secret.zip(pubkey).and_then(|(secret, pubkey)| {
+            WalletKey::new(Secure::from_slice(&secret[..]), pubkey.compressed)
+        }))
+    }
+
+    /// Writes a loose key.
+    pub fn write_loose(&self, conn: &Connection, id: &KeyId, birth: i64) -> rusqlite::Result<()> {
+        let part = self.wallet.entry_part(&loose_script(id)).ok().flatten();
+        let Some(EntryPart {
+            script,
+            public,
+            secret,
+        }) = part
+        else {
+            return Err(rusqlite::Error::ToSqlConversionFailure("no such key".into()));
+        };
+        let (secret, sealed) = match &secret {
+            EntrySecret::Plain(secret) => (Some(&secret[..]), None),
+            EntrySecret::Sealed(record) => (None, Some(record.as_bytes())),
+            EntrySecret::None => (None, None),
+        };
+        conn.prepare_cached(
+            "INSERT OR REPLACE INTO imported (script, public, secret, sealed, birth)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?
+        .execute((script.as_bytes(), public, secret, sealed, birth))
+        .map(drop)
+    }
+
+    /// `GetMnemonicString`: the mnemonic and its passphrase, unless the wallet is locked.
+    // Core: wallet/scriptpubkeyman.cpp:3025
+    pub fn mnemonic(&self, use_: KeyUse) -> Option<(SecretBytes, SecretBytes)> {
+        let WalletType::MnemonicWithPassphrase {
+            mnemonic: WalletMnemonic::DashCore(mnemonic),
+            passphrase,
+            ..
+        } = self.wallet.wallet_type_for(secret_use(use_)).ok()?
+        else {
+            return None;
+        };
+        let copy = |bytes: &[u8]| SecretBytes::new(bytes.to_vec());
+        Some((copy(mnemonic.phrase().expose()), copy(passphrase.expose())))
+    }
+
+    /// The seed and what it was made from. `None` for a wallet of [`with_seed`](Self::with_seed)
+    /// or without a seed, and for one that is locked.
+    pub fn hd_secrets(&self, use_: KeyUse) -> Option<HdSecrets> {
+        let (mnemonic, passphrase) = self.mnemonic(use_)?;
+        Some(HdSecrets {
+            seed: SecretBytes::new(self.wallet.seed_for(secret_use(use_)).ok()??.to_vec()),
+            mnemonic,
+            passphrase,
+        })
+    }
+
+    /// A seed that did not come from a mnemonic, in the form of the lock state, which must not be
+    /// a locked one. Its row is not a descriptor's.
+    pub fn seed_columns(
+        &self,
+        seed: &SecretBytes,
+    ) -> Option<(Option<SecretBytes>, Option<Vec<u8>>)> {
+        if self.lock_state() == LockState::Unencrypted {
+            return Some((Some(SecretBytes::new(seed.as_bytes().to_vec())), None));
+        }
+        let record = self.wallet.seal_record(HD_SEED, [0; 32], seed.as_bytes()).ok()?;
+        Some((None, Some(record.as_bytes().to_vec())))
+    }
+
+    /// The seed from its columns. `None` when they are not this wallet's, or it is locked.
+    pub fn open_seed(
+        &self,
+        columns: (Option<&[u8]>, Option<&[u8]>),
+        use_: KeyUse,
+    ) -> Option<SecretBytes> {
+        match columns {
+            (Some(seed), None) if self.lock_state() == LockState::Unencrypted => {
+                Some(SecretBytes::new(seed.to_vec()))
+            }
+            (None, Some(record)) => {
+                let record = SealedRecord::decode(record).ok()?;
+                if record.kind() != RecordKind::Application(HD_SEED) || record.id() != &[0; 32] {
+                    return None;
+                }
+                let seed = self.wallet.open_record(&record, secret_use(use_)).ok()?;
+                Some(SecretBytes::new(seed.to_vec()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The same keys, encrypted and unlocked. The passphrase has been shown to open them.
+    pub fn encrypted(&self, passphrase: &SecretBytes, kdf: &Kdf) -> Option<Keystore> {
+        let (passphrase, policy) = (passphrase.as_bytes(), kdf.writes());
+        let mut wallet = self.wallet.clone();
+        wallet.encrypt(passphrase, policy.write_params(), policy).ok()?;
+        // Only an unlocked wallet seals the descriptors' keys.
+        let _ = wallet.unlock(passphrase, UnlockMode::Full, policy).ok()?;
+        let sealed = self.imported.iter().map(|((source, id), key)| match key {
+            DescriptorKey::Plain(key) => Some(((*source, *id), seal(&wallet, source, key).ok()?)),
+            DescriptorKey::Sealed {
+                ..
+            } => None,
+        });
+        let imported = sealed.collect::<Option<_>>()?;
+        Some(Keystore {
+            wallet,
+            master: self.master,
+            imported,
+            checked: true,
+        })
+    }
+
+    /// `Unlock`; true when the keystore's row is to be written again, because the derivation of its
+    /// key was below the least one that is written now. A wrong passphrase leaves the lock state as it was.
+    // Core: wallet/wallet.cpp:4234
+    pub fn unlock(
+        &mut self,
+        passphrase: &SecretBytes,
+        mixing_only: bool,
+        kdf: &Kdf,
+    ) -> std::result::Result<bool, UnlockError> {
+        let mode = match mixing_only {
+            true => UnlockMode::MixingOnly,
+            false => UnlockMode::Full,
+        };
+        let outcome = self.wallet.unlock(passphrase.as_bytes(), mode, &kdf.policy)?;
+        Ok(outcome.kdf_upgraded)
+    }
+
+    /// `Lock`.
+    pub fn lock(&mut self) {
+        self.wallet.lock();
+    }
+
+    /// Takes back an unlock that came after `state`.
+    pub fn lock_to(&mut self, state: LockState) {
+        match state {
+            LockState::Locked => self.wallet.lock(),
+            LockState::UnlockedMixingOnly => self.wallet.lock_to_mixing_only(),
+            LockState::Unlocked | LockState::Unencrypted => {}
+        }
+    }
+
+    /// These keys under the passphrase `new`, in the same lock state. `new` has been shown to open
+    /// them. `check` says whether the unlocked keys are those of the descriptors, and runs unless
+    /// an unlock has done that.
+    pub fn with_passphrase(
+        &self,
+        old: &SecretBytes,
+        new: &SecretBytes,
+        kdf: &Kdf,
+        check: impl FnOnce(&Keystore) -> Result<bool>,
+    ) -> std::result::Result<NewPassphrase, UnlockError> {
+        let policy = kdf.writes();
+        // A clone is locked.
+        let mut wallet = self.wallet.clone();
+        wallet.change_passphrase(old.as_bytes(), new.as_bytes(), policy.write_params(), policy)?;
+        let _ = wallet.unlock(new.as_bytes(), UnlockMode::Full, policy)?;
+        let mut keys = Keystore {
+            wallet,
+            master: self.master,
+            imported: self.imported.clone(),
+            checked: true,
+        };
+        if !self.checked && !check(&keys).map_err(|e| UnlockError::Other(e.to_string()))? {
+            return Err(UnlockError::Corrupt);
+        }
+        keys.lock_to(self.lock_state());
+        Ok(NewPassphrase(keys))
+    }
+
+    /// Goes over to the new passphrase, once the file has.
+    pub fn accept(&mut self, new: NewPassphrase) {
+        *self = new.0;
+    }
+}
+
+/// The accounts of a wallet with a seed: the first BIP44 one and the CoinJoin one.
+fn accounts() -> WalletAccountCreationOptions {
+    WalletAccountCreationOptions::SpecificAccounts(
+        [0].into(),
+        [].into(),
+        [0].into(),
+        [].into(),
+        [].into(),
+        None,
+    )
+}
+
+/// Which secret keys a file has.
+pub(crate) struct StoredKeys {
+    wallet_id: [u8; 32],
+    encrypted: bool,
+    rows: HashSet<(bool, Vec<u8>, Vec<u8>)>,
+}
+
+impl StoredKeys {
+    pub fn read(conn: &Connection) -> rusqlite::Result<StoredKeys> {
+        let wallet = read_core(conn)?
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.to_string().into()))?;
+        let encrypted = matches!(wallet.wallet_type, WalletType::Encrypted(_));
+        let mut statement = conn.prepare(
+            "SELECT 0, script, x'' FROM imported
+             UNION ALL SELECT 1, source, key_id FROM sealed WHERE (record IS NOT NULL) = ?1",
+        )?;
+        let rows = statement
+            .query_map((encrypted,), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(StoredKeys {
+            wallet_id: wallet.wallet_id,
+            encrypted,
+            rows,
+        })
+    }
+
+    pub fn is_encrypted(&self) -> bool {
+        self.encrypted
+    }
+
+    /// Whether `old` is an earlier state of this wallet: no key leaves one.
+    pub fn has_all_of(&self, old: &StoredKeys) -> bool {
+        self.wallet_id == old.wallet_id && self.rows.is_superset(&old.rows)
+    }
+}
+
+/// The script that key-wallet has a key under.
+fn loose_script(id: &KeyId) -> ScriptBuf {
+    ScriptBuf::from_bytes(Destination::PkHash(*id).script())
+}
+
+fn read_core(conn: &Connection) -> rusqlite::Result<key_wallet::Result<Wallet>> {
+    let mut statement = conn.prepare("SELECT script, public, secret, sealed FROM imported")?;
+    let mut entries = Vec::new();
+    let mut rows = statement.query(())?;
+    while let Some(row) = rows.next()? {
+        // What cannot be read is refused with the entry.
+        let secret = match (row.get_ref(2)?, row.get_ref(3)?) {
+            (ValueRef::Blob(secret), _) => {
+                let secret = secret.try_into().map(|secret| Box::new(Zeroizing::new(secret)));
+                secret.map_or(EntrySecret::None, EntrySecret::Plain)
+            }
+            (_, ValueRef::Blob(record)) => {
+                SealedRecord::decode(record).map_or(EntrySecret::None, EntrySecret::Sealed)
+            }
+            _ => EntrySecret::None,
+        };
+        entries.push(EntryPart {
+            script: ScriptBuf::from_bytes(row.get(0)?),
+            public: row.get(1)?,
+            secret,
+        });
+    }
+    conn.query_row("SELECT core FROM keystore WHERE id = 1", (), |row| {
+        let core = row.get_ref(0)?.as_blob()?.to_vec();
+        // It wipes `core`.
+        Ok(Wallet::from_parts(WalletParts {
+            core,
+            entries,
+        }))
+    })
+}
+
+fn seal(
+    wallet: &Wallet,
+    source: &SourceId,
+    key: &Key,
+) -> std::result::Result<DescriptorKey, CryptoError> {
+    let pubkey = key.pubkey();
+    let id = record_id(source, &pubkey);
+    let record = wallet.seal_record(DESCRIPTOR_KEY, id, key.secret.bytes())?;
+    Ok(DescriptorKey::Sealed {
+        pubkey,
+        record,
+    })
+}
