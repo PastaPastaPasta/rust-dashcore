@@ -1,0 +1,778 @@
+{
+ "provenance": {
+  "tag": "v24.0.0",
+  "commit": "938fba502824b9d850b7c710601456dc3d71603e",
+  "claims_version": 2,
+  "inputs": {
+   "evo-rejects.json": "e52f70fd539b35a860d176d013d10f687d051a12f80f5431744edceabcc68400",
+   "inventory-tree-v24.0.0.json": "d9b2e2fb5bd9242fadb3dd0db662efc48622104b79c3b280991ac2e4dea712e1",
+   "inventory-v24.0.0.json": "12d7543c91cc2137c9c0767d67b4092194f2dd6e8239256046df57f97f8e8f10",
+   "o10-overlay-v24.0.0.json": "219218fedacf0c6c360f45b6510a3246fb74b05ab59e56c801fa7d48a48a2802",
+   "o2b4-overlay-v24.0.0.json": "e001ae2b267528b9e9edad5b04ae84241fae3d0e32e7586c5c85a4a23e369709",
+   "payload-rejects.json": "9ef37b1882c4c97644f09ac4159e6ad044302ac5a85b2ed61a58628d7313544a",
+   "reject-sites-v24.0.0.json": "4dc17a98a9247019a163b37b94806ad60bf634901102fd8b8306a1a9ec3f0ade",
+   "unreachable-v24.0.0.toml": "c23dabe8ff1133c6a196d78b366276d884d68ab14bce5ec72869e8dacbb60f0d"
+  },
+  "note": "l3-census.py o10-check (O10 plan §5.3): M3's rows deferred to M5, each site with the cases that name it (l3_rejects.py); a claim counts them only from a reject report"
+ },
+ "milestone": "M5",
+ "evidence": "l3-rejects/1",
+ "rows": [
+  {
+   "key": "validation.cpp:ConnectBlock#10:bad-cb-payee",
+   "a10_decision": "X-reg",
+   "status": "bound",
+   "slice": "O10-9",
+   "dep": [
+    "SP1",
+    "MN0-3"
+   ],
+   "milestone": "M5",
+   "reason": "regime-excluded: the synced leg (D49, mnsync not synced on the census legs; §5.3, §3.3)",
+   "sites": [
+    {
+     "site": "validation.cpp:ConnectBlock#10:bad-cb-payee",
+     "cases": [
+      "S3:diff_chain_evo_s3/evo.reject.cb_payee_wrong.prog"
+     ]
+    }
+   ]
+  },
+  {
+   "template": "bad-assetlocktx-credit-outofrange",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:70",
+     "occurrences": [
+      "assetlocktx.cpp:CheckAssetLockTx#10:bad-assetlocktx-credit-outofrange"
+     ],
+     "cases": [
+      "case:lock_credit_above_max_money",
+      "case:lock_credit_negative",
+      "case:lock_credit_sum_above_max_money",
+      "case:lock_credit_zero"
+     ]
+    }
+   ]
+  },
+  {
+   "template": "bad-assetlocktx-creditamount",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:85",
+     "occurrences": [
+      "assetlocktx.cpp:CheckAssetLockTx#13:bad-assetlocktx-creditamount"
+     ],
+     "cases": [
+      "S3:diff_chain_evo_s3/evo.reject.lock_creditamount.prog"
+     ]
+    }
+   ]
+  },
+  {
+   "template": "bad-assetlocktx-emptycreditoutputs",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:64",
+     "occurrences": [
+      "assetlocktx.cpp:CheckAssetLockTx#9:bad-assetlocktx-emptycreditoutputs"
+     ],
+     "cases": [
+      "S3:diff_chain_evo_s3/evo.reject.lock_empty_credit.prog"
+     ]
+    }
+   ]
+  },
+  {
+   "template": "bad-assetlocktx-multiple-return",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:45",
+     "occurrences": [
+      "assetlocktx.cpp:CheckAssetLockTx#4:bad-assetlocktx-multiple-return"
+     ],
+     "cases": [
+      "S3:diff_chain_evo_s3/evo.reject.lock_multiple_return.prog"
+     ]
+    }
+   ]
+  },
+  {
+   "template": "bad-assetlocktx-no-return",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:49",
+     "occurrences": [
+      "assetlocktx.cpp:CheckAssetLockTx#5:bad-assetlocktx-no-return"
+     ],
+     "cases": [
+      "S3:diff_chain_evo_s3/evo.reject.lock_no_return.prog"
+     ]
+    }
+   ]
+  },
+  {
+   "template": "bad-assetlocktx-non-empty-return",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:40",
+     "occurrences": [
+      "assetlocktx.cpp:CheckAssetLockTx#2:bad-assetlocktx-non-empty-return"
+     ],
+     "cases": [
+      "S3:diff_chain_evo_s3/evo.reject.lock_return_nonempty.prog"
+     ]
+    }
+   ]
+  },
+  {
+   "template": "bad-assetlocktx-opreturn-outofrange",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:42",
+     "occurrences": [
+      "assetlocktx.cpp:CheckAssetLockTx#3:bad-assetlocktx-opreturn-outofrange"
+     ],
+     "cases": [
+      "S3:diff_chain_evo_s3/evo.reject.lock_return_amount.prog"
+     ]
+    }
+   ]
+  },
+  {
+   "template": "bad-assetlocktx-payload",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:53",
+     "occurrences": [
+      "assetlocktx.cpp:CheckAssetLockTx#6:bad-assetlocktx-payload"
+     ],
+     "cases": [
+      "case:lock_payload_truncated"
+     ]
+    }
+   ]
+  },
+  {
+   "template": "bad-assetlocktx-pubKeyHash",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:80",
+     "occurrences": [
+      "assetlocktx.cpp:CheckAssetLockTx#12:bad-assetlocktx-pubKeyHash"
+     ],
+     "cases": [
+      "S5:diff_chain_evo_s5/evo.reject.lock_credit_script.prog",
+      "S5a:diff_chain_evo_s5a/evo.reject.lock_credit_script.prog"
+     ]
+    }
+   ]
+  },
+  {
+   "template": "bad-assetlocktx-script-pubkey",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:76",
+     "occurrences": [
+      "assetlocktx.cpp:CheckAssetLockTx#11:bad-assetlocktx-script-pubkey"
+     ],
+     "cases": [
+      "S3:diff_chain_evo_s3/evo.reject.lock_credit_script.prog"
+     ]
+    }
+   ]
+  },
+  {
+   "template": "bad-assetlocktx-type",
+   "bucket": "evo",
+   "status": "unreachable",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:32",
+     "occurrences": [
+      "assetlocktx.cpp:CheckAssetLockTx#1:bad-assetlocktx-type"
+     ],
+     "unreachable": "a block reaches CheckAssetLockTx only by the switch on tx.nType (evo/specialtxman.cpp:262-263), whose case is the type this requires"
+    }
+   ]
+  },
+  {
+   "template": "bad-assetlocktx-version",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:57",
+     "occurrences": [
+      "assetlocktx.cpp:CheckAssetLockTx#7:bad-assetlocktx-version"
+     ],
+     "cases": [
+      "S3:diff_chain_evo_s3/evo.reject.lock_version.prog"
+     ]
+    }
+   ]
+  },
+  {
+   "template": "bad-assetlocktx-version-2",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:60",
+     "occurrences": [
+      "assetlocktx.cpp:CheckAssetLockTx#8:bad-assetlocktx-version-2"
+     ],
+     "cases": [
+      "S5:diff_chain_evo_s5/evo.reject.lock_version.prog",
+      "S5a:diff_chain_evo_s5a/evo.reject.lock_version.prog"
+     ]
+    }
+   ]
+  },
+  {
+   "template": "bad-assetunlock-duplicated-index",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:215",
+     "occurrences": [
+      "assetlocktx.cpp:CheckAssetUnlockTxImpl#7:bad-assetunlock-duplicated-index"
+     ],
+     "cases": [
+      "S3:diff_chain_evo_s3/evo.reject.unlock_dup_index_earlier.prog",
+      "S3:diff_chain_evo_s3/evo.reject.unlock_reuse_old_index.prog"
+     ]
+    }
+   ]
+  },
+  {
+   "template": "bad-assetunlock-not-verified",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:152",
+     "occurrences": [
+      "assetlocktx.cpp:VerifyAssetUnlockSig#4:bad-assetunlock-not-verified"
+     ],
+     "cases": [
+      "S3:diff_chain_evo_s3/evo.reject.unlock_sig.prog"
+     ]
+    }
+   ]
+  },
+  {
+   "template": "bad-assetunlock-quorum-hash",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:219",
+     "occurrences": [
+      "assetlocktx.cpp:CheckAssetUnlockTxImpl#8:bad-assetunlock-quorum-hash"
+     ],
+     "cases": [
+      "S3:diff_chain_evo_s3/evo.reject.unlock_quorum_hash.prog"
+     ]
+    }
+   ]
+  },
+  {
+   "template": "bad-assetunlock-quorum-internal-error",
+   "bucket": "evo",
+   "status": "unfilled",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:142",
+     "occurrences": [
+      "assetlocktx.cpp:VerifyAssetUnlockSig#3:bad-assetunlock-quorum-internal-error"
+     ],
+     "open": "no case"
+    }
+   ]
+  },
+  {
+   "template": "bad-assetunlock-too-late",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:135",
+     "occurrences": [
+      "assetlocktx.cpp:VerifyAssetUnlockSig#2:bad-assetunlock-too-late"
+     ],
+     "cases": [
+      "S3:diff_chain_evo_s3/evo.reject.unlock_too_late.prog"
+     ]
+    }
+   ]
+  },
+  {
+   "template": "bad-assetunlock-too-old-quorum",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:129",
+     "occurrences": [
+      "assetlocktx.cpp:VerifyAssetUnlockSig#1:bad-assetunlock-too-old-quorum"
+     ],
+     "cases": [
+      "S3:diff_chain_evo_s3/evo.reject.unlock_too_old_quorum.prog"
+     ]
+    },
+    {
+     "site": "validation.cpp:834",
+     "not_a_reject": "it compares another check's reject reason (validation.cpp:833-834)"
+    }
+   ]
+  },
+  {
+   "template": "bad-assetunlocktx-have-input",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:189",
+     "occurrences": [
+      "assetlocktx.cpp:CheckAssetUnlockTxImpl#2:bad-assetunlocktx-have-input"
+     ],
+     "cases": [
+      "S3:diff_chain_evo_s3/evo.reject.unlock_have_input.prog"
+     ]
+    }
+   ]
+  },
+  {
+   "template": "bad-assetunlocktx-payload",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:203",
+     "occurrences": [
+      "assetlocktx.cpp:CheckAssetUnlockTxImpl#4:bad-assetunlocktx-payload"
+     ],
+     "cases": [
+      "case:unlock_payload_truncated"
+     ]
+    },
+    {
+     "site": "evo/assetlocktx.cpp:259",
+     "occurrences": [
+      "assetlocktx.cpp:GetAssetUnlockFee#1:bad-assetunlocktx-payload"
+     ],
+     "unreachable": "ConnectBlock runs ProcessSpecialTxsInBlock (validation.cpp:2674) before CheckTxInputs (validation.cpp:2709), and it refuses a payload that does not decode (evo/assetlocktx.cpp:201-203)"
+    }
+   ]
+  },
+  {
+   "template": "bad-assetunlocktx-too-many-outs",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:193",
+     "occurrences": [
+      "assetlocktx.cpp:CheckAssetUnlockTxImpl#3:bad-assetunlocktx-too-many-outs"
+     ],
+     "cases": [
+      "S3:diff_chain_evo_s3/evo.reject.unlock_too_many_outs.prog"
+     ]
+    }
+   ]
+  },
+  {
+   "template": "bad-assetunlocktx-type",
+   "bucket": "evo",
+   "status": "unreachable",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:185",
+     "occurrences": [
+      "assetlocktx.cpp:CheckAssetUnlockTxImpl#1:bad-assetunlocktx-type"
+     ],
+     "unreachable": "a block reaches CheckAssetUnlockTx only by the switch on tx.nType (evo/specialtxman.cpp:264-266), whose case is the type this requires"
+    }
+   ]
+  },
+  {
+   "template": "bad-assetunlocktx-version",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:208",
+     "occurrences": [
+      "assetlocktx.cpp:CheckAssetUnlockTxImpl#5:bad-assetunlocktx-version"
+     ],
+     "cases": [
+      "case:unlock_version_three",
+      "case:unlock_version_zero"
+     ]
+    }
+   ]
+  },
+  {
+   "template": "bad-assetunlocktx-version-2",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:211",
+     "occurrences": [
+      "assetlocktx.cpp:CheckAssetUnlockTxImpl#6:bad-assetunlocktx-version-2"
+     ],
+     "cases": [
+      "case:unlock_version_two_before_v24"
+     ]
+    }
+   ]
+  },
+  {
+   "template": "bad-cbtx-assetlocked-amount",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/specialtxman.cpp:1114",
+     "occurrences": [
+      "specialtxman.cpp:CheckCreditPoolDiffForBlock#1:bad-cbtx-assetlocked-amount"
+     ],
+     "cases": [
+      "S3:diff_chain_evo_s3/evo.reject.cbtx_assetlocked_amount.prog"
+     ]
+    }
+   ]
+  },
+  {
+   "template": "bad-txns-assetunlock-fee-outofrange",
+   "bucket": "evo",
+   "status": "bound",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)",
+   "sites": [
+    {
+     "site": "evo/assetlocktx.cpp:263",
+     "occurrences": [
+      "assetlocktx.cpp:GetAssetUnlockFee#2:bad-txns-assetunlock-fee-outofrange"
+     ],
+     "cases": [
+      "S3:diff_chain_evo_s3/evo.reject.unlock_fee.prog"
+     ]
+    }
+   ]
+  },
+  {
+   "template": "bad-txns-inputs-missingorspent",
+   "bucket": "block",
+   "status": "unfilled",
+   "slice": "O10-8",
+   "dep": [
+    "MP1a"
+   ],
+   "milestone": "M5",
+   "reason": "the mempool path (§3.3; ATMP-only occurrences)",
+   "sites": [
+    {
+     "site": "validation.cpp:990",
+     "occurrences": [
+      "validation.cpp:MemPoolAccept::PreChecks#12:bad-txns-inputs-missingorspent",
+      "validation.cpp:PreChecks#12:bad-txns-inputs-missingorspent"
+     ],
+     "open": "the mempool path"
+    }
+   ]
+  },
+  {
+   "template": "bad-txns-nonstandard-inputs",
+   "bucket": "atmp",
+   "status": "unfilled",
+   "slice": "O10-8",
+   "dep": [
+    "MP1a"
+   ],
+   "milestone": "M5",
+   "reason": "the mempool path (§3.3; ATMP-only occurrences)",
+   "sites": [
+    {
+     "site": "validation.cpp:1033",
+     "occurrences": [
+      "validation.cpp:MemPoolAccept::PreChecks#14:bad-txns-nonstandard-inputs",
+      "validation.cpp:PreChecks#14:bad-txns-nonstandard-inputs"
+     ],
+     "open": "the mempool path"
+    }
+   ]
+  },
+  {
+   "template": "bad-txns-too-many-sigops",
+   "bucket": "atmp",
+   "status": "unfilled",
+   "slice": "O10-8",
+   "dep": [
+    "MP1a"
+   ],
+   "milestone": "M5",
+   "reason": "the mempool path (§3.3; ATMP-only occurrences)",
+   "sites": [
+    {
+     "site": "validation.cpp:1058",
+     "occurrences": [
+      "validation.cpp:MemPoolAccept::PreChecks#15:bad-txns-too-many-sigops",
+      "validation.cpp:PreChecks#15:bad-txns-too-many-sigops"
+     ],
+     "open": "the mempool path"
+    }
+   ]
+  },
+  {
+   "plane": "peer-penalty",
+   "status": "unfilled",
+   "slice": "O10-9",
+   "dep": [
+    "P4",
+    "P2b",
+    "SP1",
+    "GV1b"
+   ],
+   "milestone": "M5",
+   "reason": "Q-13: the P2P penalty plane (scores by result class, §3.3); every report states peer penalty untested/deferred until O10-9"
+  }
+ ]
+}
