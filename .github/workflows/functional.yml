@@ -185,9 +185,6 @@ jobs:
               # Core's own script and list of releases; it checks the SHA256 of each.
               os.environ["PREVIOUS_RELEASES_DIR"] = str(tmp / "releases")
               subprocess.run([sys.executable, "test/get_previous_releases.py", "-b", "-t", tmp / "releases"], cwd=core, check=True)
-          tool = pathlib.Path("bin/rdash-wallet").resolve()
-          if tool.exists():
-              os.environ["DASHWALLET"] = str(tool)  # tool_wallet.py's; Core's own otherwise
           # The ratchet looks an owner up in BACKLOG.md, which no snapshot has: the local run checks that.
           program.mkdir()
           (program / "PLAN.md").write_text("")
