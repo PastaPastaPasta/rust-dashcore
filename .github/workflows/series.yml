@@ -21,8 +21,7 @@
 #            in the series-summary artifact. No tree is uploaded.
 #
 # The setup steps are node-gate.yml's: the toolchain from rust-toolchain.toml, the shard's disk
-# cleanup, static's base SDK pin to a local clone of the public fork, and a `cargo fetch --locked`
-# of the whole lock. A failed fetch marks the leg's test column.
+# cleanup, and a `cargo fetch --locked` of the whole lock. A failed fetch marks the leg's test column.
 name: series
 run-name: series ${{ inputs.series_ref }} ${{ inputs.crates }}
 
@@ -128,29 +127,7 @@ jobs:
         run: |
           channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
-          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"  # scripts default TMPDIR to agentbox paths
-
-      # The export points the root's base SDK [patch] at the public fork (fork-push-sources.txt);
-      # this is its inverse, onto a clone of that fork, so the checks see agentbox's layout.
-      - name: Base SDK pin to a local clone
-        run: |
-          public=$(python3 -c 'import tomllib; t = tomllib.load(open("Cargo.toml", "rb")); print(" ".join(sorted({v["git"] for v in t["patch"]["https://github.com/dashpay/base-sdk"].values()})))')
-          # Workspaces the export left alone keep agentbox's local URL; the clone goes there, so
-          # every manifest names one fork (else to the runner's temp dir).
-          local=$(git grep -h -oE '"file:///[^"]+"' -- '*Cargo.toml' | tr -d '"' | sort -u | paste -sd ' ')
-          [ -n "$local" ] || local=file://$RUNNER_TEMP/base-sdk
-          if [[ "$public" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] && [[ "$local" =~ ^file:///[A-Za-z0-9_./-]+$ ]]; then
-            dir=${local#file://}
-            sudo mkdir -p "$(dirname "$dir")"
-            sudo chown "$(id -u):$(id -g)" "$(dirname "$dir")"
-            git clone -q --bare "$public" "$dir"
-            git grep -lzF "$public" -- '*Cargo.toml' '*Cargo.lock' | xargs -0 -r sed -i \
-              -e "s|\"$public\"|\"$local\"|g" -e "s|source = \"git+$public?|source = \"git+$local?|g"
-            echo "base SDK pin: $public -> $local"
-            git diff --stat
-          else
-            echo "::notice::base SDK sources: [patch] '$public', other manifests '$local'; left as is"
-          fi
+          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"  # scripts default TMPDIR to the build host paths
 
       # Some tests run `cargo tree --target all --offline`, which needs every crate in Cargo.lock,
       # other platforms' included; the per-crate clippy and test builds fetch only their own closure

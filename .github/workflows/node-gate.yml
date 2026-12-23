@@ -43,9 +43,8 @@
 # - no BL-20 rerun and no per-binary time limit (test-run.py); the job timeout bounds a hang;
 # - pure and planted always run (no merge base to trigger on); oracle-diff stays local, and so do the
 #   test targets that need `oracle`, `sut` or `l3` (the plan step counts them);
-# - the export points the base SDK pin at the public fork; static and extras point it back at a
-#   clone of that fork (`file://`), so check-base-sdk-pins.sh and the pure lane's audit stamp see
-#   the layout they check.
+# - static, extras, mobile and selftest clone the public base SDK fork (ci-base-sdk-clone.sh), whose
+#   history check-base-sdk-pins.sh and the pure lane's audit stamp read.
 #
 # Cache scope (DEC-713): GitHub lets a run restore caches saved on its own branch or the default branch,
 # never another branch's. So only runs on the default branch (master) build and save the closure; the
@@ -712,33 +711,15 @@ jobs:
 
       # v22 (POL-3c-4b): dash-chainparams on upstream base-sdk at the script's CERTIFIED rev, not only on
       # the fork the [patch] names. It builds in its own target and fetches upstream (~95 s cold on
-      # the build host), on the tree as exported; the local-clone step and fmt below run whatever its result.
+      # the build host), on the tree as exported; the steps below run whatever its result.
       - name: chainparams-upstream
         if: ${{ !cancelled() }}
         run: contrib/node/check-chainparams-upstream.sh "$RUNNER_TEMP/chainparams-upstream"
 
-      # The export points the root's base SDK [patch] at the public fork (fork-push-sources.txt);
-      # this is its inverse, onto a clone of that fork, so the checks see the build host's layout.
-      - name: Base SDK pin to a local clone
+      # The checks below read the fork's history (base_sdk_pins.py).
+      - name: Base SDK clone
         if: ${{ !cancelled() }}
-        run: |
-          public=$(python3 -c 'import tomllib; t = tomllib.load(open("Cargo.toml", "rb")); print(" ".join(sorted({v["git"] for v in t["patch"]["https://github.com/dashpay/base-sdk"].values()})))')
-          # Workspaces the export left alone keep the build host's local URL; the clone goes there, so
-          # every manifest names one fork (else to the runner's temp dir).
-          local=$(git grep -h -oE '"file:///[^"]+"' -- '*Cargo.toml' | tr -d '"' | sort -u | paste -sd ' ')
-          [ -n "$local" ] || local=file://$RUNNER_TEMP/base-sdk
-          if [[ "$public" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] && [[ "$local" =~ ^file:///[A-Za-z0-9_./-]+$ ]]; then
-            dir=${local#file://}
-            sudo mkdir -p "$(dirname "$dir")"
-            sudo chown "$(id -u):$(id -g)" "$(dirname "$dir")"
-            git clone -q --bare "$public" "$dir"
-            git grep -lzF "$public" -- '*Cargo.toml' '*Cargo.lock' | xargs -0 -r sed -i \
-              -e "s|\"$public\"|\"$local\"|g" -e "s|source = \"git+$public?|source = \"git+$local?|g"
-            echo "base SDK pin: $public -> $local"
-            git diff --stat
-          else
-            echo "::notice::base SDK sources: [patch] '$public', other manifests '$local'; left as is"
-          fi
+        run: contrib/node/ci-base-sdk-clone.sh "$RUNNER_TEMP/base-sdk"
 
       # The same steps, in the same order, as gate-fast's static lane. r2 runs when its script exists.
       - name: fmt
@@ -786,6 +767,9 @@ jobs:
       - name: sb12a-captures
         if: ${{ !cancelled() }}
         run: python3 -I -B contrib/node/test-sb12a-captures.py
+      - name: node-bench tests
+        if: ${{ !cancelled() }}
+        run: python3 -B -m unittest discover -s node-bench/tests
       - name: release-refs
         if: ${{ !cancelled() }}
         run: contrib/node/pin-delta/check-release-refs.sh --selftest && contrib/node/pin-delta/check-release-refs.sh
@@ -1140,28 +1124,10 @@ jobs:
           rustup target add aarch64-linux-android
           python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -y python3-yaml
 
-      # The export points the root's base SDK [patch] at the public fork (fork-push-sources.txt);
-      # this is its inverse, onto a clone of that fork, so the checks see the build host's layout.
-      - name: Base SDK pin to a local clone
+      # The checks below read the fork's history (base_sdk_pins.py).
+      - name: Base SDK clone
         if: matrix.kind == 'extras'
-        run: |
-          public=$(python3 -c 'import tomllib; t = tomllib.load(open("Cargo.toml", "rb")); print(" ".join(sorted({v["git"] for v in t["patch"]["https://github.com/dashpay/base-sdk"].values()})))')
-          # Workspaces the export left alone keep the build host's local URL; the clone goes there, so
-          # every manifest names one fork (else to the runner's temp dir).
-          local=$(git grep -h -oE '"file:///[^"]+"' -- '*Cargo.toml' | tr -d '"' | sort -u | paste -sd ' ')
-          [ -n "$local" ] || local=file://$RUNNER_TEMP/base-sdk
-          if [[ "$public" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] && [[ "$local" =~ ^file:///[A-Za-z0-9_./-]+$ ]]; then
-            dir=${local#file://}
-            sudo mkdir -p "$(dirname "$dir")"
-            sudo chown "$(id -u):$(id -g)" "$(dirname "$dir")"
-            git clone -q --bare "$public" "$dir"
-            git grep -lzF "$public" -- '*Cargo.toml' '*Cargo.lock' | xargs -0 -r sed -i \
-              -e "s|\"$public\"|\"$local\"|g" -e "s|source = \"git+$public?|source = \"git+$local?|g"
-            echo "base SDK pin: $public -> $local"
-            git diff --stat
-          else
-            echo "::notice::base SDK sources: [patch] '$public', other manifests '$local'; left as is"
-          fi
+        run: contrib/node/ci-base-sdk-clone.sh "$RUNNER_TEMP/base-sdk"
 
       - name: Install cargo-deny
         if: matrix.kind == 'extras'
@@ -1637,26 +1603,9 @@ jobs:
           for v in ANDROID_NDK_HOME ANDROID_NDK_ROOT ANDROID_NDK ANDROID_NDK_LATEST_HOME; do echo "$v=$ndk" >> "$GITHUB_ENV"; done
           echo "NDK $rev, API $ANDROID_API"
 
-      # As in selftest: the spv lint's audit stamp reads the pin from the build host's layout.
-      - name: Base SDK pin to a local clone
-        run: |
-          public=$(python3 -c 'import tomllib; t = tomllib.load(open("Cargo.toml", "rb")); print(" ".join(sorted({v["git"] for v in t["patch"]["https://github.com/dashpay/base-sdk"].values()})))')
-          local=$(git grep -h -oE '"file:///[^"]+"' -- '*Cargo.toml' | tr -d '"' | sort -u | paste -sd ' ')
-          [ -n "$local" ] || local=file://$RUNNER_TEMP/base-sdk
-          if [[ "$public" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] && [[ "$local" =~ ^file:///[A-Za-z0-9_./-]+$ ]]; then
-            dir=${local#file://}
-            sudo mkdir -p "$(dirname "$dir")"
-            sudo chown "$(id -u):$(id -g)" "$(dirname "$dir")"
-            git clone -q --bare "$public" "$dir/.git"
-            git -C "$dir" config core.bare false
-            git grep -lzF "$public" -- '*Cargo.toml' '*Cargo.lock' | xargs -0 -r sed -i \
-              -e "s|\"$public\"|\"$local\"|g" -e "s|source = \"git+$public?|source = \"git+$local?|g"
-            read -r _ rev _ < <(python3 contrib/node/base_sdk_pins.py show)
-            git -C "$dir" checkout -q --detach "$rev"
-            echo "base SDK pin: $public -> $local, checked out at $(git -C "$dir" rev-parse HEAD)"
-          else
-            echo "::notice::base SDK sources: [patch] '$public', other manifests '$local'; left as is"
-          fi
+      # The checks below read the fork's history (base_sdk_pins.py).
+      - name: Base SDK clone
+        run: contrib/node/ci-base-sdk-clone.sh "$RUNNER_TEMP/base-sdk"
 
       - name: Commit the runner layout
         run: |
@@ -1694,8 +1643,8 @@ jobs:
   # its check fails, as a matrix of K shards (K is the list's length; case n is shard (n-1)%K+1's, and
   # every shard also runs the clean-tree cases). Each shard builds in its own cold target/ under
   # TMPDIR (~11 GiB per shard), so no closure is restored; the cargo home only needs every locked crate.
-  # The script wants the build host's layout committed in HEAD: the base SDK fork as the file:// clone the
-  # [patch] names, and build-and-test.yml, which the export drops (static's two steps, then a commit).
+  # The script wants a clone of the base SDK fork, and the build host's layout committed in HEAD:
+  # build-and-test.yml, which the export drops.
   selftest:
     name: selftest ${{ matrix.shard }}/${{ strategy.job-total }}
     needs: deps
@@ -1756,31 +1705,9 @@ jobs:
         with:
           tool: cargo-deny@0.20.2
 
-      # Unlike static's, this clone has a working tree checked out at the pin, as the build host's fork
-      # does: the cases plant path dependencies into it ("a member pins base SDK through a path").
-      - name: Base SDK pin to a local clone
-        run: |
-          public=$(python3 -c 'import tomllib; t = tomllib.load(open("Cargo.toml", "rb")); print(" ".join(sorted({v["git"] for v in t["patch"]["https://github.com/dashpay/base-sdk"].values()})))')
-          # Workspaces the export left alone keep the build host's local URL; the clone goes there, so
-          # every manifest names one fork (else to the runner's temp dir).
-          local=$(git grep -h -oE '"file:///[^"]+"' -- '*Cargo.toml' | tr -d '"' | sort -u | paste -sd ' ')
-          [ -n "$local" ] || local=file://$RUNNER_TEMP/base-sdk
-          if [[ "$public" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] && [[ "$local" =~ ^file:///[A-Za-z0-9_./-]+$ ]]; then
-            dir=${local#file://}
-            sudo mkdir -p "$(dirname "$dir")"
-            sudo chown "$(id -u):$(id -g)" "$(dirname "$dir")"
-            # A bare clone's refs (every branch and tag as is), turned into a work tree.
-            git clone -q --bare "$public" "$dir/.git"
-            git -C "$dir" config core.bare false
-            git grep -lzF "$public" -- '*Cargo.toml' '*Cargo.lock' | xargs -0 -r sed -i \
-              -e "s|\"$public\"|\"$local\"|g" -e "s|source = \"git+$public?|source = \"git+$local?|g"
-            read -r _ rev _ < <(python3 contrib/node/base_sdk_pins.py show)
-            git -C "$dir" checkout -q --detach "$rev"
-            echo "base SDK pin: $public -> $local, checked out at $(git -C "$dir" rev-parse HEAD)"
-            git diff --stat
-          else
-            echo "::notice::base SDK sources: [patch] '$public', other manifests '$local'; left as is"
-          fi
+      # The checks below read the fork's history (base_sdk_pins.py).
+      - name: Base SDK clone
+        run: contrib/node/ci-base-sdk-clone.sh "$RUNNER_TEMP/base-sdk"
 
       # check-quirks.py's owner rule reads the program's PLAN.md §4, which only the build host has, and
       # skips without one, so the cases planting a task that is no row ("quirk 13") would pass.
@@ -1862,18 +1789,18 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
-  # CJ1-W7 item nightly: builds dashd-node's lib test binary and runs python_leg then wallet_leg
-  # through contrib/node/cj1-nightly.sh. Restores the third-party closure and dashd cache (never
-  # saves either). The 60-minute job budget: at most 16 minutes of preparation steps (each has its
-  # own timeout), a 39-minute run step, and 3 minutes for the status file and the upload. Inside
-  # the run step, both legs at CJ1_NIGHTLY_SECONDS=720 plus 70 s of kill grace and reaping each
-  # take at most 1580 s, leaving about 12 minutes for the build and the harness setup.
+  # CJ1-W7 item nightly: builds dashd-node's lib test binary and runs its three legs through
+  # contrib/node/cj1-nightly.sh. Restores the third-party closure and dashd cache (never saves
+  # either). The 73-minute job budget: at most 16 minutes of preparation steps (each has its own
+  # timeout), a 52-minute run step, and 3 minutes for the status file and the upload. Inside the
+  # run step, the legs at CJ1_NIGHTLY_SECONDS=720 plus 70 s of kill grace and reaping each take at
+  # most 2370 s, leaving about 12 minutes for the build and the harness setup.
   cj1:
     name: cj1
     needs: deps
     if: ${{ !cancelled() && (github.event_name == 'schedule' || inputs.nightly) && needs.deps.outputs.matrix != '' && needs.deps.outputs.nightly_ran != 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 73
     permissions:
       contents: read
     steps:
@@ -1974,7 +1901,7 @@ jobs:
 
       - name: cj1-nightly.sh
         id: run
-        timeout-minutes: 39
+        timeout-minutes: 52
         env:
           GH_TOKEN: ${{ github.token }}
           CJ1_NIGHTLY_SECONDS: "720"
