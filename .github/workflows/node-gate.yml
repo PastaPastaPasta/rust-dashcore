@@ -509,6 +509,8 @@ jobs:
       #                    chainstate-lib; `only`/`skip` name the test binary the test step's cargo
       #                    runner picks or leaves out.
       #   conformance      dashd-node's lib tests (11 of its 38 test minutes in T619) run in node-lib.
+      #   core-spv-…-rpc   dash-spv's lib tests (13 of its 21 test minutes in T621) run in spv-lib,
+      #                    with those of its binary, whose test binary has the same name.
       #   gate-lib         dashd-chainstate's run (~31 of ~56 min) moves to gate-lib-chainstate.
       - name: Split the long shards
         id: split
@@ -544,14 +546,15 @@ jobs:
           for name in ("rdashd-diff-rest", "rdashd-diff-evo", "rdashd-diff"):
               add(e, {**e, "shard": name, "runs": [], "targets": " ".join(parts[name])})
           e["targets"] = " ".join(parts["rdashd"])
-          for shard, crate, part in (("app-pure-shared", "dashd-chainstate", "chainstate-lib"),
-                                     ("conformance", "dashd-node", "node-lib")):
+          for shard, crate, part, targets in (("app-pure-shared", "dashd-chainstate", "chainstate-lib", "--lib"),
+                                              ("conformance", "dashd-node", "node-lib", "--lib"),
+                                              ("core-spv-wallet-ffi-rpc", "dash-spv", "spv-lib", "--lib --bins")):
               e = entry(shard)
               if e["targets"] or crate not in e["packages"].split():
                   raise SystemExit(f"split: {shard} does not run all of {crate}")
               binary = crate.replace("-", "_")
-              add(e, {**e, "shard": part, "runs": [], "targets": "--lib", "only": binary})
-              e["skip"] = binary
+              add(e, {**e, "shard": part, "runs": [], "targets": targets, "only": binary, "binaries": len(targets.split())})
+              e.update(skip=binary, binaries=len(targets.split()))
           e = entry("gate-lib")
           own = [r for r in e["lib"] if r["crate"] == "dashd-chainstate"]
           rest = [r for r in e["lib"] if r["crate"] != "dashd-chainstate"]
@@ -946,6 +949,7 @@ jobs:
           DASHD_TEST_RETAIN_DIR: ${{ runner.temp }}/dashd-test-logs
           SPLIT_ONLY: ${{ matrix.only }}
           SPLIT_SKIP: ${{ matrix.skip }}
+          SPLIT_BINARIES: ${{ matrix.binaries }}
         run: |
           # The dashd tests return early, and pass, when SKIP_DASHD_TESTS is set; libtest keeps their
           # skip line out of the log, so a set variable fails the shard instead (BL-608).
@@ -974,8 +978,8 @@ jobs:
           rc=${PIPESTATUS[0]}
           grep -E "^test result" "$RUNNER_TEMP/test.log" | awk '{p+=$4; f+=$6; i+=$8} END {printf "tests_passed=%d tests_failed=%d tests_ignored=%d\n", p, f, i}' | tee -a "$METRICS"
           echo "skipped_lines=$(grep -ciE 'skipped|skipping' "$RUNNER_TEMP/test.log")" | tee -a "$METRICS"
-          if [ -n "$SPLIT_ONLY$SPLIT_SKIP" ] && [ "$(wc -l < "$SPLIT_LOG")" -ne 1 ]; then
-            echo "::error::the split matched $(wc -l < "$SPLIT_LOG") test binaries of ${SPLIT_ONLY:-$SPLIT_SKIP}, not 1"; exit 1
+          if [ -n "$SPLIT_ONLY$SPLIT_SKIP" ] && [ "$(wc -l < "$SPLIT_LOG")" -ne "$SPLIT_BINARIES" ]; then
+            echo "::error::the split matched $(wc -l < "$SPLIT_LOG") test binaries of ${SPLIT_ONLY:-$SPLIT_SKIP}, not $SPLIT_BINARIES"; exit 1
           fi
           exit "$rc"
 
@@ -1266,7 +1270,7 @@ jobs:
       contents: read
     env:
       MACOS_BUILD: |
-        cargo check --locked --keep-going --all-targets -p rdashd -p rdash-cli -p dashd-store -p dashd-chainstate -p dashd-node -p dash-kv
+        cargo check --locked --keep-going --all-targets -p rdashd -p rdash-cli -p dashd-store -p dashd-chainstate -p dashd-node -p dash-kv -p dashd-wallet -p dashd-wallet-api -p dash-sqlite-crash -p dash-spv-ffi -p key-wallet-ffi
         cargo build --locked -p rdashd
     steps:
       - name: Checkout
