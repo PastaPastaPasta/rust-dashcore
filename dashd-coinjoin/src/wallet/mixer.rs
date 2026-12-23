@@ -1,0 +1,142 @@
+//! One wallet's client with what it took from the wallet, and the call that keeps them together.
+
+use dash_coinjoin::manager::{ClientEnv, ClientManager, Mixing};
+use dash_coinjoin::options::ClientOptions;
+use dash_netaddr::Service;
+use dashd_wallet_api::{Reserved, Wallet, WalletError, with_ops};
+
+use super::ops::{CallContext, Destinations, OpsWallet, Taken};
+
+/// The mixing client of one loaded wallet.
+#[derive(Debug, Default)]
+pub struct Mixer {
+    client: ClientManager<Service, u64>,
+    taken: Taken,
+    /// A call was undone and the coins the client's sessions locked are not released yet.
+    owes_coins: bool,
+    /// The destinations of dropped sessions the wallet has not marked as used. An entry with them
+    /// was sent, and its mixing transaction may still pay them.
+    owed_keys: Destinations,
+}
+
+/// What a committed call returned.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CallResult<T> {
+    /// Its value: the effects, for most calls.
+    pub value: T,
+    /// Back the wallet up now, with no lock taken.
+    pub wants_backup: bool,
+}
+
+impl Mixer {
+    /// The client, for what needs no wallet.
+    pub fn client(&self) -> &ClientManager<Service, u64> {
+        &self.client
+    }
+
+    /// The same, to start and stop mixing and to pass on a new tip.
+    pub fn client_mut(&mut self) -> &mut ClientManager<Service, u64> {
+        &mut self.client
+    }
+
+    /// Whether the next call has something to release, whatever it is for.
+    pub fn owes_release(&self) -> bool {
+        self.owes_coins || !self.owed_keys.is_empty()
+    }
+
+    /// The most coins and the number of keys the next call has to release.
+    pub(super) fn owed(&self) -> (usize, usize) {
+        let coins = if self.owes_coins {
+            self.taken.locks.iter().filter(|coin| !self.client.pending().contains(coin)).count()
+        } else {
+            0
+        };
+        (coins, self.owed_keys.len())
+    }
+
+    /// One call of the client under the wallet's lock. On an error the wallet has undone it: its
+    /// value is dropped, so nothing is sent, and the client's sessions end
+    /// ([`dash_coinjoin::manager`]).
+    pub fn call<E: ClientEnv<Address = Service>, T>(
+        &mut self,
+        wallet: &dyn Wallet,
+        cx: CallContext<'_>,
+        env: &mut E,
+        options: &ClientOptions,
+        f: impl FnOnce(&mut ClientManager<Service, u64>, &mut Mixing<'_, OpsWallet<'_>, E>) -> T,
+    ) -> Result<CallResult<T>, WalletError> {
+        self.release(wallet, cx)?;
+        let before = self.taken.clone();
+        let Self {
+            client,
+            taken,
+            ..
+        } = self;
+        let result = with_ops(wallet, |ops| {
+            let mut wallet = OpsWallet::new(ops, cx, taken);
+            let value = f(
+                client,
+                &mut Mixing {
+                    wallet: &mut wallet,
+                    env,
+                    options,
+                },
+            );
+            Ok(CallResult {
+                value,
+                wants_backup: wallet.finish()?,
+            })
+        });
+        if let Err(error) = &result {
+            tracing::warn!(
+                "CoinJoin: the wallet refused a write, its mixing sessions end: {error}"
+            );
+            self.taken = before;
+            self.owed_keys.append(&mut self.taken.destinations);
+            self.owes_coins = true;
+            self.client.restart();
+            if self.release(wallet, cx).is_err() {
+                self.client.stop_mixing();
+            }
+        }
+        result
+    }
+
+    /// Let go of what dropped sessions took. An error is about the coins; a key the wallet
+    /// refuses is tried again with the next call.
+    fn release(&mut self, wallet: &dyn Wallet, cx: CallContext<'_>) -> Result<(), WalletError> {
+        let coins = self.release_coins(wallet, cx);
+        if !self.owed_keys.is_empty() {
+            let mut left = self.owed_keys.clone();
+            let kept = with_ops(wallet, |ops| {
+                left.retain(|token, (script, pubkey)| {
+                    let key = Reserved::new(script.clone(), pubkey.clone(), *token);
+                    ops.keep_destination(key).is_err()
+                });
+                Ok(())
+            });
+            if kept.is_ok() {
+                self.owed_keys = left;
+            }
+        }
+        coins
+    }
+
+    fn release_coins(
+        &mut self,
+        wallet: &dyn Wallet,
+        cx: CallContext<'_>,
+    ) -> Result<(), WalletError> {
+        if self.owes_coins {
+            let mut left = self.taken.clone();
+            with_ops(wallet, |ops| {
+                let mut wallet = OpsWallet::new(ops, cx, &mut left);
+                wallet.release_coins(self.client.pending());
+                wallet.finish().map(drop)
+            })?;
+            self.taken = left;
+            self.owes_coins = false;
+        }
+        Ok(())
+    }
+}
