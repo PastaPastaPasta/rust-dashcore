@@ -1,0 +1,129 @@
+//! What a data file is, told by its first bytes, and the database files this process has open.
+
+use std::fs::{self, File, Metadata};
+use std::io::{self, Read as _};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
+use std::sync::{Mutex, PoisonError};
+
+use dash_params::{ChainSetup, Network};
+
+/// The application ids of a network's wallet files, in the byte order of the file.
+#[derive(Clone, Copy)]
+pub(super) struct AppIds {
+    pub ours: [u8; 4],
+    /// The network's message start.
+    // Core: wallet/sqlite.cpp:327
+    core: [u8; 4],
+}
+
+impl AppIds {
+    pub fn new(params: &ChainSetup) -> AppIds {
+        let network = match params.network {
+            Network::Main => 1,
+            Network::Testnet3 => 2,
+            Network::Devnet => 3,
+            Network::Regtest => 4,
+        };
+        AppIds {
+            ours: [b'R', b'D', b'W', network],
+            core: params.message_start,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Format {
+    Missing,
+    /// Empty, or zeros where the header would be.
+    Blank,
+    Ours,
+    Core,
+    Unknown,
+}
+
+pub(super) type FileId = (u64, u64);
+
+/// The database files that are open. Closing any descriptor of a file drops this process's locks
+/// on it, SQLite's too, so one that is listed here is not opened to look at it.
+static OPEN: Mutex<Vec<FileId>> = Mutex::new(Vec::new());
+
+/// An entry of [`OPEN`].
+pub(super) struct OpenFile(Option<FileId>);
+
+impl OpenFile {
+    pub fn new(path: &Path) -> io::Result<OpenFile> {
+        let id = file_id(&fs::metadata(path)?);
+        OPEN.lock().unwrap_or_else(PoisonError::into_inner).extend(id);
+        Ok(OpenFile(id))
+    }
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = open.iter().position(|id| Some(*id) == self.0) {
+            open.swap_remove(at);
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn file_id(meta: &Metadata) -> Option<FileId> {
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+pub(super) fn file_id(_meta: &Metadata) -> Option<FileId> {
+    None
+}
+
+/// Whether `error` means that there is no such file.
+// Core: `std::filesystem::status` says `not_found` for ENOENT and ENOTDIR.
+pub(crate) fn is_missing(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+}
+
+// Core: wallet/db.cpp:83 IsBDBFile, :108 IsSQLiteFile
+pub(super) fn format(path: &Path, ids: AppIds) -> io::Result<Format> {
+    let meta = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if is_missing(&e) => return Ok(Format::Missing),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file() {
+        return Ok(Format::Unknown);
+    }
+    let open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+    if file_id(&meta).is_some_and(|id| open.contains(&id)) {
+        return Ok(Format::Ours);
+    }
+    let Ok(file) = File::open(path) else {
+        return Ok(Format::Unknown);
+    };
+    let mut header = Vec::with_capacity(72);
+    file.take(72).read_to_end(&mut header)?;
+    if header.iter().all(|byte| *byte == 0) {
+        return Ok(Format::Blank);
+    }
+    let bdb_magic = header.get(12..16);
+    if meta.len() >= 4096
+        && [[0x62, 0x31, 0x05, 0x00], [0x00, 0x05, 0x31, 0x62]]
+            .iter()
+            .any(|magic| bdb_magic == Some(magic))
+    {
+        return Ok(Format::Core);
+    }
+    if meta.len() < 512 || !header.starts_with(b"SQLite format 3\0") {
+        return Ok(Format::Unknown);
+    }
+    let id = header.get(68..72);
+    Ok(if id == Some(&ids.ours) {
+        Format::Ours
+    } else if id == Some(&ids.core) {
+        Format::Core
+    } else {
+        Format::Unknown
+    })
+}
