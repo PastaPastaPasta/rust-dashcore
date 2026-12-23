@@ -1,0 +1,55 @@
+use std::sync::Mutex;
+
+use crate::inbox::{Event, Sink};
+use crate::ops::Ops;
+use crate::{Result, lock};
+
+impl Ops<'_> {
+    /// Applies one of the chain's events. Applying it again changes nothing.
+    pub fn apply(&mut self, event: Event) -> Result<()> {
+        self.state.check()?;
+        match event {
+            Event::Connected(block) => self.state.block_connected(&block)?,
+            Event::Disconnected(block) => self.state.block_disconnected(&block)?,
+            Event::AddedToMempool(tx) => self.state.added_to_mempool(&tx)?,
+            Event::RemovedFromMempool(tx, why) => self.state.removed_from_mempool(&tx, why)?,
+            Event::TipUpdated => self.state.tip_updated(),
+            // Core: wallet/wallet.cpp:678
+            // The chain may have flushed blocks that the wallet has yet to hear of.
+            Event::Flushed => self.write_best_block()?,
+            Event::ChainLocked(block) => {
+                self.state.notify(move |name, listener| {
+                    listener.chain_lock_received(name, block.height);
+                });
+            }
+            Event::Locked(tx) => self.state.transaction_locked(&tx),
+            Event::Advanced(to) => self.state.move_forward(to),
+            Event::Rewound(to) => self.state.rewind(&to)?,
+        }
+        Ok(())
+    }
+
+    /// Takes in what is in the mempool, under one lock, so that no later event is applied before it.
+    /// An event that waits may tell of an earlier time. If it takes a transaction out that is in
+    /// the mempool again by now, the event of its return waits too.
+    pub fn meet_mempool(&mut self) -> Result<()> {
+        let found = Mutex::default();
+        self.wallet
+            .chain
+            .request_mempool_transactions(&Sink(|event| lock::<Vec<_>>(&found).push(event)));
+        let found = std::mem::take(&mut *lock(&found));
+        found.into_iter().try_for_each(|event| self.apply(event))
+    }
+
+    /// Writes where the next load goes on from: the last block, on the chain as it is now.
+    pub fn write_best_block(&mut self) -> Result<()> {
+        let Some(last) = self.state.last_block() else {
+            return Ok(());
+        };
+        let locator = self.wallet.chain.active_chain_locator(&last.hash);
+        if locator.is_empty() {
+            return Ok(());
+        }
+        self.state.write(|state| state.put_locator(&locator))
+    }
+}
