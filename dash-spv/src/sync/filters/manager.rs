@@ -658,9 +658,12 @@ impl<H: BlockHeaderStorage, FH: FilterHeaderStorage, F: FilterStorage, W: Wallet
             if !batch.verified() {
                 self.validate_batch(&batch).await?;
 
-                // Store verified filters to disk
+                // Ascending: `store_filter` saves the lowest file before it stores anything below
+                // it. In any other order that could be this batch's own file, still half filled.
+                let mut filters: Vec<_> = batch.filters().iter().collect();
+                filters.sort_unstable_by_key(|(key, _)| key.height());
                 let mut filter_storage = self.filter_storage.write().await;
-                for (key, filter) in batch.filters() {
+                for (key, filter) in filters {
                     filter_storage.store_filter(key.height(), &filter.content).await?;
                 }
                 drop(filter_storage);
@@ -1498,6 +1501,7 @@ mod tests {
         coinjoin_external_addresses, MockWallet, MockWalletState, MultiMockWallet, MOCK_WALLET_ID,
     };
     use key_wallet_manager::WalletManager;
+    use std::fs;
     use std::net::SocketAddr;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -3640,6 +3644,63 @@ mod tests {
         let batch = manager.active_batches.get(&0).expect("batch at scan_start=0");
         assert_eq!(batch.start_height(), 0);
         assert_eq!(batch.end_height(), 100);
+    }
+
+    /// The first batch of a scan can begin in one file and end in the next. A file saved while
+    /// it is half filled would leave a gap if the app ended then.
+    #[tokio::test]
+    async fn the_first_batch_saves_no_half_filled_file() {
+        let dir = TempDir::new().unwrap();
+        let config = ClientConfig::testnet().with_storage_path(dir.path());
+        let storage = DiskStorageManager::new(&config).await.unwrap();
+        let headers = Header::dummy_batch(0..3010);
+        anchor_headers_at(&storage.block_headers(), 0, 3010).await;
+        let filter = BlockFilter::new(&[0]);
+        let mut prev = FilterHeader::all_zeros();
+        let filter_headers = (0..3010)
+            .map(|_| {
+                prev = filter.filter_header(&prev);
+                prev
+            })
+            .collect::<Vec<_>>();
+        storage
+            .filter_headers()
+            .write()
+            .await
+            .store_filter_headers_at_height(&filter_headers, 0)
+            .await
+            .unwrap();
+        let mut wallet = MockWallet::new();
+        wallet.update_wallet_synced_height(&MOCK_WALLET_ID, 1998);
+        let mut manager = FiltersManager::new(
+            Arc::new(RwLock::new(wallet)),
+            storage.block_headers(),
+            storage.filter_headers(),
+            storage.filters(),
+            0,
+        )
+        .await
+        .unwrap();
+        let network: Arc<dyn NetworkManager> = Arc::new(MockNetworkManager::new());
+        let event = SyncEvent::FilterHeadersSyncComplete {
+            tip_height: 3009,
+        };
+        manager.handle_sync_event(&event, &network).await.unwrap();
+
+        // The first file ends at 1999, so the batch has one filter in it and 999 in the next.
+        for header in &headers[1999..2999] {
+            let reply = NetworkMessage::CFilter(CFilter {
+                filter_type: 0,
+                block_hash: header.block_hash(),
+                filter: filter.content.clone(),
+            });
+            manager.handle_message(test_socket_address(1), reply.into(), &network).await.unwrap();
+        }
+
+        assert_eq!(storage.filters().read().await.filter_start_height().await, Some(1999));
+        assert_eq!(storage.filters().read().await.filter_tip_height().await.unwrap(), 2998);
+        let saved = fs::read_dir(dir.path().join("filters")).map_or(0, |files| files.count());
+        assert_eq!(saved, 0, "storing a batch saves no file");
     }
 
     #[tokio::test]
