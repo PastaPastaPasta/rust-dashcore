@@ -1193,6 +1193,7 @@ async fn a_locked_spend_fetched_before_its_abandoned_parent_comes_back_is_credit
             .process_block_for_wallets(&block, block.block_hash(), 970, &BTreeSet::from([a]))
             .await;
         let event = SyncEvent::BlockProcessed {
+            scan: Some(0),
             block_hash: block.block_hash(),
             height: 970,
             wallets: BTreeSet::from([a]),
@@ -1397,6 +1398,7 @@ async fn a_locked_spend_paying_another_wallet_keeps_the_abandoned_change_spent(b
             .process_block_for_wallets(&block, block.block_hash(), 970, &BTreeSet::from([a]))
             .await;
         let event = SyncEvent::BlockProcessed {
+            scan: Some(0),
             block_hash: block.block_hash(),
             height: 970,
             wallets: BTreeSet::from([a]),
@@ -1468,6 +1470,7 @@ async fn restoring_a_dismissed_transaction_passes_a_kept_locked_spend_of_its_cha
             .await;
         assert!(shows(&*h.wallets.read().await), "C is not passed again yet");
         let event = SyncEvent::BlockProcessed {
+            scan: Some(0),
             block_hash: block.block_hash(),
             height: 970,
             wallets: scope,
@@ -1604,6 +1607,7 @@ async fn a_locked_spend_is_kept_for_another_wallet_only_while_that_wallet_needs_
         .process_block_for_wallets(&block, block.block_hash(), 975, &scope)
         .await;
     let event = SyncEvent::BlockProcessed {
+        scan: Some(0),
         block_hash: block.block_hash(),
         height: 975,
         wallets: scope,
@@ -1650,6 +1654,7 @@ async fn a_locked_spend_kept_for_another_wallet_is_let_go_once_replayed() {
         .process_block_for_wallets(&block, block.block_hash(), 970, &scope)
         .await;
     let event = SyncEvent::BlockProcessed {
+        scan: Some(0),
         block_hash: block.block_hash(),
         height: 970,
         wallets: scope,

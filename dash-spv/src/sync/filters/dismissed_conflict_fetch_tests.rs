@@ -213,6 +213,7 @@ async fn beaten_spend(other: OtherInput, lock: Lock) -> Outcome {
     for event in manager.try_process_batch().await.unwrap() {
         if let SyncEvent::BlocksNeeded {
             blocks,
+            ..
         } = event
         {
             for (needed, ids) in blocks {
