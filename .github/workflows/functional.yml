@@ -87,15 +87,17 @@ jobs:
           ref: refs/heads/${{ inputs.snapshot }}
           persist-credentials: false
 
-      - name: Release rdashd and rdash-cli
+      - name: Release rdashd, rdash-cli and rdash-wallet
         env:
           SOURCE: ${{ inputs.source }}
         run: |
           [[ "$(git log -1 --format=%B)" =~ ^ci\ snapshot\ of\ [A-Za-z0-9._/-]+\ $SOURCE$ ]] || { echo "::error::the snapshot is not source's"; exit 1; }
           [ -f contrib/node/func-compat/core-tests.patch ] || { echo "::error::this head has no core-tests.patch"; exit 1; }
           rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal
-          cargo build --locked --release -p rdashd -p rdash-cli
-          mkdir bin && cp target/release/rdashd target/release/rdash-cli bin/
+          bins=(rdashd rdash-cli)
+          [ ! -f rdash-wallet/Cargo.toml ] || bins+=(rdash-wallet)
+          cargo build --locked --release "${bins[@]/#/-p}"
+          mkdir bin && cp "${bins[@]/#/target/release/}" bin/
 
       - name: Keep the binaries for the shards
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -137,7 +139,7 @@ jobs:
 
       - name: Core's tag
         run: |
-          chmod +x bin/rdashd bin/rdash-cli
+          chmod +x bin/*
           python3 - >> "$GITHUB_ENV" <<'PY'
           import sys
           sys.path.insert(0, "contrib/node/func-compat")
@@ -179,6 +181,13 @@ jobs:
           if not tests:
               print("SUITE no test for this shard")
               sys.exit(0)
+          if any("skip_if_no_previous_releases" in (core / f"test/functional/{fc.stem(t)}.py").read_text() for t in tests):
+              # Core's own script and list of releases; it checks the SHA256 of each.
+              os.environ["PREVIOUS_RELEASES_DIR"] = str(tmp / "releases")
+              subprocess.run([sys.executable, "test/get_previous_releases.py", "-b", "-t", tmp / "releases"], cwd=core, check=True)
+          tool = pathlib.Path("bin/rdash-wallet").resolve()
+          if tool.exists():
+              os.environ["DASHWALLET"] = str(tool)  # tool_wallet.py's; Core's own otherwise
           # The ratchet looks an owner up in BACKLOG.md, which no snapshot has: the local run checks that.
           program.mkdir()
           (program / "PLAN.md").write_text("")
