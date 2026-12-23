@@ -1,0 +1,31 @@
+[package]
+name = "rdash-wallet"
+description = "rdash-wallet: offline tools over a stopped rdashd's data directory (block export)"
+publish = false
+# Ports Dash Core code (MIT): contrib/linearize/linearize-data.py.
+license = "MIT"
+authors.workspace = true
+edition.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lib]
+name = "rdash_wallet"
+
+[[bin]]
+name = "rdash-wallet"
+path = "src/main.rs"
+
+[dependencies]
+dash-args = { path = "../dash-args" }
+dash-chain = { path = "../dash-chain" }
+dash-consensus = { path = "../dash-consensus" }
+dashd-chainstate = { path = "../dashd-chainstate" }
+dashd-node = { path = "../dashd-node", default-features = false }
+dashd-store = { path = "../dashd-store" }
+thiserror = "2"
+
+[dev-dependencies]
+dash-primitives = { workspace = true, features = ["std"] }
+tempfile = "3"
