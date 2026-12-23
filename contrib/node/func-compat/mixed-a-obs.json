@@ -1,0 +1,155 @@
+{
+ "mask": "non-mn",
+ "observer": true,
+ "observer_only": {
+  "p2p_instantsend.py": "setup calls createwallet on the simple nodes; rdashd has no wallet RPCs until M6"
+ },
+ "pin": "v24.0",
+ "tests": {
+  "feature_asset_locks.py": {
+   "class": "unimplemented-rpc",
+   "detail": "createwallet",
+   "status": "fail"
+  },
+  "feature_dip4_coinbasemerkleroots.py": {
+   "status": "pass"
+  },
+  "feature_evo_shares_activation.py": {
+   "status": "pass"
+  },
+  "feature_governance.py --descriptors": {
+   "status": "pass"
+  },
+  "feature_governance_cl.py --descriptors": {
+   "status": "pass"
+  },
+  "feature_governance_objects.py": {
+   "status": "pass"
+  },
+  "feature_llmq_chainlocks.py": {
+   "class": "timeout",
+   "detail": "feature_llmq_chainlocks.py:157",
+   "status": "fail"
+  },
+  "feature_llmq_chainlocks_automatic.py": {
+   "status": "pass"
+  },
+  "feature_llmq_connections.py": {
+   "status": "pass"
+  },
+  "feature_llmq_data_recovery.py": {
+   "status": "pass"
+  },
+  "feature_llmq_dkg_intake.py": {
+   "status": "pass"
+  },
+  "feature_llmq_dkgerrors.py": {
+   "status": "pass"
+  },
+  "feature_llmq_evo.py": {
+   "class": "divergence",
+   "detail": "feature_llmq_evo.py:76",
+   "status": "fail"
+  },
+  "feature_llmq_is_cl_conflicts.py": {
+   "status": "pass"
+  },
+  "feature_llmq_is_retroactive.py": {
+   "status": "pass"
+  },
+  "feature_llmq_rotation.py": {
+   "status": "pass"
+  },
+  "feature_llmq_signing.py": {
+   "class": "divergence",
+   "detail": "feature_llmq_signing.py:217",
+   "status": "fail"
+  },
+  "feature_llmq_signing.py --spork21": {
+   "class": "divergence",
+   "detail": "feature_llmq_signing.py:217",
+   "status": "fail"
+  },
+  "feature_llmq_simplepose.py": {
+   "status": "pass"
+  },
+  "feature_llmq_simplepose.py --disable-spork23": {
+   "status": "pass"
+  },
+  "feature_llmq_singlenode.py": {
+   "class": "divergence",
+   "detail": "feature_llmq_singlenode.py:125",
+   "status": "fail"
+  },
+  "feature_masternode_payout_shares.py": {
+   "status": "pass"
+  },
+  "feature_masternode_shares.py": {
+   "class": "unimplemented-rpc",
+   "detail": "createwallet",
+   "status": "fail"
+  },
+  "feature_mnehf.py": {
+   "status": "pass"
+  },
+  "feature_notifications.py": {
+   "class": "unimplemented-option",
+   "detail": "-instantsendnotify",
+   "status": "fail"
+  },
+  "feature_protx_version.py": {
+   "status": "pass"
+  },
+  "interface_zmq_dash.py --legacy-wallet": {
+   "detail": "skipped by the test",
+   "status": "skip"
+  },
+  "p2p_instantsend.py": {
+   "status": "pass"
+  },
+  "p2p_platform_ban.py": {
+   "status": "pass"
+  },
+  "p2p_quorum_data.py": {
+   "class": "unimplemented-option",
+   "detail": "-recovery",
+   "status": "fail"
+  },
+  "rpc_masternode.py": {
+   "class": "timeout",
+   "detail": "rpc_masternode.py:112",
+   "status": "fail"
+  },
+  "rpc_mnauth.py": {
+   "status": "pass"
+  },
+  "rpc_net.py --v1transport": {
+   "class": "unimplemented-rpc",
+   "detail": "createwallet",
+   "status": "fail"
+  },
+  "rpc_net.py --v2transport": {
+   "class": "unimplemented-rpc",
+   "detail": "createwallet",
+   "status": "fail"
+  },
+  "rpc_quorum.py": {
+   "status": "pass"
+  },
+  "rpc_verifychainlock.py": {
+   "class": "unimplemented-rpc",
+   "detail": "createwallet",
+   "status": "fail"
+  },
+  "rpc_verifyislock.py": {
+   "status": "pass"
+  },
+  "wallet_dash_rpcs.py --descriptors": {
+   "status": "pass"
+  },
+  "wallet_dash_rpcs.py --legacy-wallet": {
+   "detail": "skipped by the test",
+   "status": "skip"
+  }
+ }
+}
