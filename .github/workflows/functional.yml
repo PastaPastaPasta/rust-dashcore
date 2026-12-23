@@ -31,7 +31,7 @@ on:
         description: "phases.toml phase: its node mask, and whether the tests have a wallet (M6)"
         required: false
         type: string
-        default: "M5"
+        default: "M6"
       shards:
         description: "Jobs to spread the tests over (1 to 8)"
         required: false
