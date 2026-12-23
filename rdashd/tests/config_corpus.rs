@@ -1,0 +1,533 @@
+//! NODE-03: a configuration corpus on rdashd and on dashd v24. Both get the same command line and
+//! the same `dash.conf`, and must exit with the same code and the same stderr.
+//!
+//! The options are dashd's as rdashd's init registers them, hidden ones included, and must hold
+//! every option of the oracle's own `-help-debug`. Every run ends with `-bind=foo`: an accepted configuration goes through
+//! the whole of init and stops at that bind, and a refused one stops at its own error before it.
+#![cfg(unix)]
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use dash_args::{ArgsManager, Program};
+
+use common::{RDASHD, command, datadir_arg, find_dashd, finish, free_port, stderr};
+
+/// Options without a comparable run: those that print and end, detach or write to the terminal,
+/// the `-bind` the runs use themselves, `-stopafterblockimport`, whose stop races that bind, and
+/// `-natpmp`, whose thread in dashd can take minutes to stop on a host without a gateway.
+const LEFT_OUT: &[&str] = &[
+    "-?",
+    "-h",
+    "-help",
+    "-help-debug",
+    "-version",
+    "-printcrashinfo",
+    "-daemon",
+    "-daemonwait",
+    "-printtoconsole",
+    "-bind",
+    "-stopafterblockimport",
+    "-natpmp",
+];
+
+/// The options rdashd may refuse. One that it serves by now can go.
+const REFUSED: &[&str] = &[
+    "-blockreconstructionextratxn",
+    "-forcecompactdb",
+    "-maxtimeadjustment",
+    "-socketevents",
+    "-tinyblk",
+    "-txreconciliation",
+    // Mixing.
+    "-coinjoinamount",
+    "-coinjoinautostart",
+    "-coinjoindenomsgoal",
+    "-coinjoinmultisession",
+    "-coinjoinsessions",
+    // statsd.
+    "-statsbatchsize",
+    "-statsduration",
+    "-statshost",
+    "-statsperiod",
+    "-statsport",
+    "-statsprefix",
+    "-statssuffix",
+    // The wallet.
+    "-createwalletbackups",
+    "-hdseed",
+    "-signer",
+    "-usehd",
+    "-walletbackupsdir",
+    // Berkeley DB's (BL-1358).
+    "-dblogsize",
+    "-flushwallet",
+    "-privdb",
+];
+
+/// What the runs end with when the configuration is accepted.
+const ACCEPTED: &str = "Error: Cannot resolve -bind address: 'foo'\n";
+
+/// One configuration: arguments, and the files of the data directory.
+#[derive(Clone, Default)]
+struct Case {
+    name: String,
+    args: Vec<String>,
+    files: Vec<(String, Vec<u8>)>,
+}
+
+/// The exit code and the stderr, with the run's paths as `$DATADIR` and `$HOME`, then what the
+/// case's settings files hold.
+type Outcome = (Option<i32>, String);
+
+fn run(binary: &Path, case: &Case, ports: [u16; 2]) -> Outcome {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let datadir = tmp.path().join("dd");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&datadir).unwrap();
+    for (name, content) in &case.files {
+        let path = datadir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    let mut args = vec![datadir_arg(&datadir), "-dns=0".into()];
+    let sets = |option: &str| case.args.iter().any(|a| a.split('=').next() == Some(option));
+    for (option, port) in ["-port", "-rpcport"].into_iter().zip(ports) {
+        if !sets(option) {
+            args.push(format!("{option}={port}"));
+        }
+    }
+    args.extend(case.args.iter().cloned());
+    args.push("-bind=foo".into());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // Relative paths in a value are the run's own.
+    let child = command(binary, &home, &args)
+        .current_dir(&home)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = finish(child);
+    let settings: String = case
+        .files
+        .iter()
+        .filter(|(name, _)| name.ends_with(".json"))
+        .map(|(name, _)| format!("{name}: {:?}\n", std::fs::read_to_string(datadir.join(name))))
+        .collect();
+    let text = (stderr(&out) + &settings)
+        .replace(&datadir.display().to_string(), "$DATADIR")
+        .replace(&home.display().to_string(), "$HOME")
+        .replace("Dash Core", "rdashd");
+    (out.status.code(), without_cpp_exception_text(&text))
+}
+
+/// Core names the C++ type of an exception that ends init, and adds how to decode its stack, or
+/// that the build has no debug information, and an empty line. rdashd prints the message only.
+// Core: stacktraces.cpp GetPrettyExceptionStr
+fn without_cpp_exception_text(text: &str) -> String {
+    let decodes = |l: &str| {
+        l.starts_with("No debug information available for stacktrace.")
+            || l.starts_with("dashd -printcrashinfo=")
+    };
+    let kept: String = text
+        .lines()
+        .filter(|l| !decodes(l))
+        .map(|l| match l.split_once(", what=\"") {
+            Some((kind, what)) if kind.starts_with("Exception: type=") => {
+                what.strip_suffix('"').unwrap_or(what)
+            }
+            _ => l,
+        })
+        .flat_map(|l| [l, "\n"])
+        .collect();
+    match kept.strip_suffix("\n\n") {
+        Some(message) if text.lines().any(decodes) => format!("{message}\n"),
+        _ => kept,
+    }
+}
+
+/// Runs every case on both, a few at a time, and returns `(case, dashd's outcome, rdashd's)`.
+fn both(dashd: &Path, cases: &[Case]) -> Vec<(String, Outcome, Outcome)> {
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(4, usize::from).clamp(4, 12);
+    let mut results: Vec<(usize, Outcome, Outcome)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(case) = cases.get(i) else {
+                            return done;
+                        };
+                        let ports = [free_port(), free_port()];
+                        let core = run(dashd, case, ports);
+                        done.push((i, core, run(Path::new(RDASHD), case, ports)));
+                    }
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    results.sort_by_key(|r| r.0);
+    results.into_iter().map(|(i, core, ours)| (cases[i].name.clone(), core, ours)).collect()
+}
+
+/// The option a refusal of rdashd's own names: `-x is not supported by rdashd yet (owner).`
+fn refused(outcome: &Outcome) -> Option<&str> {
+    let line = outcome.1.lines().last()?.strip_prefix("Error: ")?;
+    line.split_once(" is not supported by rdashd yet (").map(|(option, _)| option)
+}
+
+fn assert_same(results: &[(String, Outcome, Outcome)]) {
+    let differ: Vec<String> = results
+        .iter()
+        .filter(|(_, core, ours)| core != ours)
+        .map(|(case, core, ours)| format!("{case}:\n  dashd  {core:?}\n  rdashd {ours:?}"))
+        .collect();
+    assert!(differ.is_empty(), "{} of {}:\n{}", differ.len(), results.len(), differ.join("\n"));
+}
+
+/// Every option of dashd, with its dash.
+fn options(dashd: &Path) -> Vec<String> {
+    let registry = ArgsManager::new();
+    Program::Dashd.setup_args(&registry);
+    let options: BTreeSet<String> =
+        registry.registered_args().into_iter().map(|arg| arg.name).collect();
+    let home = tempfile::tempdir().unwrap();
+    let help = command(dashd, home.path(), &["-help-debug"]).output().unwrap();
+    let help = String::from_utf8(help.stdout).unwrap();
+    let listed: BTreeSet<String> = help
+        .lines()
+        .filter_map(|l| l.strip_prefix("  -"))
+        .map(|l| format!("-{}", l.split(['=', ' ', '[', ',']).next().unwrap()))
+        .collect();
+    assert!(listed.len() > 240, "{} options", listed.len());
+    let missing: Vec<_> = listed.difference(&options).collect();
+    assert!(missing.is_empty(), "dashd's options that rdashd does not register: {missing:?}");
+    options.into_iter().filter(|o| !LEFT_OUT.contains(&o.as_str())).collect()
+}
+
+fn is_chain(option: &str) -> bool {
+    ["-regtest", "-testnet", "-devnet", "-chain"].contains(&option)
+}
+
+fn on_the_command_line(option: &str, form: String) -> Case {
+    let mut args = vec![form.clone()];
+    if !is_chain(option) {
+        args.insert(0, "-regtest".into());
+    }
+    Case {
+        name: form,
+        args,
+        files: Vec::new(),
+    }
+}
+
+fn in_the_file(text: &str) -> Case {
+    Case {
+        name: text.replace('\n', "|"),
+        args: vec!["-regtest".into()],
+        files: vec![("dash.conf".into(), text.into())],
+    }
+}
+
+/// `dashd`'s and `rdashd`'s outcomes are the same but for the options in [`REFUSED`].
+fn assert_same_but_for_refusals(results: Vec<(String, Outcome, Outcome)>) {
+    let (refusals, served): (Vec<_>, Vec<_>) =
+        results.into_iter().partition(|(_, _, ours)| refused(ours).is_some());
+    let mut unexpected = BTreeSet::new();
+    for (case, _, ours) in &refusals {
+        let option = refused(ours).unwrap();
+        assert!(case.contains(option.trim_start_matches('-')), "{case}: {ours:?}");
+        if !REFUSED.contains(&option) {
+            unexpected.insert(option);
+        }
+    }
+    assert!(unexpected.is_empty(), "rdashd refuses {unexpected:?}");
+    assert_same(&served);
+}
+
+/// Every option set in the file's default section on regtest. The network-only ones are ignored
+/// there with dashd's warning or refused with its error, and the others apply.
+#[test]
+fn every_option_in_the_default_section_does_what_it_does_on_dashd() {
+    let Some(dashd) = find_dashd() else {
+        return;
+    };
+    let cases: Vec<Case> = options(&dashd)
+        .iter()
+        .map(|option| in_the_file(&format!("{}=1\n", &option[1..])))
+        .collect();
+    assert_same_but_for_refusals(both(&dashd, &cases));
+}
+
+/// Every option in the forms a command line and a file take: about 2,600 configurations.
+#[test]
+#[ignore = "about 5,000 short runs; run it with --ignored"]
+fn every_option_in_every_form_does_what_it_does_on_dashd() {
+    let Some(dashd) = find_dashd() else {
+        return;
+    };
+    let mut cases = Vec::new();
+    for option in options(&dashd) {
+        let name = &option[1..];
+        for form in [
+            option.clone(),
+            format!("{option}="),
+            format!("{option}=0"),
+            format!("{option}=1"),
+            format!("{option}=-1"),
+            format!("{option}=abc"),
+            format!("-no{name}"),
+        ] {
+            // Core fails an assertion there; rdashd reports an init error.
+            if form != "-mocktime=-1" {
+                cases.push(on_the_command_line(&option, form));
+            }
+        }
+        for line in [format!("{name}=1"), format!("{name}=abc"), format!("no{name}=1")] {
+            cases.push(in_the_file(&format!("[regtest]\n{line}\n")));
+        }
+    }
+    assert_same_but_for_refusals(both(&dashd, &cases));
+}
+
+/// Malformed and unusual files: what stops the node, what it warns about, and what it ignores.
+#[test]
+fn malformed_files_do_what_they_do_on_dashd() {
+    let Some(dashd) = find_dashd() else {
+        return;
+    };
+    // The version string's length counts the product's name, which differs.
+    let long = format!("rpcuser={}\nport=0\n", "a".repeat(100_000));
+    let files: &[&[u8]] = &[
+        b"",
+        b"\n\n   \n\t\n",
+        b"# only a comment",
+        b"server=1 # a comment\r\nlisten=0\r\n",
+        b"nono\n",
+        b"nolisten\n",
+        b"server\n",
+        b"server=1\n\nlisten 0\n",
+        b"-server=1\n",
+        b"=1\n",
+        b"=\n",
+        b"server=\n",
+        b"  server  =  1  \n",
+        b"server==1\n",
+        b"rpcuser=u\nrpcpassword=some#pass\n",
+        b"rpcuser=u\nregtest.rpcpassword=some#pass\n",
+        b"rpcuser=u\n[main]\nrpcpassword=some#pass\n",
+        b"rpcpassword=p # a comment\n",
+        b"conf=other.conf\n",
+        b"[regtest]\nconf=other.conf\n",
+        b"regtest.conf=other.conf\n",
+        b"unknownoption=1\n",
+        b"[regtest]\nunknownoption=1\n",
+        b"regtest.unknownoption=1\n",
+        b"[testnot]\nserver=1\n",
+        b"[testnet]\nserver=1\n",
+        b"testnot.server=1\n",
+        b"regtest.testnet.server=1\n",
+        b"[]\nserver=1\n",
+        b"[regtest\nserver=1\n",
+        b"regtest]\nserver=1\n",
+        b"[ regtest ]\nserver=1\n",
+        b"[regtest] # a comment\nport=0\n",
+        b"[regtest]\n[main]\n[regtest]\nport=0\n",
+        b"port=0\n",
+        b"regtest.port=0\n",
+        b"main.port=0\n",
+        b"[regtest]\nport=0\nport=1234\n",
+        b"wallet=foo\n",
+        b"addnode=127.0.0.1\nconnect=127.0.0.1\n",
+        b"testnet=1\n",
+        b"testnet=1\nregtest=1\n",
+        b"[regtest]\ntestnet=1\n",
+        b"chain=foo\n",
+        b"[main]\nchain=foo\n",
+        b"datadir=missing\n",
+        b"[regtest]\ndatadir=missing\n",
+        b"includeconf=missing.conf\n",
+        b"[regtest]\nincludeconf=missing.conf\n",
+        b"[main]\nincludeconf=missing.conf\n",
+        b"includeconf=\n",
+        b"includeconf=.\n",
+        b"noincludeconf=1\nincludeconf=missing.conf\n",
+        b"includeconf=missing.conf\nnoincludeconf=1\n",
+        b"includeconf=other.conf\n",
+        b"includeconf=nested.conf\n",
+        b"includeconf=dash.conf\n",
+        b"includeconf=other.conf\nincludeconf=broken.conf\n",
+        b"\xef\xbb\xbfserver=1\n",
+        b"# caf\xe9\nserver=1 # caf\xe9\n",
+        b"server=1\0\n",
+        b"\0\n",
+        b"uacomment=a\x07b\n",
+        b"server=1\rlisten=0\n",
+        b"norpcuser=0\n",
+        b"nolisten=0\nlisten=0\n",
+        b"nodebug=1\ndebug=abc\n",
+        b"debug=abc\nnodebug=1\n",
+        b"includeconf=a.conf\nincludeconf=a.conf\n",
+        b"settings=\n",
+        b"nosettings=1\n",
+        long.as_bytes(),
+    ];
+    let mut cases = Vec::new();
+    for file in files {
+        let text = String::from_utf8_lossy(&file[..file.len().min(80)]);
+        cases.push(Case {
+            name: format!("{text:?}"),
+            args: vec!["-regtest".into()],
+            files: vec![
+                ("dash.conf".into(), file.to_vec()),
+                ("a.conf".into(), b"uacomment=a\n".to_vec()),
+                ("other.conf".into(), b"[regtest]\nport=0\n[other]\n".to_vec()),
+                ("nested.conf".into(), b"includeconf=other.conf\n".to_vec()),
+                ("broken.conf".into(), b"server=1\nnoserver\n".to_vec()),
+            ],
+        });
+    }
+    for args in [
+        &["-regtest", "-conf=dash.conf"][..],
+        &["-regtest", "-conf=missing.conf"],
+        &["-regtest", "-conf=."],
+        &["-regtest", "-noconf"],
+        &["-regtest", "-conf=", "-allowignoredconf"],
+        &["-regtest", "-noincludeconf"],
+        &["-regtest", "-includeconf=other.conf"],
+        &["-conf=regtest.conf"],
+        &["-testnet", "-conf=regtest.conf"],
+    ] {
+        cases.push(Case {
+            name: args.join(" "),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            files: vec![
+                ("dash.conf".into(), b"includeconf=missing.conf\n".to_vec()),
+                ("regtest.conf".into(), b"regtest=1\n[regtest]\nport=0\n".to_vec()),
+            ],
+        });
+    }
+    assert_same(&both(&dashd, &cases));
+}
+
+/// `settings.json`: what is read from it, what stops the node, and what is written back.
+#[test]
+fn settings_files_do_what_they_do_on_dashd() {
+    let Some(dashd) = find_dashd() else {
+        return;
+    };
+    let contents = [
+        "",
+        "{}",
+        "{ }\n",
+        "{",
+        "[]",
+        "\"port\"",
+        "{} {}",
+        r#"{"port": 0}"#,
+        r#"{"port": "0"}"#,
+        r#"{"port": "0", "port": "1"}"#,
+        r#"{"port": ["0", "1"]}"#,
+        r#"{"port": {"a": 1}}"#,
+        r#"{"server": null, "listen": false, "dns": true}"#,
+        r#"{"nolisten": true}"#,
+        r#"{"-listen": false}"#,
+        r#"{"unknown": 1, "a.b": "\u00e9"}"#,
+        r#"{"regtest": {"port": "0"}}"#,
+        r#"{"addnode": ["127.0.0.1"], "connect": "127.0.0.1"}"#,
+        r#"{"debug": "nosuch"}"#,
+        r#"{"onlynet": "nosuch"}"#,
+        r#"{"rpcuser": "u", "rpcpassword": "p#q"}"#,
+        r#"{"conf": "other.conf", "includeconf": "other.conf", "datadir": "missing"}"#,
+    ];
+    let case = |args: &[&str], conf: &str, file: &str, content: &str| Case {
+        name: format!("{args:?} {conf:?} {content:?}"),
+        args: args.iter().map(|a| a.to_string()).collect(),
+        files: vec![("dash.conf".into(), conf.into()), (file.into(), content.into())],
+    };
+    let mut cases = Vec::new();
+    for content in contents {
+        cases.push(case(&["-regtest"], "", "regtest/settings.json", content));
+    }
+    for content in ["{", r#"{"port": "0"}"#] {
+        for (args, conf) in [
+            (&["-regtest", "-nosettings"][..], ""),
+            (&["-regtest"], "nosettings=1\n"),
+            (&["-regtest"], "[regtest]\nport=1\n"),
+            (&["-regtest", "-port=1"], ""),
+            (&["-regtest", "-settings=missing/s.json"], ""),
+            (&["-regtest", "-settings="], ""),
+            (&["-regtest", "-settings=."], ""),
+        ] {
+            cases.push(case(args, conf, "regtest/settings.json", content));
+        }
+        cases.push(case(&["-regtest", "-settings=s.json"], "", "regtest/s.json", content));
+        cases.push(case(&["-regtest"], "settings=s.json\n", "regtest/s.json", content));
+        cases.push(case(&["-testnet"], "", "testnet3/settings.json", content));
+    }
+    assert_same(&both(&dashd, &cases));
+}
+
+/// A byte that is not UTF-8 outside a comment: dashd passes it on in the setting, and rdashd
+/// refuses the file, since it could only change the value (BL-1291).
+#[test]
+fn a_setting_that_is_not_utf_8_is_refused() {
+    for file in [&b"uacomment=\xff\xfe\n"[..], b"\xff\xfe=1\n", b"\xff\xfe\n"] {
+        let case = Case {
+            name: String::new(),
+            args: vec!["-regtest".into()],
+            files: vec![("dash.conf".into(), file.to_vec())],
+        };
+        let refusal = "Error: Error reading configuration file: parse error on line 1: \
+                       the line is not UTF-8\n";
+        let ours = run(Path::new(RDASHD), &case, [free_port(), free_port()]);
+        assert_eq!(ours, (Some(1), refusal.to_owned()), "{file:?}");
+    }
+}
+
+/// The files dashmate writes: a local network's node and a testnet evonode's. Both are accepted.
+#[test]
+fn dashmates_files_are_accepted_as_on_dashd() {
+    let Some(dashd) = find_dashd() else {
+        return;
+    };
+    let auth = format!("{}${}", "ab".repeat(16), "cd".repeat(32));
+    let operator_key = format!("{:064x}", 1);
+    // Both publish on one fixed port, which another run may hold.
+    let zmq = free_port().to_string();
+    let cases: Vec<Case> = [
+        ("local", include_str!("../../dashd-node/tests/fixtures/dashmate/local.conf")),
+        (
+            "testnet evonode",
+            include_str!("../../dashd-node/tests/fixtures/dashmate/testnet-evonode.conf"),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, text)| Case {
+        name: name.into(),
+        args: Vec::new(),
+        files: vec![(
+            "dash.conf".into(),
+            text.replace("@RPCAUTH@", &auth)
+                .replace("@OPERATOR_KEY@", &operator_key)
+                .replace("@TOR_CONTROL@", "control")
+                .replace("39998", &zmq)
+                .replace("49998", &zmq)
+                .into(),
+        )],
+    })
+    .collect();
+    let results = both(&dashd, &cases);
+    for (case, core, _) in &results {
+        assert!(core.1.ends_with(ACCEPTED), "{case}: {core:?}");
+    }
+    assert_same(&results);
+}
