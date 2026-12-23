@@ -1,0 +1,547 @@
+//! [`WalletService`]: the loaded wallets.
+
+mod events;
+mod paths;
+mod registry;
+mod settings;
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
+
+use dash_args::SettingsValue;
+use dash_params::ChainSetup;
+use dashd_wallet_api::{
+    BlockKey, ChainError, ChainNotifications, CreateOptions, ImportReport, Loaded, LoaderListener,
+    NoChain, Subscription, Wallet, WalletChain, WalletError, WalletImport, WalletLoader, flags,
+};
+
+use self::events::Events;
+use self::registry::{Entry, Loading, Registry};
+use crate::db::{Db, FileError, OsFs, Status, Storage, tables};
+use crate::inbox::{Apply as _, Buffered};
+use crate::keys::{HdDefaults, Keystore};
+use crate::notify::{Listeners, may_wait};
+use crate::spk::{SpkParams, rows};
+use crate::state::{Transaction, WalletState, tag};
+use crate::stored::{LoadError, Stored};
+use crate::wallet::LoadedWallet;
+use crate::{Result, later, lock};
+
+pub struct ServiceConfig {
+    pub params: Arc<ChainSetup>,
+    /// The network's data directory, as an absolute path.
+    pub datadir: PathBuf,
+    /// `-walletdir`.
+    pub wallet_dir: Option<PathBuf>,
+    /// Whether `-wallet` is set at all, in the settings file or negated too.
+    pub wallet_arg_set: bool,
+    /// `-unsafesqlitesync`.
+    pub unsafe_sync: bool,
+    /// `-walletcrosschain`.
+    pub cross_chain: bool,
+    /// `-keypool`.
+    pub keypool: u32,
+    pub hd: HdDefaults,
+}
+
+/// Core's `WalletContext`, for wallets of this program's own format.
+// Core: wallet/context.h:42
+pub struct WalletService {
+    config: ServiceConfig,
+    spk_params: Arc<SpkParams>,
+    storage: Storage,
+    chain: Arc<dyn WalletChain>,
+    events: Arc<Events>,
+    registry: Registry,
+    listeners: Listeners<dyn LoaderListener>,
+    /// Taken to change the settings file's list of wallets.
+    settings: Mutex<()>,
+}
+
+impl WalletService {
+    pub fn new(config: ServiceConfig, chain: Arc<dyn WalletChain>) -> Arc<WalletService> {
+        let storage = Storage::new(&config.params, Arc::new(OsFs), tables::ALL, config.unsafe_sync);
+        Self::with_storage(config, storage, chain)
+    }
+
+    /// A service without a node, as Core's wallet tool runs.
+    pub fn offline(config: ServiceConfig) -> Arc<WalletService> {
+        Self::new(config, Arc::new(NoChain))
+    }
+
+    pub(crate) fn with_storage(
+        config: ServiceConfig,
+        storage: Storage,
+        chain: Arc<dyn WalletChain>,
+    ) -> Arc<WalletService> {
+        Arc::new(WalletService {
+            spk_params: SpkParams::new(&config.params, config.keypool),
+            config,
+            storage,
+            events: Events::new(Arc::clone(&chain)),
+            chain,
+            registry: Registry::default(),
+            listeners: Listeners::new(),
+            settings: Mutex::new(()),
+        })
+    }
+
+    /// `VerifyWallets`: checks the wallet directory and the file of each wallet to load at startup.
+    /// The chain has been told why when it fails.
+    // Core: wallet/load.cpp:28
+    pub fn verify_startup_wallets(&self) -> Result<()> {
+        self.verify_startup().map_err(|text| self.init_error(text))
+    }
+
+    /// `LoadWallets`; the names of the wallets it loaded. It relies on
+    /// [`verify_startup_wallets`](Self::verify_startup_wallets), which has warned of a repeated name
+    /// and of a file it skips. The chain has been told why when it fails.
+    // Core: wallet/load.cpp:108
+    pub fn load_startup_wallets(&self) -> Result<Vec<String>> {
+        may_wait()?;
+        self.load_named(&self.chain.settings_list("wallet")).map_err(|text| self.init_error(text))
+    }
+
+    fn init_error(&self, text: String) -> WalletError {
+        self.chain.init_error(&text);
+        WalletError::Wallet(text)
+    }
+
+    fn verify_startup(&self) -> std::result::Result<(), String> {
+        let dir = self.base().map_err(|e| e.text)?;
+        tracing::info!("Using wallet directory {}", dir.display());
+        self.chain.init_message("Verifying wallet(s)…");
+        if !self.config.wallet_arg_set {
+            match self.storage.open(&dir, false) {
+                Ok(_) => {
+                    let list = SettingsValue::Arr(vec![SettingsValue::Str(String::new())]);
+                    self.chain.update_rw_setting("wallet", Some(list.write()), false);
+                }
+                Err(e) => tracing::info!("No unnamed wallet is loaded: {e}"),
+            }
+        }
+        self.verify_named(&self.chain.settings_list("wallet"))
+    }
+
+    pub(crate) fn verify_named(&self, names: &[String]) -> std::result::Result<(), String> {
+        let dir = self.base().map_err(|e| e.text)?;
+        let mut seen = BTreeSet::new();
+        for name in names {
+            if !seen.insert(paths::compared(paths::join(&dir, name).into_os_string())) {
+                self.chain.init_warning(&format!("Ignoring duplicate -wallet {name}."));
+                continue;
+            }
+            match self.open_existing(&dir, name, true) {
+                Ok(_) => {}
+                Err(e) if e.status == Status::NotFound => {
+                    let text = format!("Skipping -wallet path that doesn't exist. {e}");
+                    self.chain.init_warning(&text);
+                }
+                Err(e) if e.status == Status::Core => {
+                    self.chain.init_warning(&format!("Skipping -wallet {name}. {e}"));
+                }
+                Err(e) => return Err(e.text),
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn load_named(&self, names: &[String]) -> std::result::Result<Vec<String>, String> {
+        let dir = self.base().map_err(|e| e.text)?;
+        let (mut seen, mut loaded) = (BTreeSet::new(), Vec::new());
+        for name in names {
+            if !seen.insert(paths::compared(name.into())) {
+                continue;
+            }
+            let loading = self.registry.start_loading(name, false).map_err(|e| e.to_string())?;
+            let db = match self.open_existing(&dir, name, false) {
+                Ok(db) => db,
+                Err(e) if matches!(e.status, Status::NotFound | Status::Core) => continue,
+                Err(e) => return Err(e.text),
+            };
+            let (_, warnings) = self.start(name, db, loading, "")?;
+            if !warnings.is_empty() {
+                self.chain.init_warning(&warnings.join("\n"));
+            }
+            loaded.push(name.clone());
+        }
+        Ok(loaded)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loaded(&self, name: &str) -> Arc<LoadedWallet> {
+        let wallet = self.registry.list().into_iter().find(|wallet| wallet.name() == name);
+        wallet.expect("is loaded")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.registry.is_stopping()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn follows_chain(&self) -> bool {
+        self.events.is_running()
+    }
+
+    /// The blocks queued and not applied, for the slowest loaded wallet. One that is still loading
+    /// does not count.
+    pub fn backlog(&self) -> usize {
+        self.events.inboxes.backlog()
+    }
+
+    /// Runs `f` once the backlog is at or below `n`; at once if it already is.
+    pub fn on_backlog_below(&self, n: usize, f: Box<dyn FnOnce() + Send>) {
+        self.events.inboxes.on_backlog_below(n, f);
+    }
+
+    /// Refuses every new call, waits for the ones under way and closes every wallet's file, also
+    /// under a caller that still has its handle, and that of a wallet being unloaded. Err, with
+    /// nothing done, on a thread that is telling a listener something.
+    // Core: wallet/load.cpp:160 FlushWallets, :172 UnloadWallets
+    pub fn shutdown(&self) -> Result<()> {
+        may_wait()?;
+        let (loaded, leaving) = self.registry.close();
+        for entry in loaded.into_iter().rev() {
+            self.listeners.each(|listener| listener.unloading(entry.wallet.name()));
+            self.close(&entry.wallet);
+        }
+        for wallet in leaving {
+            self.close(&wallet);
+        }
+        self.registry.wait_for_leaving();
+        Ok(())
+    }
+
+    fn base(&self) -> std::result::Result<PathBuf, FileError> {
+        match &self.config.wallet_dir {
+            Some(dir) => paths::check_wallet_dir(dir),
+            None => Ok(paths::default_wallet_dir(&self.config.datadir)),
+        }
+    }
+
+    fn open_existing(
+        &self,
+        dir: &Path,
+        name: &str,
+        verify: bool,
+    ) -> std::result::Result<Db, FileError> {
+        self.storage.open(&paths::existing(dir, name)?, verify)
+    }
+
+    /// The tip, once every event of the blocks up to it was told: what is told from here on is
+    /// about later blocks.
+    fn told_tip(&self) -> std::result::Result<Option<BlockKey>, String> {
+        let tip = self.chain.tip();
+        match self.chain.sync_notifications() {
+            // A chain that has stopped has nothing left to tell.
+            Ok(()) | Err(ChainError::Stopped) => Ok(tip),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Reads and publishes a wallet, and returns the warnings too. `failed` is what the caller's
+    /// errors start with.
+    fn start(
+        &self,
+        name: &str,
+        db: Db,
+        loading: Loading<'_>,
+        failed: &str,
+    ) -> std::result::Result<(Arc<dyn Wallet>, Vec<String>), String> {
+        let entry = self.read(name, db, failed)?;
+        self.publish(entry, loading).map_err(|e| format!("{failed}{e}"))
+    }
+
+    // Core: wallet/wallet.cpp:3236 CWallet::Create
+    fn read(&self, name: &str, mut db: Db, failed: &str) -> std::result::Result<Entry, String> {
+        self.chain.init_message("Loading wallet…");
+        let known = self.told_tip().map_err(|e| format!("{failed}{e}"))?;
+        let file = db.file().to_owned();
+        let mut state = self
+            .storage
+            .migrate(&mut db)
+            .map_err(LoadError::from)
+            .and_then(|()| {
+                WalletState::load(db, name, Arc::clone(&self.chain), self.spk_params.clone())
+            })
+            .map_err(|e| match e {
+                LoadError::Registry => e.to_string(),
+                e => format!("{failed}{}", e.text(&file)),
+            })?;
+        // Core: wallet/wallet.cpp:3543
+        let mut transaction = Transaction::new(&mut state);
+        transaction
+            .state()
+            .top_up(None)
+            .and_then(|_| transaction.commit())
+            .map_err(|e| format!("{failed}{e}"))?;
+        let (open, closed) = channel();
+        let wallet = LoadedWallet::new(name, state, self.chain.clone(), open);
+        Ok(Entry {
+            attached: self.events.attach(&wallet).map_err(|e| format!("{failed}{e}"))?,
+            wallet,
+            known,
+            closed,
+        })
+    }
+
+    /// Brings the wallet to the chain's tip, tells the listeners of it and lists it. The wallets'
+    /// thread applies what comes later. Returns the warnings too.
+    // Core: wallet/wallet.cpp:496-498
+    fn publish(
+        &self,
+        mut entry: Entry,
+        loading: Loading<'_>,
+    ) -> std::result::Result<(Arc<dyn Wallet>, Vec<String>), String> {
+        loading.started(&entry.wallet);
+        if !self.config.cross_chain {
+            entry.wallet.check_genesis()?;
+        }
+        let warnings = entry.wallet.catch_up(entry.known)?;
+        self.apply_buffered(&mut entry)?;
+        let wallet: Arc<dyn Wallet> = entry.wallet.clone();
+        self.listeners.each(|listener| listener.loaded(&wallet));
+        entry.wallet.release_notices();
+        while !self.events.inboxes.go_live(entry.attached.id()) {
+            if let Err(e) = self.apply_buffered(&mut entry) {
+                self.listeners.each(|listener| listener.unloading(entry.wallet.name()));
+                return Err(e);
+            }
+        }
+        let loaded = Arc::clone(&entry.wallet);
+        self.registry.add(entry);
+        drop(loading);
+        // With the blocks applied that took their transactions out of the mempool.
+        match loaded.sync_with_chain() {
+            Ok(()) => Self::meet_mempool(&loaded),
+            Err(WalletError::Chain(ChainError::Stopped)) => {}
+            Err(e) => tracing::warn!("{} Did not read the mempool: {e}", tag(loaded.name())),
+        }
+        Ok((wallet, warnings))
+    }
+
+    /// `postInitProcess`: gives the mempool what the wallet has and it does not, and the wallet
+    /// what is in the mempool. An error has been logged, and shows at the wallet's next use.
+    // Core: wallet/wallet.cpp:3730
+    fn meet_mempool(wallet: &LoadedWallet) {
+        let _ = wallet.locked(|ops| Ok(ops.state.resubmit(false, true)));
+        let _ = wallet.locked(|ops| ops.meet_mempool());
+    }
+
+    fn apply_buffered(&self, entry: &mut Entry) -> std::result::Result<(), String> {
+        loop {
+            match self.events.inboxes.next_buffered(entry.attached.id()) {
+                Buffered::Event(event) => entry.wallet.apply(event).map_err(|e| e.to_string())?,
+                Buffered::Overflowed => {
+                    let tip = self.told_tip()?;
+                    self.events.inboxes.keep_again(entry.attached.id());
+                    entry.wallet.catch_up_again(entry.known)?;
+                    entry.known = tip;
+                }
+                Buffered::Empty => return Ok(()),
+            }
+        }
+    }
+
+    fn close(&self, wallet: &LoadedWallet) {
+        wallet.wait_for_scan();
+        self.finish(wallet);
+        wallet.close();
+    }
+
+    /// Takes in what the chain has told until now and writes how far the wallet has come.
+    fn finish(&self, wallet: &LoadedWallet) {
+        // A chain that has stopped has nothing left to tell.
+        let _ = self.chain.sync_notifications();
+        wallet.sync_inbox();
+        if let Err(e) = wallet.locked(|ops| ops.write_best_block()) {
+            // The next load goes on from an earlier block.
+            tracing::warn!("Wallet {}: its last block is not written: {e}", wallet.name());
+        }
+    }
+
+    fn update_setting(&self, name: &str, load_on_startup: Option<bool>) -> Vec<String> {
+        let _changing = lock(&self.settings);
+        settings::update(&*self.chain, name, load_on_startup).into_iter().collect()
+    }
+}
+
+/// The flags of a wallet made with `options`, unless Core or this program refuses to make it.
+// Core: wallet/wallet.cpp:389-417, wallet/rpc/wallet.cpp:614
+fn creation_flags(options: &CreateOptions, hd: &HdDefaults) -> Result<u64> {
+    let refused = |text: &str| Err(WalletError::Wallet(text.into()));
+    let has_passphrase = options.passphrase.as_ref().is_some_and(|p| !p.as_bytes().is_empty());
+    if options.external_signer && !options.disable_private_keys {
+        return refused("Private keys must be disabled when using an external signer");
+    }
+    if has_passphrase && options.disable_private_keys {
+        return refused(
+            "Passphrase provided but private keys are disabled. A passphrase is only used to \
+             encrypt private keys, so cannot be used for wallets with private keys disabled.",
+        );
+    }
+    if options.external_signer && !options.descriptors {
+        return refused("Descriptor support must be enabled when using an external signer");
+    }
+    if options.external_signer {
+        return Err(WalletError::Misc(
+            "The wallet does not have external signers yet (WL7).".into(),
+        ));
+    }
+    if has_passphrase {
+        return later("encryption", "9");
+    }
+    if !options.blank && !options.disable_private_keys {
+        hd.check_passphrase()?;
+        if !options.descriptors {
+            return later("new legacy wallets with keys", "8");
+        }
+    }
+    let chosen = [
+        (options.disable_private_keys, flags::DISABLE_PRIVATE_KEYS),
+        (options.blank, flags::BLANK_WALLET),
+        (options.avoid_reuse, flags::AVOID_REUSE),
+        (options.descriptors, flags::DESCRIPTORS),
+    ];
+    Ok(chosen.iter().filter(|(on, _)| *on).fold(0, |all, (_, flag)| all | flag))
+}
+
+/// Core's `HandleWalletError` for a file that did not open.
+// Core: wallet/rpc/util.cpp:154
+fn verification_failed(error: &FileError) -> WalletError {
+    let text = format!("Wallet file verification failed. {error}");
+    match error.status {
+        // Core reports a directory without a data file as not found.
+        Status::NotFound | Status::Core | Status::BadFormat => WalletError::NotFound(text),
+        Status::Other => WalletError::Wallet(text),
+    }
+}
+
+impl WalletLoader for WalletService {
+    fn wallet_dir(&self) -> PathBuf {
+        self.base().unwrap_or_default()
+    }
+
+    fn list_wallet_dir(&self) -> Result<Vec<String>> {
+        let dir = self.base().map_err(|e| WalletError::Wallet(e.text))?;
+        Ok(paths::list(&self.storage, &dir))
+    }
+
+    fn wallets(&self) -> Vec<Arc<dyn Wallet>> {
+        self.registry.list().into_iter().map(|wallet| wallet as Arc<dyn Wallet>).collect()
+    }
+
+    fn get(&self, name: &str) -> Option<Arc<dyn Wallet>> {
+        let wallet = self.registry.list().into_iter().find(|wallet| wallet.name() == name)?;
+        Some(wallet)
+    }
+
+    fn create(&self, name: &str, opts: CreateOptions) -> Result<Loaded> {
+        may_wait()?;
+        let hd = &self.config.hd;
+        let wallet_flags = creation_flags(&opts, hd)?;
+        let loading = self.registry.start_loading(name, true)?;
+        let not_made = |e| WalletError::Wallet(format!("Wallet file verification failed. {e}"));
+        let dir = self
+            .base()
+            .and_then(|dir| paths::check_path(&dir, name).map(|_| dir))
+            .map_err(not_made)?;
+        let keys = match wallet_flags & (flags::BLANK_WALLET | flags::DISABLE_PRIVATE_KEYS) {
+            0 => Keystore::new(hd, &self.config.params)?,
+            _ => Keystore::empty(opts.disable_private_keys, &self.config.params),
+        };
+        let locator = self.chain.tip_locator();
+        let db = self
+            .storage
+            .create(&paths::join(&dir, name), |tx| {
+                Stored::create(tx, wallet_flags, &locator)?;
+                keys.write(tx)?;
+                rows::create(tx, &keys, &self.spk_params, self.chain.now())
+            })
+            .map_err(not_made)?;
+        let (wallet, mut warnings) = self
+            .start(name, db, loading, "Wallet creation failed. ")
+            .map_err(WalletError::Wallet)?;
+        warnings.extend(self.update_setting(name, opts.load_on_startup));
+        Ok(Loaded {
+            wallet,
+            warnings,
+        })
+    }
+
+    fn load(&self, name: &str, load_on_startup: Option<bool>) -> Result<Loaded> {
+        may_wait()?;
+        let loading = self.registry.start_loading(name, false)?;
+        let db = self
+            .base()
+            .and_then(|dir| self.open_existing(&dir, name, true))
+            .map_err(|e| verification_failed(&e))?;
+        let (wallet, mut warnings) = self
+            .start(name, db, loading, "Wallet loading failed. ")
+            .map_err(WalletError::Wallet)?;
+        warnings.extend(self.update_setting(name, load_on_startup));
+        Ok(Loaded {
+            wallet,
+            warnings,
+        })
+    }
+
+    fn unload(
+        &self,
+        wallet: Arc<dyn Wallet>,
+        load_on_startup: Option<bool>,
+    ) -> Result<Vec<String>> {
+        may_wait()?;
+        // Core: wallet/rpc/wallet.cpp:777
+        let Some((entry, _leaving)) = self.registry.remove(&wallet) else {
+            return Err(WalletError::Misc("Requested wallet already unloaded".into()));
+        };
+        let warnings = self.update_setting(wallet.name(), load_on_startup);
+        self.listeners.each(|listener| listener.unloading(wallet.name()));
+        drop(wallet);
+        let Entry {
+            wallet,
+            attached,
+            known: _,
+            closed,
+        } = entry;
+        self.finish(&wallet);
+        drop(attached);
+        drop(wallet);
+        // Nothing is ever sent: it returns when the wallet drops its end.
+        let _ = closed.recv();
+        Ok(warnings)
+    }
+
+    fn restore(
+        &self,
+        _backup: &Path,
+        _name: &str,
+        _load_on_startup: Option<bool>,
+    ) -> Result<Loaded> {
+        may_wait()?;
+        later("a restore", "10")
+    }
+
+    fn import(&self, _name: &str, _plan: WalletImport) -> Result<ImportReport> {
+        may_wait()?;
+        later("the import of a plan", "10")
+    }
+
+    fn subscribe(&self, listener: Arc<dyn LoaderListener>) -> Subscription {
+        self.listeners.add(listener)
+    }
+
+    fn notifications_for(&self, name: &str) -> Option<Arc<dyn ChainNotifications>> {
+        Some(self.events.inboxes.sink(Some(self.registry.inbox(name)?)))
+    }
+
+    fn drain(&self) -> Result<()> {
+        may_wait()?;
+        self.events.inboxes.drain();
+        Ok(())
+    }
+}
