@@ -1,0 +1,586 @@
+{
+  "cases": [
+    {
+      "case": "reg_version_zero",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProRegTx::IsTriviallyValid#1:bad-protx-version"
+    },
+    {
+      "case": "reg_evo_legacy_version",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProRegTx::IsTriviallyValid#2:bad-protx-evo-version"
+    },
+    {
+      "case": "reg_type",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProRegTx::IsTriviallyValid#3:bad-protx-type"
+    },
+    {
+      "case": "reg_mode",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProRegTx::IsTriviallyValid#4:bad-protx-mode"
+    },
+    {
+      "case": "reg_early_period_unshared",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProRegTx::IsTriviallyValid#8:bad-protx-shares-empty-fields"
+    },
+    {
+      "case": "reg_early_penalty_unshared",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProRegTx::IsTriviallyValid#8:bad-protx-shares-empty-fields"
+    },
+    {
+      "case": "reg_owner_null",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProRegTx::IsTriviallyValid#9:bad-protx-key-null"
+    },
+    {
+      "case": "reg_operator_null",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProRegTx::IsTriviallyValid#10:bad-protx-key-null"
+    },
+    {
+      "case": "reg_voting_null",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProRegTx::IsTriviallyValid#10:bad-protx-key-null"
+    },
+    {
+      "case": "reg_payouts_none",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:IsPayoutListTriviallyValid#1:bad-protx-payouts-count"
+    },
+    {
+      "case": "reg_payouts_nine",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:IsPayoutListTriviallyValid#1:bad-protx-payouts-count"
+    },
+    {
+      "case": "reg_payout_below_min",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:IsPayoutListTriviallyValid#2:bad-protx-payout-reward"
+    },
+    {
+      "case": "reg_payout_above_max",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:IsPayoutListTriviallyValid#2:bad-protx-payout-reward"
+    },
+    {
+      "case": "reg_payee_script",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:IsPayoutListTriviallyValid#3:bad-protx-payee"
+    },
+    {
+      "case": "reg_payee_twice",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:IsPayoutListTriviallyValid#4:bad-protx-payee-dup"
+    },
+    {
+      "case": "reg_payout_sum",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:IsPayoutListTriviallyValid#7:bad-protx-payout-reward-sum"
+    },
+    {
+      "case": "reg_netinfo_no_core",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:IsNetInfoTriviallyValid#1:bad-protx-netinfo-empty"
+    },
+    {
+      "case": "reg_netinfo_platform_on_regular",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:IsNetInfoTriviallyValid#2:bad-protx-netinfo-bad"
+    },
+    {
+      "case": "reg_netinfo_evo_no_https",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:IsNetInfoTriviallyValid#3:bad-protx-netinfo-empty"
+    },
+    {
+      "case": "reg_netinfo_evo_no_p2p",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:IsNetInfoTriviallyValid#3:bad-protx-netinfo-empty"
+    },
+    {
+      "case": "reg_netinfo_port_zero",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CheckNetInfo#2:bad-protx-netinfo-port"
+    },
+    {
+      "case": "reg_netinfo_v2_mainnet_port",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CheckNetInfo#2:bad-protx-netinfo-port"
+    },
+    {
+      "case": "reg_netinfo_v2_ipv6",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CheckNetInfo#3:bad-protx-netinfo-addr-type"
+    },
+    {
+      "case": "reg_netinfo_invalid_entry",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CheckNetInfo#5:bad-protx-netinfo-bad"
+    },
+    {
+      "case": "reg_netinfo_empty_purpose",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CheckNetInfo#5:bad-protx-netinfo-bad"
+    },
+    {
+      "case": "reg_netinfo_entry_twice",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CheckNetInfo#7:bad-protx-dup-netinfo-entry"
+    },
+    {
+      "case": "reg_netinfo_address_twice",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CheckNetInfo#7:bad-protx-dup-netinfo-entry"
+    },
+    {
+      "case": "reg_netinfo_five_entries",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CheckNetInfo#8:bad-protx-netinfo-maxlimit"
+    },
+    {
+      "case": "reg_ipv6_core_primary",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CheckIPv4Primaries#1:bad-protx-netinfo-addr-type"
+    },
+    {
+      "case": "reg_domain_platform_primary",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CheckIPv4Primaries#2:bad-protx-netinfo-addr-type"
+    },
+    {
+      "case": "reg_platform_primary_elsewhere",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CheckIPv4Primaries#3:bad-protx-netinfo-addr"
+    },
+    {
+      "case": "reg_platform_nodeid_null",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CheckProviderNetworkFields#3:bad-protx-platform-nodeid"
+    },
+    {
+      "case": "reg_v2_platform_p2p_mainnet_port",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CheckProviderNetworkFields#8:bad-protx-platform-p2p-port"
+    },
+    {
+      "case": "reg_v2_platform_http_mainnet_port",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CheckProviderNetworkFields#9:bad-protx-platform-http-port"
+    },
+    {
+      "case": "reg_v2_platform_ports_equal",
+      "builder": "reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CheckProviderNetworkFields#10:bad-protx-platform-dup-ports"
+    },
+    {
+      "case": "shared_count_one",
+      "builder": "shared_reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:AreShareAmountsValid#1:bad-protx-shares-count"
+    },
+    {
+      "case": "shared_count_nine",
+      "builder": "shared_reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:AreShareAmountsValid#1:bad-protx-shares-count"
+    },
+    {
+      "case": "shared_amount_below_min",
+      "builder": "shared_reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:AreShareAmountsValid#2:bad-protx-shares-amount"
+    },
+    {
+      "case": "shared_amount_above_collateral",
+      "builder": "shared_reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:AreShareAmountsValid#2:bad-protx-shares-amount"
+    },
+    {
+      "case": "shared_amount_sum",
+      "builder": "shared_reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:AreShareAmountsValid#3:bad-protx-shares-amount-sum"
+    },
+    {
+      "case": "shared_early_period",
+      "builder": "shared_reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:IsShareListTriviallyValid#1:bad-protx-shares-early-period"
+    },
+    {
+      "case": "shared_owner_null",
+      "builder": "shared_reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:IsShareListTriviallyValid#2:bad-protx-shares-key-null"
+    },
+    {
+      "case": "shared_owner_twice",
+      "builder": "shared_reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:IsShareListTriviallyValid#3:bad-protx-shares-dup-key"
+    },
+    {
+      "case": "shared_refund_twice",
+      "builder": "shared_reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:IsShareListTriviallyValid#4:bad-protx-shares-dup-refund"
+    },
+    {
+      "case": "shared_refund_script",
+      "builder": "shared_reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:IsShareListTriviallyValid#5:bad-protx-shares-payee"
+    },
+    {
+      "case": "shared_reward_script",
+      "builder": "shared_reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:IsShareListTriviallyValid#5:bad-protx-shares-payee"
+    },
+    {
+      "case": "shared_refund_to_voting",
+      "builder": "shared_reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:IsShareListTriviallyValid#7:bad-protx-shares-payee-reuse"
+    },
+    {
+      "case": "shared_refund_to_owner",
+      "builder": "shared_reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:IsShareListTriviallyValid#8:bad-protx-shares-payee-reuse"
+    },
+    {
+      "case": "shared_penalty_negative",
+      "builder": "shared_reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:IsEarlyPenaltyValid#1:bad-protx-shares-penalty"
+    },
+    {
+      "case": "shared_penalty_of_min_share",
+      "builder": "shared_reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:IsEarlyPenaltyValid#1:bad-protx-shares-penalty"
+    },
+    {
+      "case": "shared_penalty_without_period",
+      "builder": "shared_reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:IsEarlyPenaltyValid#2:bad-protx-shares-penalty"
+    },
+    {
+      "case": "shared_external_collateral",
+      "builder": "shared_reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProRegTx::IsTriviallyValid#5:bad-protx-shares-external"
+    },
+    {
+      "case": "shared_template_unclaimed",
+      "builder": "shared_reg",
+      "cut": "S3",
+      "occurrence": "specialtxman.cpp:CheckSharedCollateralTemplateOutputs#2:bad-shared-collateral-create"
+    },
+    {
+      "case": "shared_owner_key",
+      "builder": "shared_reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProRegTx::IsTriviallyValid#6:bad-protx-shares-owner-key"
+    },
+    {
+      "case": "shared_payouts",
+      "builder": "shared_reg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProRegTx::IsTriviallyValid#7:bad-protx-shares-payouts"
+    },
+    {
+      "case": "shared_collateral_script",
+      "builder": "shared_reg",
+      "cut": "S3",
+      "occurrence": "specialtxman.cpp:CheckProRegTx#9:bad-protx-shares-collateral-script"
+    },
+    {
+      "case": "shared_join_sig",
+      "builder": "shared_reg",
+      "cut": "S3",
+      "occurrence": "specialtxman.cpp:CheckProRegTx#21:bad-protx-shares-sig"
+    },
+    {
+      "case": "upserv_version_zero",
+      "builder": "upserv",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProUpServTx::IsTriviallyValid#1:bad-protx-version"
+    },
+    {
+      "case": "upserv_type",
+      "builder": "upserv",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProUpServTx::IsTriviallyValid#3:bad-protx-type"
+    },
+    {
+      "case": "upserv_netinfo_empty",
+      "builder": "upserv",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProUpServTx::IsTriviallyValid#5:bad-protx-netinfo-empty"
+    },
+    {
+      "case": "upreg_version_zero",
+      "builder": "upreg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProUpRegTx::IsTriviallyValid#1:bad-protx-version"
+    },
+    {
+      "case": "upreg_mode",
+      "builder": "upreg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProUpRegTx::IsTriviallyValid#2:bad-protx-mode"
+    },
+    {
+      "case": "upreg_operator_null",
+      "builder": "upreg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProUpRegTx::IsTriviallyValid#3:bad-protx-key-null"
+    },
+    {
+      "case": "upreg_voting_null",
+      "builder": "upreg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProUpRegTx::IsTriviallyValid#3:bad-protx-key-null"
+    },
+    {
+      "case": "uprev_version_zero",
+      "builder": "uprev",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProUpRevTx::IsTriviallyValid#1:bad-protx-version"
+    },
+    {
+      "case": "uprev_reason",
+      "builder": "uprev",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProUpRevTx::IsTriviallyValid#2:bad-protx-reason"
+    },
+    {
+      "case": "dis_version_zero",
+      "builder": "dis",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProDisTx::IsTriviallyValid#1:bad-prodis-version"
+    },
+    {
+      "case": "dis_version_two",
+      "builder": "dis",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProDisTx::IsTriviallyValid#1:bad-prodis-version"
+    },
+    {
+      "case": "dis_sigs_none",
+      "builder": "dis",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProDisTx::IsTriviallyValid#2:bad-prodis-sig-count"
+    },
+    {
+      "case": "dis_sigs_nine",
+      "builder": "dis",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProDisTx::IsTriviallyValid#2:bad-prodis-sig-count"
+    },
+    {
+      "case": "dis_hash",
+      "builder": "dis",
+      "cut": "S3",
+      "occurrence": "specialtxman.cpp:CheckProDisTx#2:bad-prodis-hash"
+    },
+    {
+      "case": "dis_not_shared",
+      "builder": "dis",
+      "cut": "S3",
+      "occurrence": "specialtxman.cpp:CheckProDisTxForList#2:bad-prodis-not-shared"
+    },
+    {
+      "case": "upshare_version_zero",
+      "builder": "upshare",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProUpShareTx::IsTriviallyValid#1:bad-proupshare-version"
+    },
+    {
+      "case": "upshare_sig_size",
+      "builder": "upshare",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProUpShareTx::IsTriviallyValid#2:bad-proupshare-sig-size"
+    },
+    {
+      "case": "upshare_payee_script",
+      "builder": "upshare",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProUpShareTx::IsTriviallyValid#3:bad-proupshare-payee"
+    },
+    {
+      "case": "upshare_hash",
+      "builder": "upshare",
+      "cut": "S3",
+      "occurrence": "specialtxman.cpp:CheckProUpShareTx#2:bad-proupshare-hash"
+    },
+    {
+      "case": "upshare_not_shared",
+      "builder": "upshare",
+      "cut": "S3",
+      "occurrence": "specialtxman.cpp:CheckProUpShareTx#3:bad-proupshare-not-shared"
+    },
+    {
+      "case": "upsharedreg_version_zero",
+      "builder": "upsharedreg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProUpSharedRegTx::IsTriviallyValid#1:bad-proupsharedreg-version"
+    },
+    {
+      "case": "upsharedreg_operator_null",
+      "builder": "upsharedreg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProUpSharedRegTx::IsTriviallyValid#2:bad-protx-key-null"
+    },
+    {
+      "case": "upsharedreg_voting_null",
+      "builder": "upsharedreg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProUpSharedRegTx::IsTriviallyValid#2:bad-protx-key-null"
+    },
+    {
+      "case": "upsharedreg_sigs_none",
+      "builder": "upsharedreg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProUpSharedRegTx::IsTriviallyValid#4:bad-proupsharedreg-sig-count"
+    },
+    {
+      "case": "upsharedreg_sigs_nine",
+      "builder": "upsharedreg",
+      "cut": "S3",
+      "occurrence": "providertx.cpp:CProUpSharedRegTx::IsTriviallyValid#4:bad-proupsharedreg-sig-count"
+    },
+    {
+      "case": "upsharedreg_hash",
+      "builder": "upsharedreg",
+      "cut": "S3",
+      "occurrence": "specialtxman.cpp:CheckProUpSharedRegTx#2:bad-proupsharedreg-hash"
+    },
+    {
+      "case": "upsharedreg_not_shared",
+      "builder": "upsharedreg",
+      "cut": "S3",
+      "occurrence": "specialtxman.cpp:CheckProUpSharedRegTx#3:bad-proupsharedreg-not-shared"
+    },
+    {
+      "case": "lock_payload_truncated",
+      "builder": "lock",
+      "cut": "S3",
+      "occurrence": "assetlocktx.cpp:CheckAssetLockTx#6:bad-assetlocktx-payload"
+    },
+    {
+      "case": "lock_change_to_template",
+      "builder": "lock",
+      "cut": "S3",
+      "occurrence": "specialtxman.cpp:CheckSharedCollateralTemplateOutputs#1:bad-shared-collateral-create"
+    },
+    {
+      "case": "lock_credit_zero",
+      "builder": "lock",
+      "cut": "S3",
+      "occurrence": "assetlocktx.cpp:CheckAssetLockTx#10:bad-assetlocktx-credit-outofrange"
+    },
+    {
+      "case": "lock_credit_negative",
+      "builder": "lock",
+      "cut": "S3",
+      "occurrence": "assetlocktx.cpp:CheckAssetLockTx#10:bad-assetlocktx-credit-outofrange"
+    },
+    {
+      "case": "lock_credit_above_max_money",
+      "builder": "lock",
+      "cut": "S3",
+      "occurrence": "assetlocktx.cpp:CheckAssetLockTx#10:bad-assetlocktx-credit-outofrange"
+    },
+    {
+      "case": "lock_credit_sum_above_max_money",
+      "builder": "lock",
+      "cut": "S3",
+      "occurrence": "assetlocktx.cpp:CheckAssetLockTx#10:bad-assetlocktx-credit-outofrange"
+    },
+    {
+      "case": "unlock_payload_truncated",
+      "builder": "unlock",
+      "cut": "S3",
+      "occurrence": "assetlocktx.cpp:CheckAssetUnlockTxImpl#4:bad-assetunlocktx-payload"
+    },
+    {
+      "case": "unlock_version_zero",
+      "builder": "unlock",
+      "cut": "S3",
+      "occurrence": "assetlocktx.cpp:CheckAssetUnlockTxImpl#5:bad-assetunlocktx-version"
+    },
+    {
+      "case": "unlock_version_three",
+      "builder": "unlock",
+      "cut": "S3",
+      "occurrence": "assetlocktx.cpp:CheckAssetUnlockTxImpl#5:bad-assetunlocktx-version"
+    },
+    {
+      "case": "dis_too_early",
+      "builder": "dis",
+      "cut": "S5",
+      "occurrence": "specialtxman.cpp:CheckProDisTx#1:bad-prodis-too-early"
+    },
+    {
+      "case": "upshare_too_early",
+      "builder": "upshare",
+      "cut": "S5",
+      "occurrence": "specialtxman.cpp:CheckProUpShareTx#1:bad-proupshare-too-early"
+    },
+    {
+      "case": "upsharedreg_too_early",
+      "builder": "upsharedreg",
+      "cut": "S5",
+      "occurrence": "specialtxman.cpp:CheckProUpSharedRegTx#1:bad-proupsharedreg-too-early"
+    },
+    {
+      "case": "unlock_version_two_before_v24",
+      "builder": "unlock",
+      "cut": "S5",
+      "occurrence": "assetlocktx.cpp:CheckAssetUnlockTxImpl#6:bad-assetunlocktx-version-2"
+    }
+  ]
+}
