@@ -1,10 +1,17 @@
-# windows: rdashd, rdash-cli and rdash-wallet beside Dash Core's own release on Windows, on the personal fork.
+# windows: rdashd, rdash-cli and rdash-wallet beside Dash Core's own release on Windows, or a lane's own
+# test selection there, on the personal fork.
 #
 # CI-S0's request worker dispatches this file from the default branch for a checked snapshot of a
 # lane's head, as it does suites.yml. It never gates a merge.
 #
 # The binaries are cross-built on Linux with the snapshot's check-windows.sh, as node-gate.yml does, and
 # run on Windows by the snapshot's system-smoke.py, which checks Core's zip against the release's hash.
+#
+# With `runs`, argument lists for `cargo test` separated by `;`, the job builds those tests on Linux
+# instead, with the variables check-windows.sh sets, and runs each test binary on Windows as cargo would:
+# in its crate's directory, which is also at the path the build had, so fixtures are found by
+# CARGO_MANIFEST_DIR. Doc tests don't run, and there is no cargo, no dashd and no regtest data there.
+# A list that passes no test fails.
 name: windows
 run-name: windows ${{ inputs.snapshot }}
 
@@ -19,6 +26,11 @@ on:
         description: "Full SHA the snapshot was made from (checked against its message)"
         required: true
         type: string
+      runs:
+        description: "Argument lists for cargo test, separated by ;. Empty: the smoke test"
+        required: false
+        type: string
+        default: ""
 
 permissions: {}
 
@@ -55,9 +67,57 @@ jobs:
           sudo apt-get install -y -q g++-mingw-w64-x86-64-posix
 
       - name: check-windows.sh --build
+        if: inputs.runs == ''
         run: contrib/node/check-windows.sh --build
 
+      - name: Build the tests
+        if: inputs.runs != ''
+        shell: python3 {0}
+        env:
+          RUNS: ${{ inputs.runs }}
+        run: |
+          import json, os, re, shutil, subprocess
+          top = os.getcwd()
+          lines = [l for l in open("contrib/node/check-windows.sh") if l.startswith("export ")]
+          if not lines:
+              raise SystemExit("::error::check-windows.sh exports no variables")
+          env = subprocess.run(["bash", "-euc", "".join(lines) + "env -0"], check=True, stdout=subprocess.PIPE, text=True).stdout
+          env = dict(v.split("=", 1) for v in env.split("\0") if v)
+          parts = []
+          for i, run in enumerate(os.environ["RUNS"].split(";"), 1):
+              args = run.split()
+              if not args or not re.fullmatch(r"[\x20-\x7e]+", run):
+                  raise SystemExit(f"::error::argument list {i} is empty or not printable ASCII")
+              cut = args.index("--") if "--" in args else len(args)
+              print(f"::group::{i}: {run}", flush=True)
+              out = subprocess.run(["cargo", "test", "--locked", "--no-run", "--target", "x86_64-pc-windows-gnu",
+                                    "--message-format", "json-render-diagnostics", *args[:cut]], env=env, stdout=subprocess.PIPE, text=True)
+              print("::endgroup::", flush=True)
+              if out.returncode:
+                  raise SystemExit(f"::error::the tests of list {i} do not build")
+              tests = []
+              for m in map(json.loads, out.stdout.splitlines()):
+                  if m["reason"] == "compiler-artifact" and m["profile"]["test"] and m["executable"]:
+                      name = f"{i}/{os.path.basename(m['executable'])}"
+                      os.makedirs(f"tests/{i}", exist_ok=True)
+                      shutil.copy(m["executable"], f"tests/{name}")
+                      tests.append({"exe": name, "crate": os.path.relpath(os.path.dirname(m["manifest_path"]), top)})
+              if not tests:
+                  raise SystemExit(f"::error::list {i} has no test binary")
+              parts.append({"args": " ".join(args), "pass": args[cut + 1:], "tests": tests})
+          json.dump({"top": top, "parts": parts}, open("tests/plan.json", "w"))
+
+      - name: Tests for the Windows job
+        if: inputs.runs != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tests
+          path: tests/
+          retention-days: 1
+          if-no-files-found: error
+
       - name: Binaries for the Windows job
+        if: inputs.runs == ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binaries
@@ -71,6 +131,7 @@ jobs:
   smoke:
     name: Smoke
     needs: build
+    if: inputs.runs == ''
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
@@ -111,3 +172,65 @@ jobs:
           echo "SUITE rc=$rc ok_lines=$n wall_s=$((SECONDS - t0)) on $(cmd //c ver | tr -d '\r\n')"
           [ "$rc" -eq 0 ] || exit "$rc"
           [ "$n" -gt 0 ] || { echo "::error::no check ran"; exit 1; }
+
+  test:
+    name: Test
+    needs: build
+    if: inputs.runs != ''
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: No CRLF
+        run: git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: refs/heads/${{ inputs.snapshot }}
+          persist-credentials: false
+
+      - name: Tests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tests
+          path: ${{ runner.temp }}/tests
+
+      - name: test
+        shell: python -u {0}
+        run: |
+          import json, os, re, subprocess, sys, time
+          sys.stdout.reconfigure(encoding="utf-8", errors="replace", newline="\n")
+          tests = os.path.join(os.environ["RUNNER_TEMP"], "tests")
+          plan = json.load(open(os.path.join(tests, "plan.json")))
+          # Windows takes a path without a drive from the root of the current one.
+          here = os.getcwd()
+          top = os.path.splitdrive(here)[0] + plan["top"].replace("/", "\\")
+          os.makedirs(os.path.dirname(top), exist_ok=True)
+          subprocess.run(["cmd", "/c", "mklink", "/J", top, here], check=True)
+          bad = 0
+          for part in plan["parts"]:
+              t0, rcs, n, failed = time.time(), [], [0, 0, 0], []
+              for t in part["tests"]:
+                  print(f"     Running {t['exe']} ({t['crate']})")
+                  env = {**os.environ, "CARGO_MANIFEST_DIR": f"{plan['top']}/{t['crate']}"}
+                  p = subprocess.Popen([os.path.join(tests, *t["exe"].split("/")), *part["pass"]], cwd=os.path.join(top, t["crate"]), env=env,
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+                  for line in p.stdout:
+                      line = line.rstrip("\r\n")
+                      print(line)
+                      if m := re.match(r"test result: .*? (\d+) passed; (\d+) failed; (\d+) ignored", line):
+                          n = [a + int(b) for a, b in zip(n, m.groups())]
+                      elif re.match(r"test .* FAILED$", line):
+                          failed.append(line)
+                  if p.wait():
+                      print(f"error: {t['exe']} ended with {p.returncode:#x}")
+                      rcs.append(p.returncode)
+              print(f"SUITE rc={len(rcs)} passed={n[0]} failed={n[1]} ignored={n[2]} binaries={len(part['tests'])} wall_s={time.time() - t0:.0f} on Windows, args: {part['args']}")
+              for line in sorted(set(failed)):
+                  print("SUITE " + line)
+              if not n[0]:
+                  print("::error::no test ran")
+              bad += bool(rcs) or not n[0]
+          sys.exit(bool(bad))
