@@ -1,0 +1,86 @@
+# Configuring rdashd
+
+Settings go in `dash.conf` or on the command line, as for `dashd`: `rdashd -help` lists them. An option
+rdashd doesn't support stops the start with an error that names it.
+
+```ini
+# testnet=1
+dbcache=4096
+
+[test]
+rpcport=21998
+```
+
+`port`, `rpcport`, `bind` and `rpcbind` belong to one network: before any section they apply to
+mainnet only.
+
+## RPC access
+
+A user who can read the `.cookie` file in the network's data directory needs no password: `rdash-cli`
+finds it with the same `-datadir`. For another program, add a line made by Dash Core's
+`share/rpcauth/rpcauth.py`:
+
+```ini
+rpcauth=<user>:<salt>$<hash>
+rpcwhitelist=<user>:getblockcount,getblock
+```
+
+RPC listens on the local machine only, unless you set both `rpcbind` and `rpcallowip`. It isn't
+encrypted, so don't expose it to a network you don't trust.
+
+## Disk use
+
+A full mainnet node keeps every block, and `txindex` is on by default. To keep recent blocks only:
+
+```ini
+prune=2000
+```
+
+The value is in MiB. This also turns off `txindex` and governance. A pruned node can't be a masternode.
+
+`blocksdir=<directory>` keeps the block files, most of the space, on another disk. Create the directory
+for the user `rdashd` first, outside `/home`. To move the blocks of a node that has some, stop it and
+move its `blocks` directory there (for testnet, to `testnet3/blocks` in the new directory). Give each
+node a directory of its own: like Dash Core, rdashd writes over block files that another node left.
+
+## Wallets
+
+rdashd starts without wallets, except on regtest, and the wallet RPCs answer `Method not found`. This turns
+them on:
+
+```ini
+disablewallet=0
+```
+
+`rdash-cli createwallet <name>` then makes a descriptor wallet, `backupwallet <file>` saves a copy and
+`restorewallet <name> <file>` opens one. With more than one wallet loaded, name it:
+`rdash-cli -rpcwallet=<name> getnewaddress`.
+
+A new wallet isn't encrypted: whoever can read `wallet.dat` or a backup of it can spend the coins. These
+encrypt it, and later unlock it for 60 seconds. Both read the passphrase from the terminal, which keeps it
+out of the shell's history. The first shows it as you type; press Enter and then Ctrl-D after it:
+
+```sh
+rdash-cli -rpcwallet=<name> -stdin encryptwallet
+rdash-cli -rpcwallet=<name> -stdinwalletpassphrase walletpassphrase 60
+```
+
+A legacy wallet needs three options:
+`rdash-cli -named createwallet wallet_name=<name> descriptors=false load_on_startup=true`.
+
+The wallets are new and still miss CoinJoin. rdashd can't open a Dash Core `wallet.dat`; `rdash-wallet`
+[imports it](migrate.md#wallets).
+
+Keep funds that matter in Dash Core for now. A node with `masternodeblsprivkey` can't have wallets, as in
+Dash Core.
+
+## Logs
+
+`debug.log` is in the network's data directory. `debug=<category>` adds detail; `rdash-cli logging`
+changes it while the node runs. After rotating the file, `sudo systemctl reload rdashd` (or SIGHUP)
+makes rdashd open a new one.
+
+## Beside dashd
+
+Both use the same ports by default. [The rdashd README](../README.md#running-beside-dashd-or-dash-qt)
+says which settings to change.
