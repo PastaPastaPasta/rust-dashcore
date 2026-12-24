@@ -1,0 +1,270 @@
+//! Core's `RegisterPrettySignalHandlers`: a signal whose default action is a core dump is reported
+//! on stderr and in the debug log, then the process aborts.
+//!
+//! The handler stores the stack's addresses and wakes the signals thread, which reports. Without an
+//! answer in time it writes the first line itself, and an alarm aborts the process if that hangs.
+// Core: v24.0.7 src/stacktraces.cpp:771-872
+
+use std::ffi::{CStr, c_int, c_void};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicUsize, Ordering};
+
+use dash_args::crashinfo::{CrashInfo, crash_info_str};
+use dashd_node::logging::Logger;
+
+const SIGNALS: &[c_int] = &[
+    libc::SIGABRT,
+    libc::SIGBUS,
+    libc::SIGFPE,
+    libc::SIGILL,
+    libc::SIGQUIT,
+    libc::SIGSEGV,
+    libc::SIGSYS,
+    libc::SIGTRAP,
+    libc::SIGXCPU,
+    libc::SIGXFSZ,
+    #[cfg(target_vendor = "apple")]
+    libc::SIGEMT,
+];
+
+/// Core: `GetStackFrames(0, 16)`.
+const MAX_FRAMES: usize = 16;
+/// How long the handler waits for the report, in steps of 10 ms.
+const WAIT_STEPS: usize = 500;
+/// The seconds after which a handler that still runs is ended.
+const ALARM: libc::c_uint = 10;
+
+/// Each signal's first line, by [`SIGNALS`]' order.
+static LINES: OnceLock<Vec<String>> = OnceLock::new();
+/// The thread whose signal is reported, by its `pthread_self`; 0 for none.
+static CRASHED: AtomicUsize = AtomicUsize::new(0);
+/// The signal it got.
+static SIGNAL: AtomicI32 = AtomicI32::new(0);
+/// The signals [`CRASHED`]'s thread got while it handled that one.
+static NESTED: AtomicUsize = AtomicUsize::new(0);
+/// The thread that calls [`report`], likewise.
+static REPORTER: AtomicUsize = AtomicUsize::new(0);
+/// The signal to report, 0 for none.
+static PENDING: AtomicI32 = AtomicI32::new(0);
+/// The first line on stderr has its writer: the signals thread, or a handler that waited in vain.
+static HEADED: AtomicBool = AtomicBool::new(false);
+static REPORTED: AtomicBool = AtomicBool::new(false);
+static FRAMES: [AtomicPtr<c_void>; MAX_FRAMES] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; MAX_FRAMES];
+static FRAME_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(any(target_env = "gnu", target_vendor = "apple"))]
+fn stack(frames: &mut [*mut c_void; MAX_FRAMES]) -> usize {
+    // SAFETY: `frames` has room for `MAX_FRAMES` addresses. `install` made the first call, which
+    // loads the unwinder; later ones do not allocate.
+    let n = unsafe { libc::backtrace(frames.as_mut_ptr(), MAX_FRAMES as c_int) };
+    usize::try_from(n).unwrap_or(0)
+}
+
+#[cfg(not(any(target_env = "gnu", target_vendor = "apple")))]
+fn stack(_: &mut [*mut c_void; MAX_FRAMES]) -> usize {
+    0
+}
+
+fn this_thread() -> usize {
+    // SAFETY: `pthread_self` is async-signal-safe and cannot fail.
+    unsafe { libc::pthread_self() as usize }
+}
+
+fn pause() {
+    let ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 10_000_000,
+    };
+    // SAFETY: `nanosleep` only reads `ts`; it is a bare system call in every libc here.
+    unsafe {
+        libc::nanosleep(&ts, std::ptr::null_mut());
+    }
+}
+
+fn index(sig: c_int) -> Option<usize> {
+    SIGNALS.iter().position(|&s| s == sig)
+}
+
+/// Writes `bytes` to stderr, async-signal-safe and without std's lock.
+fn write_stderr(mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        // SAFETY: `bytes` is readable for its length.
+        let n = unsafe { libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len()) };
+        match usize::try_from(n) {
+            Ok(n) if n > 0 => bytes = &bytes[n..],
+            _ => return,
+        }
+    }
+}
+
+fn write_first_line(sig: c_int) {
+    if let Some(line) = index(sig).and_then(|i| LINES.get()?.get(i))
+        && !HEADED.swap(true, Ordering::SeqCst)
+    {
+        write_stderr(line.as_bytes());
+    }
+}
+
+/// Ends the process in [`ALARM`] seconds, whatever hangs until then: `backtrace` is not on the
+/// list of async-signal-safe functions, and a write to a full pipe can block.
+fn arm() {
+    // SAFETY: all are async-signal-safe; the zeroed structures are valid.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        libc::signal(libc::SIGALRM, on_alarm as extern "C" fn(c_int) as libc::sighandler_t);
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGALRM);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        libc::alarm(ALARM);
+    }
+}
+
+extern "C" fn on_alarm(_: c_int) {
+    abort();
+}
+
+/// Async-signal-safe but for `backtrace`, which [`install`] has loaded and [`arm`] bounds.
+extern "C" fn handle(sig: c_int) {
+    let me = this_thread();
+    match CRASHED.compare_exchange(0, me, Ordering::SeqCst, Ordering::SeqCst) {
+        Ok(_) => {
+            SIGNAL.store(sig, Ordering::SeqCst);
+            arm();
+            store_stack();
+        }
+        // Again in here: the first signal is reported, with the frames stored so far.
+        Err(thread) if thread == me => {
+            if NESTED.fetch_add(1, Ordering::SeqCst) > 0 {
+                abort();
+            }
+        }
+        // The other thread is on its way to the abort.
+        Err(_) => {
+            for _ in 0..2 * WAIT_STEPS {
+                pause();
+            }
+            abort();
+        }
+    }
+    let sig = SIGNAL.load(Ordering::SeqCst);
+    let reporter = REPORTER.load(Ordering::SeqCst);
+    if reporter != 0 && reporter != me {
+        PENDING.store(sig, Ordering::SeqCst);
+        crate::signals::wake();
+        for _ in 0..WAIT_STEPS {
+            if REPORTED.load(Ordering::SeqCst) {
+                break;
+            }
+            pause();
+        }
+    }
+    write_first_line(sig);
+    abort();
+}
+
+fn store_stack() {
+    let mut frames = [std::ptr::null_mut(); MAX_FRAMES];
+    let n = stack(&mut frames);
+    for (slot, frame) in FRAMES.iter().zip(frames) {
+        slot.store(frame, Ordering::SeqCst);
+    }
+    FRAME_COUNT.store(n, Ordering::SeqCst);
+}
+
+/// Dies of SIGABRT, without coming back to [`handle`].
+fn abort() -> ! {
+    // SAFETY: both are async-signal-safe.
+    unsafe {
+        libc::signal(libc::SIGABRT, libc::SIG_DFL);
+        libc::abort();
+    }
+}
+
+/// Installs the handlers, as Core does first in `main`.
+pub fn install() {
+    LINES.get_or_init(|| {
+        SIGNALS
+            .iter()
+            .map(|&sig| {
+                // SAFETY: a valid string or null, copied before the next call.
+                let name = unsafe {
+                    let name = libc::strsignal(sig);
+                    (!name.is_null()).then(|| CStr::from_ptr(name).to_string_lossy().into_owned())
+                };
+                format!("Posix Signal: {}\n", name.as_deref().unwrap_or("UNKNOWN"))
+            })
+            .collect()
+    });
+    stack(&mut [std::ptr::null_mut(); MAX_FRAMES]);
+    for &sig in SIGNALS {
+        // SAFETY: an all-zero `sigaction` is valid; see `handle`.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = handle as extern "C" fn(c_int) as libc::sighandler_t;
+            libc::sigemptyset(&mut sa.sa_mask);
+            // A second fault in the handler comes back to it.
+            sa.sa_flags = libc::SA_NODEFER;
+            if matches!(sig, libc::SIGSEGV | libc::SIGBUS) {
+                // Rust's runtime gives each thread a stack for them: one that overflowed has none
+                // left.
+                sa.sa_flags |= libc::SA_ONSTACK;
+            }
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+}
+
+/// An address as its offset in the program or library it lies in, with that file and the
+/// function where the file names it.
+fn locate(pc: *mut c_void) -> (u64, Vec<u8>, Vec<u8>) {
+    let bytes = |s: *const libc::c_char| {
+        // SAFETY: null, or a string of a loaded file.
+        (!s.is_null()).then(|| unsafe { CStr::from_ptr(s) }.to_bytes().to_vec()).unwrap_or_default()
+    };
+    // SAFETY: `info` is a valid output buffer.
+    unsafe {
+        let mut info: libc::Dl_info = std::mem::zeroed();
+        if libc::dladdr(pc, &mut info) == 0 {
+            return (pc as u64, Vec::new(), Vec::new());
+        }
+        (
+            (pc as u64).wrapping_sub(info.dli_fbase as u64),
+            bytes(info.dli_fname),
+            bytes(info.dli_sname),
+        )
+    }
+}
+
+/// The calling thread is the one that will call [`report`]. A signal its own write to a file can
+/// raise, or one meant for the process, does not interrupt it.
+pub fn reporter() {
+    // SAFETY: an all-zero set is valid, and only this thread's mask changes.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGXFSZ, libc::SIGXCPU, libc::SIGQUIT] {
+            libc::sigaddset(&mut set, sig);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    }
+    REPORTER.store(this_thread(), Ordering::SeqCst);
+}
+
+/// On the signals thread: reports the signal a handler waits with, if any.
+// Core: v24.0.7 src/stacktraces.cpp:532-538 PrintCrashInfo
+pub fn report(logger: &Logger) {
+    let sig = PENDING.swap(0, Ordering::SeqCst);
+    let Some(line) = index(sig).and_then(|i| LINES.get()?.get(i)) else {
+        return;
+    };
+    let frames = FRAMES[..FRAME_COUNT.load(Ordering::SeqCst)].iter();
+    let frames = frames.map(|f| locate(f.load(Ordering::SeqCst)));
+    let text = crash_info_str("rdashd", &CrashInfo::with_frames(line.trim_end(), frames));
+    // The interrupted thread may hold the logger. The log first: stderr can block.
+    logger.try_log_printf(&String::from_utf8_lossy(&text));
+    write_first_line(sig);
+    write_stderr(text.strip_prefix(line.as_bytes()).unwrap_or(&text));
+    REPORTED.store(true, Ordering::SeqCst);
+}
