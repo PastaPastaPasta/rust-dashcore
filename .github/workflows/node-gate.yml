@@ -984,6 +984,29 @@ jobs:
           fi
           exit "$rc"
 
+      # SB18 S6, build-and-test.yml's step of the same name: dash-spv's dashd_sync suite against an
+      # rdashd process, in the shard that builds all of dash-spv's targets. The test step's own binary
+      # runs again, so only rdashd builds here. The checker fails the step when a test neither started
+      # rdashd nor said why it stays in-process.
+      - name: dashd_sync against rdashd -spv
+        if: ${{ matrix.kind == 'test' && matrix.targets == '' && contains(format('{0} ', matrix.packages), '-p dash-spv ') && !cancelled() && hashFiles('contrib/check-rdashd-spv-suite.py') != '' }}
+        env:
+          SPV_IMPL: rdashd
+          DASHD_TEST_RETAIN_DIR: ${{ runner.temp }}/dashd-test-logs
+        run: |
+          set -o pipefail
+          [ -z "${SKIP_DASHD_TESTS+x}" ] || { echo "::error::SKIP_DASHD_TESTS is set: the dashd tests would pass without running"; exit 1; }
+          mapfile -t suite < <(jq -r 'select(.reason == "compiler-artifact" and .target.name == "dashd_sync"
+            and (.manifest_path | endswith("/dash-spv/Cargo.toml"))) | .executable // empty' "$RUNNER_TEMP/build.json")
+          [ "${#suite[@]}" -eq 1 ] || { echo "::error::${#suite[@]} dashd_sync test binaries of dash-spv, not 1"; exit 1; }
+          /usr/bin/time -f 'spv_rdashd_build_s=%e' -a -o "$METRICS" cargo build --locked -p rdashd
+          mkdir -p "$RUNNER_TEMP/rdashd-under-test"
+          cp target/debug/rdashd "$RUNNER_TEMP/rdashd-under-test/rdashd"
+          export RDASHD_PATH=$RUNNER_TEMP/rdashd-under-test/rdashd
+          (cd dash-spv && /usr/bin/time -f 'spv_rdashd_s=%e' -a -o "$METRICS" "${suite[0]}" --test-threads=4 --show-output) \
+            | tee "$RUNNER_TEMP/dashd-sync-rdashd.out"
+          python3 contrib/check-rdashd-spv-suite.py "$RUNNER_TEMP/dashd-sync-rdashd.out"
+
       # rdashd's targets that require `test-hooks` alone (hooks; CH3b F01's f01_restart): no workspace
       # resolve turns the feature on, so the test step above logs them as not run. They build with the
       # shard's own packages and features plus `rdashd/test-hooks`: `-p rdashd` alone unifies third-party
