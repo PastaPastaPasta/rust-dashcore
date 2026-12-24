@@ -1794,18 +1794,18 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
-  # CJ1-W7 item nightly: builds dashd-node's lib test binary and runs its three legs through
+  # CJ1-W7 item nightly: builds dashd-node's lib test binary and runs its four legs through
   # contrib/node/cj1-nightly.sh. Restores the third-party closure and dashd cache (never saves
-  # either). The 73-minute job budget: at most 16 minutes of preparation steps (each has its own
-  # timeout), a 52-minute run step, and 3 minutes for the status file and the upload. Inside the
+  # either). The 86-minute job budget: at most 16 minutes of preparation steps (each has its own
+  # timeout), a 65-minute run step, and 3 minutes for the status file and the upload. Inside the
   # run step, the legs at CJ1_NIGHTLY_SECONDS=720 plus 70 s of kill grace and reaping each take at
-  # most 2370 s, leaving about 12 minutes for the build and the harness setup.
+  # most 3160 s, leaving about 12 minutes for the build and the harness setup.
   cj1:
     name: cj1
     needs: deps
     if: ${{ !cancelled() && (github.event_name == 'schedule' || inputs.nightly) && needs.deps.outputs.matrix != '' && needs.deps.outputs.nightly_ran != 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 73
+    timeout-minutes: 86
     permissions:
       contents: read
     steps:
@@ -1906,7 +1906,7 @@ jobs:
 
       - name: cj1-nightly.sh
         id: run
-        timeout-minutes: 52
+        timeout-minutes: 65
         env:
           GH_TOKEN: ${{ github.token }}
           CJ1_NIGHTLY_SECONDS: "720"
