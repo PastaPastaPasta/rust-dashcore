@@ -1007,6 +1007,29 @@ jobs:
             | tee "$RUNNER_TEMP/dashd-sync-rdashd.out"
           python3 contrib/check-rdashd-spv-suite.py "$RUNNER_TEMP/dashd-sync-rdashd.out"
 
+      # DEC-3574 (M5 exit 3): the ignored `tests_rdashd` of dash-spv's dashd_masternode suite, rdashd -spv
+      # beside a masternode network, with the rdashd the step above copied out. The count in the file is
+      # the count that must pass, so a renamed module or a filter that matches nothing fails.
+      - name: dashd_masternode against rdashd -spv
+        if: ${{ matrix.kind == 'test' && matrix.targets == '' && contains(format('{0} ', matrix.packages), '-p dash-spv ') && !cancelled() && hashFiles('dash-spv/tests/dashd_masternode/tests_rdashd.rs') != '' }}
+        env:
+          DASHD_TEST_RETAIN_DIR: ${{ runner.temp }}/dashd-test-logs
+        run: |
+          set -o pipefail
+          [ -z "${SKIP_DASHD_TESTS+x}" ] || { echo "::error::SKIP_DASHD_TESTS is set: the dashd tests would pass without running"; exit 1; }
+          mapfile -t suite < <(jq -r 'select(.reason == "compiler-artifact" and .target.name == "dashd_masternode"
+            and (.manifest_path | endswith("/dash-spv/Cargo.toml"))) | .executable // empty' "$RUNNER_TEMP/build.json")
+          [ "${#suite[@]}" -eq 1 ] || { echo "::error::${#suite[@]} dashd_masternode test binaries of dash-spv, not 1"; exit 1; }
+          export RDASHD_PATH=$RUNNER_TEMP/rdashd-under-test/rdashd
+          [ -x "$RDASHD_PATH" ] || { echo "::error::no rdashd from the dashd_sync step"; exit 1; }
+          want=$(grep -c '^#\[ignore' dash-spv/tests/dashd_masternode/tests_rdashd.rs)
+          (cd dash-spv && /usr/bin/time -f 'mn_rdashd_s=%e' -a -o "$METRICS" "${suite[0]}" --ignored tests_rdashd --test-threads=2 --show-output) \
+            | tee "$RUNNER_TEMP/dashd-mn-rdashd.out"
+          grep -q "^test result: ok\. $want passed; 0 failed; 0 ignored;" "$RUNNER_TEMP/dashd-mn-rdashd.out" \
+            || { echo "::error::not all $want tests of tests_rdashd passed"; exit 1; }
+          # A test that finds no RPC miner in dashd says so, and passes.
+          ! grep -m1 '^Skipping ' "$RUNNER_TEMP/dashd-mn-rdashd.out" || { echo "::error::a test was skipped"; exit 1; }
+
       # rdashd's targets that require `test-hooks` alone (hooks; CH3b F01's f01_restart): no workspace
       # resolve turns the feature on, so the test step above logs them as not run. They build with the
       # shard's own packages and features plus `rdashd/test-hooks`: `-p rdashd` alone unifies third-party
