@@ -1,0 +1,352 @@
+//! The commands of `dash-wallet` over the wallets of rdashd: `create`, `createfromdump`, `dump`,
+//! `info` and `wipetxes`, with Core's texts and exit status (US-WAL-11).
+//!
+//! What differs from Core:
+//! - There is one kind of file, `sqlite`. A legacy wallet goes in it too, and `-format` changes
+//!   nothing but the warning that it is not the dump's.
+//! - `createfromdump` makes a wallet of what the records say, where Core copies them unread. So it
+//!   refuses the records of a wallet that would not load, and asks for the passphrase of an
+//!   encrypted one, which the new wallet has too. What it leaves out goes to standard error.
+//! - `dump` writes the records that Core would have of the wallet, so that Core's `createfromdump`
+//!   makes the same one. It asks for the passphrase of an encrypted wallet, which the records are
+//!   encrypted under too. What Core has no place for goes to standard error.
+//!   A descriptor says `h` where the wallet it came from had `'`, and a birth at 0 is at 1.
+//! - `dump` can write to the wallet it reads, also when it fails then: it brings an older file up
+//!   to date, as each load does, and makes a CoinJoin salt where there is none.
+//! - A pool that is used up gets one key, which a node would give it too: in a new wallet, and in
+//!   an encrypted one that is dumped.
+//! - A name that leads out of the wallets' directory is refused, as it could lead into Core's.
+//! - `create` fails (exit status 1) where there is a wallet; Core has the same text and status 0.
+//! - A dump with a record twice is refused, where Core keeps the last.
+//!
+//! As Core's tool, and unlike the imports, these commands do not take the lock of the data
+//! directory: a node may be running. The lock of the wallet's file keeps the two apart.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicI32;
+use std::time::{Duration, Instant};
+
+use dash_args::ArgsManager;
+use dash_args::paths::absolute;
+use dash_coreimport::wallet::RecordDump;
+use dash_coreimport::wallet::core_records::{Encryption, core_records};
+use dash_params::ChainSetup;
+use dashd_node::rpc::key_io_params;
+use dashd_wallet::{HdDefaults, Options, ServiceConfig, WalletService};
+use dashd_wallet_api::{CreateOptions, Loaded, SecretBytes, WalletError, WalletLoader};
+use zeroize::Zeroizing;
+
+use crate::Failure;
+use crate::import::{NewDirs, Secrets, inside, records_plan};
+use crate::wallet::{Info, dump_file, line, show, write_dump};
+
+pub(crate) const CREATE: &str = "create";
+pub(crate) const CREATE_FROM_DUMP: &str = "createfromdump";
+pub(crate) const WIPE_TXES: &str = "wipetxes";
+
+/// Core's default for `-keypool`.
+const KEYPOOL: u32 = 1000;
+/// Core's default for `-coinjoinrounds`, which a wallet that is only written does not use.
+const COINJOIN_ROUNDS: i32 = 4;
+
+/// How long a wallet stays unlocked, in seconds: longer than it takes to read it.
+const UNLOCKED: i64 = 1_000_000;
+/// The least a passphrase is hashed.
+// Core: wallet/crypter.h CMasterKey::CMasterKey
+const LEAST_ROUNDS: u32 = 25_000;
+const TRY: Duration = Duration::from_millis(100);
+
+/// The wallets in the chain's data directory `datadir`.
+pub(crate) fn service(params: &ChainSetup, datadir: PathBuf, hd: HdDefaults) -> Arc<WalletService> {
+    WalletService::offline(config(params, datadir, hd))
+}
+
+fn config(params: &ChainSetup, datadir: PathBuf, hd: HdDefaults) -> ServiceConfig {
+    ServiceConfig {
+        params: Arc::new(params.clone()),
+        datadir,
+        wallet_dir: None,
+        wallet_arg_set: true,
+        unsafe_sync: false,
+        cross_chain: false,
+        options: Arc::new(|_| Ok(Options::default())),
+        keypool: KEYPOOL,
+        hd,
+        hd_later: None,
+        signer: String::new(),
+        coinjoin_enabled: false,
+        coinjoin_rounds: Arc::new(AtomicI32::new(COINJOIN_ROUNDS)),
+    }
+}
+
+/// The service has the text that a node shows at its start.
+fn refusal(error: WalletError) -> Failure {
+    let text = error.to_string();
+    let text = text.strip_prefix("Wallet file verification failed. ").unwrap_or(&text);
+    line(text.to_owned())
+}
+
+/// The service of a command that leaves the pools of its wallet as they are.
+fn unfilled(params: &ChainSetup, datadir: PathBuf) -> Arc<WalletService> {
+    WalletService::offline(ServiceConfig {
+        keypool: 1,
+        ..config(params, datadir, HdDefaults::default())
+    })
+}
+
+/// The wallet `name` if it is one of rdashd's; `None` if it is not.
+fn load(
+    name: &str,
+    args: &ArgsManager,
+    params: &ChainSetup,
+) -> Result<Option<(Arc<WalletService>, Loaded)>, Failure> {
+    let loader = unfilled(params, args.get_data_dir_net()?);
+    if !loader.list_wallet_dir().is_ok_and(|names| names.iter().any(|own| own == name)) {
+        return Ok(None);
+    }
+    let loaded = loader.load(name, None).map_err(refusal)?;
+    Ok(Some((loader, loaded)))
+}
+
+/// Shows the wallet `name` if it is one of rdashd's, and says whether it is.
+pub(crate) fn info(
+    name: &str,
+    args: &ArgsManager,
+    params: &ChainSetup,
+    out: &mut dyn Write,
+) -> Result<bool, Failure> {
+    let Some((loader, loaded)) = load(name, args, params)? else {
+        return Ok(false);
+    };
+    show_loaded(&*loader, loaded, out)?;
+    Ok(true)
+}
+
+/// Writes the wallet `name` as Core's records if it is one of rdashd's, and says whether it is.
+pub(crate) fn dump(
+    name: &str,
+    args: &ArgsManager,
+    params: &ChainSetup,
+    out: &mut dyn Write,
+) -> Result<bool, Failure> {
+    let Some((loader, loaded)) = load(name, args, params)? else {
+        return Ok(false);
+    };
+    for warning in &loaded.warnings {
+        eprintln!("{warning}");
+    }
+    let file = dump_file(args)?;
+    let mut encrypted = false;
+    let read = loaded.wallet.with(&mut |ops| {
+        encrypted = ops.info().unlocked_until.is_some();
+        Ok(())
+    });
+    read.map_err(refusal)?;
+    let mut encryption = None;
+    if encrypted {
+        let mut typed = Secrets::stdin().line("Passphrase of the wallet").map_err(line)?;
+        let passphrase = SecretBytes::new(std::mem::take(&mut *typed));
+        loaded.wallet.unlock(&passphrase, UNLOCKED, false).map_err(refusal)?;
+        encryption = Some(encrypt(passphrase.as_bytes()));
+    }
+    let plan = loader.export(name).map_err(refusal)?;
+    loader.unload(loaded.wallet, None).map_err(refusal)?;
+    let io = key_io_params(params);
+    let written = core_records(&plan, params, &io, encryption.as_ref());
+    drop((plan, encryption));
+    let (mut raw, notes) = written
+        .map_err(|e| line(format!("The wallet cannot be written as one of Dash Core's: {e}")))?;
+    // The kind of the file that is dumped, also of a legacy wallet.
+    raw.network_magic = Some(params.message_start);
+    write_dump(&raw, &file, out)?;
+    for note in notes {
+        eprintln!("Warning: {note}");
+    }
+    Ok(true)
+}
+
+/// A new key under `passphrase`, which takes [`TRY`] to try.
+// Core: wallet/wallet.cpp CWallet::EncryptWallet
+fn encrypt(passphrase: &[u8]) -> Encryption {
+    let mut random = Zeroizing::new([0u8; 40]);
+    let (key, salt) = random.split_first_chunk_mut::<32>().expect("40 bytes");
+    dashd_random::get_strong_rand_bytes(key);
+    dashd_random::get_strong_rand_bytes(salt.first_chunk_mut::<8>().expect("8 bytes"));
+    // The rounds of a tenth of a second, as `rounds` of them show it.
+    let measured = |rounds: u32| {
+        let start = Instant::now();
+        Encryption::new(passphrase, &random, rounds);
+        f64::from(rounds) * TRY.as_secs_f64() / start.elapsed().as_secs_f64()
+    };
+    let first = measured(LEAST_ROUNDS) as u32;
+    let rounds = (f64::from(first) + measured(first.max(1))) / 2.0;
+    Encryption::new(passphrase, &random, (rounds as u32).max(LEAST_ROUNDS))
+}
+
+// Core: wallet/wallettool.cpp ExecuteWalletToolFunc
+pub(crate) fn wipe_txes(args: &ArgsManager, params: &ChainSetup) -> Result<(), Failure> {
+    let name = args.get_arg("-wallet", "")?;
+    let Some((loader, loaded)) = load(&name, args, params)? else {
+        return Err(line(format!("There is no wallet of rdashd's with the name \"{name}\".")));
+    };
+    let mut all = false;
+    let wiped = loaded.wallet.with(&mut |ops| {
+        let mut txids = Vec::new();
+        ops.txs_ordered(&mut |tx| {
+            txids.push(tx.tx.txid());
+            true
+        });
+        all = ops.remove_txs(&txids)?.len() == txids.len();
+        Ok(())
+    });
+    wiped.map_err(refusal)?;
+    loader.unload(loaded.wallet, None).map_err(refusal)?;
+    if !all {
+        return Err(line("Could not properly delete transactions".to_owned()));
+    }
+    Ok(())
+}
+
+fn show_loaded(
+    loader: &dyn WalletLoader,
+    loaded: Loaded,
+    out: &mut dyn Write,
+) -> Result<(), Failure> {
+    for warning in &loaded.warnings {
+        eprintln!("{warning}");
+    }
+    let mut shown = None;
+    let read = loaded.wallet.with(&mut |ops| {
+        let info = ops.info();
+        let mut addresses = 0;
+        ops.address_book(&mut |_| addresses += 1);
+        shown = Some(Info {
+            name: info.name,
+            format: info.format,
+            descriptors: info.descriptors,
+            encrypted: info.unlocked_until.is_some(),
+            hd: ops.hd_enabled(),
+            key_pool: info.key_pool_size + info.key_pool_size_internal,
+            txs: info.tx_count,
+            addresses,
+        });
+        Ok(())
+    });
+    read.map_err(refusal)?;
+    loader.unload(loaded.wallet, None).map_err(refusal)?;
+    show(&shown.expect("the wallet was read"), out)
+}
+
+// Core: wallet/wallettool.cpp ExecuteWalletToolFunc, WalletCreate
+pub(crate) fn create(
+    args: &ArgsManager,
+    params: &ChainSetup,
+    out: &mut dyn Write,
+) -> Result<(), Failure> {
+    let [legacy_set, descriptors_set] = ["-legacy", "-descriptors"].map(|o| args.is_arg_set(o));
+    let legacy = args.get_bool_arg("-legacy", false)?;
+    let descriptors = match (descriptors_set, legacy_set) {
+        (true, _) => args.get_bool_arg("-descriptors", true)?,
+        (false, legacy_set) => !legacy_set,
+    };
+    if legacy == descriptors {
+        return Err(line(
+            if legacy {
+                "Only one of -legacy or -descriptors can be set to true, not both"
+            } else {
+                "One of -legacy or -descriptors must be set to true (or omitted)"
+            }
+            .to_owned(),
+        ));
+    }
+    let datadir = crate::own_data_dir(args).map_err(line)?;
+    let name = args.get_arg("-wallet", "")?;
+    inside(&name).map_err(line)?;
+    let hd = HdDefaults {
+        use_hd: args.is_arg_set("-usehd").then(|| args.get_bool_arg("-usehd", true)).transpose()?,
+        ..HdDefaults::default()
+    };
+    let loader = service(params, datadir, hd);
+    refuse_existing(&*loader, &name)?;
+    let options = CreateOptions {
+        descriptors,
+        ..CreateOptions::default()
+    };
+    let dirs = NewDirs::make(args).map_err(line)?;
+    let created = loader.create(&name, options).inspect_err(|_| dirs.remove()).map_err(refusal)?;
+    writeln!(out, "Topping up keypool...")?;
+    show_loaded(&*loader, created, out)
+}
+
+// Core: wallet/walletdb.cpp MakeDatabase
+fn refuse_existing(loader: &dyn WalletLoader, name: &str) -> Result<(), Failure> {
+    let wallets = loader.wallet_dir();
+    // `join` would end the path with a slash.
+    let path = if name.is_empty() {
+        wallets
+    } else {
+        wallets.join(name)
+    };
+    if path.is_file() || path.join("wallet.dat").exists() {
+        return Err(line(format!(
+            "Failed to create database path '{}'. Database already exists.",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+// Core: wallet/dump.cpp CreateFromDump
+pub(crate) fn create_from_dump(
+    args: &ArgsManager,
+    params: &ChainSetup,
+    out: &mut dyn Write,
+) -> Result<(), Failure> {
+    let file = args.get_arg("-dumpfile", "")?;
+    if file.is_empty() {
+        return Err(line(
+            "No dump file provided. To use createfromdump, -dumpfile=<filename> must be provided."
+                .to_owned(),
+        ));
+    }
+    let path = absolute(Path::new(&file))?;
+    if !path.exists() {
+        return Err(line(format!("Dump file {} does not exist.", path.display())));
+    }
+    let dump = RecordDump::open(&path).map_err(|e| line(e.to_string()))?;
+    let format = args.get_arg("-format", &dump.format())?;
+    if format.is_empty() {
+        return Err(line(
+            "No wallet file format provided. To use createfromdump, -format=<format> must be \
+             provided."
+                .to_owned(),
+        ));
+    }
+    RecordDump::check_format(&format).map_err(|e| line(e.to_string()))?;
+    if format != dump.format() {
+        writeln!(
+            out,
+            "Warning: Dumpfile wallet format \"{}\" does not match command line specified format \
+             \"{format}\".",
+            dump.format()
+        )?;
+    }
+    let datadir = crate::own_data_dir(args).map_err(line)?;
+    let name = args.get_arg("-wallet", "")?;
+    inside(&name).map_err(line)?;
+    let loader = unfilled(params, datadir);
+    refuse_existing(&*loader, &name)?;
+    let records = dump.records().map_err(|e| line(e.to_string()))?;
+    drop(dump);
+    let plan = records_plan(records, params, None, Secrets::stdin()).map_err(line)?;
+    let dirs = NewDirs::make(args).map_err(line)?;
+    let report =
+        loader.import(&name, plan.import).inspect_err(|_| dirs.remove()).map_err(refusal)?;
+    let notes = plan.notes.iter().map(ToString::to_string);
+    for warning in report.warnings.into_iter().chain(notes) {
+        eprintln!("Warning: {warning}");
+    }
+    Ok(())
+}
