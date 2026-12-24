@@ -228,7 +228,11 @@ jobs:
                       print(f"process {q['ProcessId']}, parent {q['ParentProcessId']}: {q['CommandLine']}")
               gdb = shutil.which("gdb") or next((g for g in (r"C:\mingw64\bin\gdb.exe", r"C:\msys64\mingw64\bin\gdb.exe") if os.path.exists(g)), None)
               if p.poll() is None:
-                  print(tell([gdb, "-p", str(p.pid), "-batch", "-ex", "thread apply all bt"]) if gdb else "no gdb on this runner")
+                  # A file: the runner's gdb is a launcher that splits an argument at its spaces.
+                  script = os.path.join(os.environ["RUNNER_TEMP"], "stacks.gdb")
+                  with open(script, "w") as f:
+                      f.write("set pagination off\nset width 0\nthread apply all bt\n")
+                  print(tell([gdb, "-p", str(p.pid), "-batch", "-x", script]) if gdb else "no gdb on this runner")
               for pid in reversed(tree):
                   if pid != p.pid or p.poll() is None:
                       print(tell(["taskkill", "/F", "/PID", str(pid)]).strip())
