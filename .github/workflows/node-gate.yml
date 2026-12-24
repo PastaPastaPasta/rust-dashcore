@@ -508,6 +508,7 @@ jobs:
       #                    chainstate-lib; `only`/`skip` name the test binary the test step's cargo
       #                    runner picks or leaves out.
       #   conformance      dashd-node's lib tests (11 of its 38 test minutes in T619) run in node-lib.
+      #   runtime          dashd-wallet's lib tests (15 of its 39 test minutes in T647) run in wallet-lib.
       #   core-spv-…-rpc   dash-spv's lib tests (13 of its 21 test minutes in T621) run in spv-lib,
       #                    with those of its binary, whose test binary has the same name.
       #   gate-lib         dashd-chainstate's run (~31 of ~56 min) moves to gate-lib-chainstate.
@@ -547,12 +548,13 @@ jobs:
           e["targets"] = " ".join(parts["rdashd"])
           for shard, crate, part, targets in (("app-pure-shared", "dashd-chainstate", "chainstate-lib", "--lib"),
                                               ("conformance", "dashd-node", "node-lib", "--lib"),
+                                              ("runtime", "dashd-wallet", "wallet-lib", "--lib"),
                                               ("core-spv-wallet-ffi-rpc", "dash-spv", "spv-lib", "--lib --bins")):
               e = entry(shard)
               if e["targets"] or crate not in e["packages"].split():
                   raise SystemExit(f"split: {shard} does not run all of {crate}")
               binary = crate.replace("-", "_")
-              add(e, {**e, "shard": part, "runs": [], "targets": targets, "only": binary, "binaries": len(targets.split())})
+              add(e, {**e, "shard": part, "runs": [], "rdashd": False, "targets": targets, "only": binary, "binaries": len(targets.split())})
               e.update(skip=binary, binaries=len(targets.split()))
           e = entry("gate-lib")
           own = [r for r in e["lib"] if r["crate"] == "dashd-chainstate"]
@@ -770,6 +772,9 @@ jobs:
       - name: node-bench tests
         if: ${{ !cancelled() }}
         run: python3 -B -m unittest discover -s node-bench/tests
+      - name: devnet harness tests
+        if: ${{ !cancelled() }}
+        run: python3 -B -m unittest discover -s contrib/node/devnet
       - name: release-refs
         if: ${{ !cancelled() }}
         run: contrib/node/pin-delta/check-release-refs.sh --selftest && contrib/node/pin-delta/check-release-refs.sh
@@ -784,7 +789,7 @@ jobs:
           git -C "$RUNNER_TEMP/dash" fetch -q --depth 1 https://github.com/dashpay/dash "refs/tags/$tag:refs/tags/$tag"
           python3 -I contrib/node/core-protocol-tables.py --core "$RUNNER_TEMP/dash" --check
 
-  # Loom models (check-loom.sh) on every run; rust.yml's loom job runs only on hosted plans (BL-931).
+  # Loom models (check-loom.sh) on every run (BL-931).
   loom:
     name: Loom
     if: ${{ !inputs.deps_only && !(github.event_name == 'schedule' || inputs.nightly) }}
