@@ -209,12 +209,15 @@ jobs:
           top = os.path.splitdrive(here)[0] + plan["top"].replace("/", "\\")
           os.makedirs(os.path.dirname(top), exist_ok=True)
           subprocess.run(["cmd", "/c", "mklink", "/J", top, here], check=True)
+          # The runner's TEMP is a DOS short name (RUNNER~1), which a user's is not.
+          temp = os.path.join(os.environ["RUNNER_TEMP"], "temp")
+          os.makedirs(temp)
           bad = 0
           for part in plan["parts"]:
               t0, rcs, n, failed = time.time(), [], [0, 0, 0], []
               for t in part["tests"]:
                   print(f"     Running {t['exe']} ({t['crate']})")
-                  env = {**os.environ, "CARGO_MANIFEST_DIR": f"{plan['top']}/{t['crate']}"}
+                  env = {**os.environ, "CARGO_MANIFEST_DIR": f"{plan['top']}/{t['crate']}", "TEMP": temp, "TMP": temp}
                   p = subprocess.Popen([os.path.join(tests, *t["exe"].split("/")), *part["pass"]], cwd=os.path.join(top, t["crate"]), env=env,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
                   for line in p.stdout:
