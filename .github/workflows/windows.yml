@@ -1,0 +1,113 @@
+# windows: rdashd, rdash-cli and rdash-wallet beside Dash Core's own release on Windows, on the personal fork.
+#
+# CI-S0's request worker dispatches this file from the default branch for a checked snapshot of a
+# lane's head, as it does suites.yml. It never gates a merge.
+#
+# The binaries are cross-built on Linux with the snapshot's check-windows.sh, as node-gate.yml does, and
+# run on Windows by the snapshot's system-smoke.py, which checks Core's zip against the release's hash.
+name: windows
+run-name: windows ${{ inputs.snapshot }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      snapshot:
+        description: "wip/ci-s0/<name>-<12-hex> or ci/<12-hex> snapshot branch"
+        required: true
+        type: string
+      source:
+        description: "Full SHA the snapshot was made from (checked against its message)"
+        required: true
+        type: string
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: refs/heads/${{ inputs.snapshot }}
+          persist-credentials: false
+
+      - name: Toolchain
+        env:
+          SOURCE: ${{ inputs.source }}
+        run: |
+          [[ "$SOURCE" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::source is not a full SHA"; exit 1; }
+          [[ "$(git log -1 --format=%B)" =~ ^ci\ snapshot\ of\ [A-Za-z0-9._/-]+\ $SOURCE$ ]] || { echo "::error::the snapshot is not source's"; exit 1; }
+          channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal --target x86_64-pc-windows-gnu
+          sudo apt-get update -q
+          sudo apt-get install -y -q g++-mingw-w64-x86-64-posix
+
+      - name: check-windows.sh --build
+        run: contrib/node/check-windows.sh --build
+
+      - name: Binaries for the Windows job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries
+          path: |
+            target/x86_64-pc-windows-gnu/debug/rdashd.exe
+            target/x86_64-pc-windows-gnu/debug/rdash-cli.exe
+            target/x86_64-pc-windows-gnu/debug/rdash-wallet.exe
+          retention-days: 1
+          if-no-files-found: error
+
+  smoke:
+    name: Smoke
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The fixtures and scripts as they are in the tree.
+      - name: No CRLF
+        run: git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: refs/heads/${{ inputs.snapshot }}
+          persist-credentials: false
+
+      - name: Binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binaries
+          path: ours
+
+      - name: Dash Core
+        run: |
+          v=$(sed -n 's/.*\(dashcore-[0-9.]*-win64\.zip\).*/\1/p' contrib/node/system-smoke.py | sort -u)
+          [ "$(grep -c . <<< "$v")" = 1 ] || { echo "::error::no single Core zip named in system-smoke.py"; exit 1; }
+          n=${v#dashcore-}; n=${n%-win64.zip}
+          curl -fsSL --retry 5 -o "$v" "https://github.com/dashpay/dash/releases/download/v$n/$v"
+          echo "CORE_ZIP=$v" >> "$GITHUB_ENV"
+
+      - name: system-smoke.py
+        run: |
+          rc=0 t0=$SECONDS
+          python -u contrib/node/system-smoke.py --ours ours --core "$CORE_ZIP" --default-datadir 2>&1 | tee smoke.log || rc=${PIPESTATUS[0]}
+          n=$(grep -c '^ok: ' smoke.log || true)
+          echo "SUITE rc=$rc ok_lines=$n wall_s=$((SECONDS - t0)) on $(cmd //c ver | tr -d '\r\n')"
+          [ "$rc" -eq 0 ] || exit "$rc"
+          [ "$n" -gt 0 ] || { echo "::error::no check ran"; exit 1; }
