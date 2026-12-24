@@ -33,6 +33,7 @@
 #            per shard (v23, DEC-1695). Never part of a verdict; saves no cache.
 #   mobile   beside nightly, gated the same way: contrib/node/check-mobile.sh (L6/L7/O5) with
 #            the build host's NDK and API, so the stripped-size baseline holds (DEC-1862). Never part of a verdict.
+#            Then it links the node's binaries for Windows, which static only checks.
 #   cj1      beside nightly, gated the same way: contrib/node/cj1-nightly.sh (CJ1-W7). Never part of a verdict; saves no cache.
 # Every job prints its metrics to the log too (step summaries are not readable through the API).
 #
@@ -791,6 +792,14 @@ jobs:
           git init -q "$RUNNER_TEMP/dash"
           git -C "$RUNNER_TEMP/dash" fetch -q --depth 1 https://github.com/dashpay/dash "refs/tags/$tag:refs/tags/$tag"
           python3 -I contrib/node/core-protocol-tables.py --core "$RUNNER_TEMP/dash" --check
+      # Without a RocksDB library the C++ build of RocksDB is left out: a check needs only its bindings.
+      - name: windows
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q g++-mingw-w64-x86-64-posix
+          rustup target add x86_64-pc-windows-gnu
+          ROCKSDB_LIB_DIR=/nonexistent contrib/node/check-windows.sh
 
   # Loom models (check-loom.sh) on every run (BL-931).
   loom:
@@ -1641,6 +1650,17 @@ jobs:
           echo "$line"
           echo "$line" >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
+
+      # Static only checks this target (linking takes 15 minutes); here the binaries are linked, without
+      # debug info, as nothing keeps them.
+      - name: windows
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q g++-mingw-w64-x86-64-posix
+          rustup target add x86_64-pc-windows-gnu
+          CARGO_PROFILE_DEV_DEBUG=0 contrib/node/check-windows.sh --build
+          ls -l target/x86_64-pc-windows-gnu/debug/{rdashd,rdash-cli,rdash-wallet}.exe
 
       - name: Upload the run
         if: always()
