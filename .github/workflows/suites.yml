@@ -6,7 +6,8 @@
 #
 # `runs` holds argument lists separated by `;`, and each gets a job of its own:
 #   suite=test      `cargo test --locked --no-fail-fast <args>`, with dashd 23.1.0, the regtest data and
-#                   the v24 dashd in place. A run that passes no test fails.
+#                   the v24 dashd in place. A run that passes no test fails. `machines` repeats each list
+#                   on ubuntu-24.04-arm or macos-latest, with the toolchain only: no dashd and no data.
 #   suite=mutants   `cargo mutants --in-place <args>`, each list cut into `shards` jobs. Missed and timed
 #                   out mutants are listed, not failed on; a baseline that doesn't build or pass fails.
 #
@@ -44,6 +45,11 @@ on:
         required: false
         type: boolean
         default: false
+      machines:
+        description: "test: where each list runs, of x64, arm and macos, separated by commas"
+        required: false
+        type: string
+        default: "x64"
 
 permissions: {}
 
@@ -72,6 +78,8 @@ jobs:
           SUITE: ${{ inputs.suite }}
           RUNS: ${{ inputs.runs }}
           SHARDS: ${{ inputs.shards }}
+          MACHINES: ${{ inputs.machines }}
+          RDASHD: ${{ inputs.rdashd }}
         run: |
           import json, os, re
           e = os.environ
@@ -86,10 +94,15 @@ jobs:
           runs = [" ".join(r.split()) for r in e["RUNS"].split(";")]
           need(all(runs), "an argument list is empty")
           need(all(re.fullmatch(r"[\x20-\x7e]+", r) for r in runs), "an argument list holds a character outside printable ASCII")
+          runners = {"x64": "ubuntu-24.04", "arm": "ubuntu-24.04-arm", "macos": "macos-latest"}
+          machines = e["MACHINES"].split(",")
+          need(set(machines) <= set(runners) and len(set(machines)) == len(machines), "machines is not a list of x64, arm and macos")
+          need(machines == ["x64"] or e["SUITE"] == "test" and e["RDASHD"] != "true", "arm and macos run only test, without rdashd")
           n = int(e["SHARDS"]) if e["SUITE"] == "mutants" else 1
-          include = [{"id": f"{i}-{k}", "args": r, "shard": f"{k}/{n}",
-                      "name": f"{i}: {r[:80]}" + (f" [{k + 1} of {n}]" if n > 1 else "")}
-                     for i, r in enumerate(runs, 1) for k in range(n)]
+          include = [{"id": f"{i}-{k}" + (f"-{m}" if m != "x64" else ""), "args": r, "shard": f"{k}/{n}",
+                      "runner": runners[m], "x64": m == "x64",
+                      "name": f"{i}: {r[:80]}" + (f" [{k + 1} of {n}]" if n > 1 else "") + (f" ({m})" if m != "x64" else "")}
+                     for i, r in enumerate(runs, 1) for m in machines for k in range(n)]
           need(len(include) <= 16, f"{len(include)} jobs (want at most 16)")
           with open(e["GITHUB_OUTPUT"], "a") as out:
               out.write(f"matrix={json.dumps({'include': include})}\n")
@@ -99,7 +112,7 @@ jobs:
   run:
     name: ${{ matrix.name }}
     needs: plan
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 150
     permissions:
       contents: read
@@ -114,6 +127,7 @@ jobs:
           persist-credentials: false
 
       - name: Free disk space
+        if: matrix.x64
         uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
         with:
           tool-cache: true
@@ -134,7 +148,7 @@ jobs:
           gen=$(sed -n 's/^  CACHE_GEN: //p' "$gate")
           v24=$(grep -oE 'DASHVERSION: *24\.[0-9a-z.-]+' "$gate" | sed 's/.*: *//' | sort -u)
           [ -n "$gen" ] && [ "$(grep -c . <<< "$v24")" = 1 ] || { echo "::error::cannot read CACHE_GEN or the v24 dashd version from $gate"; exit 1; }
-          echo "prefix=node-deps-$gen-$RUNNER_OS-$(rustc -Vv | sha256sum | cut -c1-16)-" >> "$GITHUB_OUTPUT"
+          echo "prefix=node-deps-$gen-$RUNNER_OS-$(rustc -Vv | shasum -a 256 | cut -c1-16)-" >> "$GITHUB_OUTPUT"
           echo "v24=$v24" >> "$GITHUB_OUTPUT"
 
       - name: Restore the dependency closure
@@ -155,6 +169,7 @@ jobs:
           cargo fetch --locked
 
       - name: Restore dashd and the regtest data
+        if: matrix.x64
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
           key: node-dashd-v1-${{ runner.os }}-newest
@@ -162,6 +177,7 @@ jobs:
           path: ~/.rust-dashcore-test
 
       - name: dashd and the regtest data
+        if: matrix.x64
         env:
           GH_TOKEN: ${{ github.token }}
           V24: ${{ steps.tool.outputs.v24 }}
