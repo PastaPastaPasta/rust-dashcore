@@ -20,7 +20,8 @@
 #            leaves off, BL-608), the `gate-lib` shard (each crate's lib tests behind its
 #            [package.metadata.gate] test-features, BL-608 phase 2), clippy (then rustdoc
 #            -D warnings with all features, default features, and each crate alone: BL-731,
-#            BL-731b), or extras (no-libm, public-api, pure, planted, private tests skip cleanly).
+#            BL-731b), or extras (no-libm, public-api, pure, shared, planted, private tests skip
+#            cleanly).
 #   macos    BL-556: cargo check --all-targets of the node crates and an rdashd link on macOS arm64;
 #            its own third-party cache, saved by default-branch dispatches only.
 #   summary  one table: cache hit/miss, restore bytes and seconds, per-job build/test wall and CPU.
@@ -41,7 +42,7 @@
 #   crates, still unify per shard (cargo cannot name a member that is not a direct dependency); the
 #   plan step prints each shard's member differences;
 # - no BL-20 rerun and no per-binary time limit (test-run.py); the job timeout bounds a hang;
-# - pure and planted always run (no merge base to trigger on); oracle-diff stays local, and so do the
+# - pure, shared and planted always run (no merge base to trigger on); oracle-diff stays local, and so do the
 #   test targets that need `oracle`, `sut` or `l3` (the plan step counts them);
 # - static, extras, mobile and selftest clone the public base SDK fork (ci-base-sdk-clone.sh), whose
 #   history check-base-sdk-pins.sh and the pure lane's audit stamp read.
@@ -113,7 +114,7 @@ env:
   # to that list fails every run until CACHE_GEN is bumped and this re-pinned to the hash it prints.
   # v3: v16's features shard (BL-608). v4: v17's gate-lib selections (BL-608 phase 2).
   # v5: gate-lib lib-features runs (DEC-1881).
-  CACHE_GEN_BUILDS: v6-5962f74b53c8916b
+  CACHE_GEN_BUILDS: v6-aaccc05a1bba9e24
   # Third-party units the closure in use lacks, which Summary's save rule leaves out (BL-520): the
   # rdashd shard's cbindgen (its --bin/--test selection leaves clap build-only, so cbindgen links
   # debuginfo-0 clap units and gets its own hash), which v8's deps job, the one that saved the v2
@@ -351,9 +352,11 @@ jobs:
                   pkg = next(p for p in meta["packages"] if p["name"] == own)
                   # What a plain `cargo test` runs of it: the bins and tests it tests (`test = true`)
                   # whose required features the workspace resolve enables; naming any other target
-                  # is an error. Any other kind (a lib's doc tests, examples, benches) would be
+                  # is an error. An example without `test = true` has nothing to run, and clippy's
+                  # --all-targets compiles it. Any other kind (a lib's doc tests, benches) would be
                   # skipped, so it fails closed.
-                  odd = [t["name"] for t in pkg["targets"] if t["kind"][0] not in ("bin", "test", "custom-build")]
+                  odd = [t["name"] for t in pkg["targets"] if t["kind"][0] not in ("bin", "test", "custom-build")
+                         and (t["kind"][0] != "example" or t.get("test", True))]
                   if odd:
                       raise SystemExit(f"shard {name}: {own} has targets targets_of would skip: {odd}")
                   picked, left = [], []
@@ -771,7 +774,7 @@ jobs:
         run: python3 -I -B contrib/node/test-sb12a-captures.py
       - name: node-bench tests
         if: ${{ !cancelled() }}
-        run: python3 -B -m unittest discover -s node-bench/tests
+        run: python3 -B -m unittest discover -v -s node-bench/tests  # -v names each skip's reason
       - name: devnet harness tests
         if: ${{ !cancelled() }}
         run: python3 -B -m unittest discover -s contrib/node/devnet
@@ -841,7 +844,7 @@ jobs:
           tool-cache: true
           docker-images: true
           large-packages: false  # its apt purge of llvm-* takes libclang, which bindgen needs
-          android: ${{ matrix.kind != 'extras' }}  # the pure lane lints for aarch64-linux-android
+          android: ${{ matrix.kind != 'extras' }}  # pure and shared lint for aarch64-linux-android
 
       - name: Toolchain
         run: |
@@ -1144,11 +1147,15 @@ jobs:
         if: matrix.kind == 'extras'
         run: /usr/bin/time -f 'no_libm_s=%e' -a -o "$METRICS" contrib/node/check-no-libm.sh
 
-      # Local tier 1 runs pure and planted only when their trigger finds a change since the merge
+      # Local tier 1 runs pure, shared and planted only when their trigger finds a change since the merge
       # base with node/integration; a snapshot has no history, so they always run here.
       - name: pure
         if: ${{ matrix.kind == 'extras' && !cancelled() }}
         run: /usr/bin/time -f 'pure_s=%e' -a -o "$METRICS" contrib/node/check-pure.sh
+
+      - name: shared
+        if: ${{ matrix.kind == 'extras' && !cancelled() }}
+        run: /usr/bin/time -f 'shared_s=%e' -a -o "$METRICS" contrib/node/check-shared.sh
 
       - name: planted
         if: ${{ matrix.kind == 'extras' && !cancelled() && hashFiles('dashd-chainstate/tests/crash_planted.rs') != '' }}
