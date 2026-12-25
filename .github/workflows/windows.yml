@@ -32,7 +32,12 @@ on:
         type: string
         default: ""
       gdb:
-        description: "With runs: start each test binary under gdb, which stops at its first access violation"
+        description: "Start each test binary, or without runs rdashd in place of the smoke test, under gdb, which stops at the first access violation"
+        required: false
+        type: boolean
+        default: false
+      pageheap:
+        description: "With gdb and runs: Windows gives each heap block a page of its own, so a write past its end or a use after its release stops there. Takes much memory"
         required: false
         type: boolean
         default: false
@@ -45,6 +50,29 @@ env:
   CARGO_NET_RETRY: "10"
   CARGO_PROFILE_DEV_DEBUG: "0"
   RUST_BACKTRACE: "1"
+  # With the input gdb. One gdb script for each line, so that a line that fails does not end the others. The
+  # registers and winpthreads' keys come before the stacks: BL-1412, a thread-local destructor at a thread's end.
+  GDB_LINES: |
+    set pagination off
+    set width 0
+    set print thread-events off
+    handle SIGSEGV stop print nopass
+    run
+    echo == the thread that stopped\n
+    info registers
+    x/4i $pc
+    x/16ga $rdi
+    p/d *(unsigned int*)&_pthread_key_max
+    x/8ga *(void***)&_pthread_key_dest
+    info symbol ((void**)*(void***)&_pthread_key_dest)[0]
+    info symbol ((void**)*(void***)&_pthread_key_dest)[1]
+    info symbol ((void**)*(void***)&_pthread_key_dest)[2]
+    info symbol ((void**)*(void***)&_pthread_key_dest)[3]
+    bt
+    echo == all threads\n
+    thread apply all -c bt
+    info sharedlibrary
+    kill
 
 jobs:
   build:
@@ -166,6 +194,7 @@ jobs:
           path: ours
 
       - name: Dash Core
+        if: ${{ !inputs.gdb }}
         run: |
           v=$(sed -n 's/.*\(dashcore-[0-9.]*-win64\.zip\).*/\1/p' contrib/node/system-smoke.py | sort -u)
           [ "$(grep -c . <<< "$v")" = 1 ] || { echo "::error::no single Core zip named in system-smoke.py"; exit 1; }
@@ -174,6 +203,7 @@ jobs:
           echo "CORE_ZIP=$v" >> "$GITHUB_ENV"
 
       - name: system-smoke.py
+        if: ${{ !inputs.gdb }}
         run: |
           rc=0 t0=$SECONDS
           python -u contrib/node/system-smoke.py --ours ours --core "$CORE_ZIP" --default-datadir 2>&1 | tee smoke.log || rc=${PIPESTATUS[0]}
@@ -181,6 +211,64 @@ jobs:
           echo "SUITE rc=$rc ok_lines=$n wall_s=$((SECONDS - t0)) on $(cmd //c ver | tr -d '\r\n')"
           [ "$rc" -eq 0 ] || exit "$rc"
           [ "$n" -gt 0 ] || { echo "::error::no check ran"; exit 1; }
+
+      # Two nodes, one mining for the other, started and stopped in turn, with system-smoke.py's own arguments.
+      - name: rdashd under gdb
+        if: ${{ inputs.gdb }}
+        shell: python -u {0}
+        run: |
+          import importlib.util, os, shutil, sys
+          from pathlib import Path
+          sys.stdout.reconfigure(encoding="utf-8", errors="replace", newline="\n")
+          spec = importlib.util.spec_from_file_location("smoke", "contrib/node/system-smoke.py")
+          smoke = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(smoke)
+          temp = Path(os.environ["RUNNER_TEMP"])
+          gdb = shutil.which("gdb") or next((g for g in (r"C:\mingw64\bin\gdb.exe", r"C:\msys64\mingw64\bin\gdb.exe") if os.path.exists(g)), None)
+          if not gdb:
+              sys.exit("::error::no gdb on this runner")
+          under = [gdb, "-batch"]
+          for i, line in enumerate(os.environ["GDB_LINES"].splitlines()):
+              under += ["-x", str(temp / f"under{i}.gdb")]
+              Path(under[-1]).write_text(line + "\n")
+
+          class Node(smoke.Node):
+              def args(self):
+                  return [*under, "--args", *super().args()]
+
+          ours = Path("ours/rdashd.exe").resolve()
+          miner = Node(ours, temp / "miner", "-connect=0")
+          node = Node(ours, temp / "node", f"-connect=127.0.0.1:{miner.port}")
+          good = sessions = 0
+          for round in range(5):
+              problem = None
+              try:
+                  miner.start()
+                  miner("generatetoaddress", 120, miner("decodescript", "51")["p2sh"])
+                  node.start()
+                  smoke.wait("the node syncs", lambda: smoke.tip(node) == smoke.tip(miner))
+                  node("stop")
+                  miner("stop")
+              except Exception as e:
+                  problem = f"{type(e).__name__}: {str(e)[:300]}"
+              for name, each in (("miner", miner), ("node", node)):
+                  if each.process is None:
+                      continue
+                  try:
+                      each.process.wait(300)
+                  except smoke.subprocess.TimeoutExpired:
+                      print(f"error: round {round}, {name}: gdb was not through after 300 s")
+                      smoke.subprocess.run(["taskkill", "/F", "/T", "/PID", str(each.process.pid)])
+                  said = each.said()
+                  each.process, sessions = None, sessions + 1
+                  normal = "exited normally]" in said
+                  good += normal
+                  print(f"== round {round}, {name}: " + ("exited normally" if normal else "did NOT exit normally:\n" + said))
+              if problem:
+                  print(f"error: round {round}: {problem}")
+                  break
+          print(f"SUITE sessions={sessions} normal={good} of 10, rdashd under gdb")
+          sys.exit(good != 10)
 
   test:
     name: Test
@@ -210,6 +298,7 @@ jobs:
         shell: python -u {0}
         env:
           UNDER_GDB: ${{ inputs.gdb }}
+          PAGE_HEAP: ${{ inputs.pageheap }}
         run: |
           import json, os, queue, re, shutil, subprocess, sys, threading, time, winreg
           sys.stdout.reconfigure(encoding="utf-8", errors="replace", newline="\n")
@@ -236,13 +325,16 @@ jobs:
                   winreg.SetValueEx(k, "DontShowUI", 0, winreg.REG_DWORD, 1)
 
           # Under gdb from the start: also an access violation that the program would survive ends it, with the stacks.
-          under = os.path.join(os.environ["RUNNER_TEMP"], "under.gdb") if os.environ["UNDER_GDB"] == "true" else None
-          if under:
+          under = []
+          if os.environ["UNDER_GDB"] == "true":
               if not gdb:
                   sys.exit("::error::no gdb on this runner")
-              with open(under, "w") as f:
-                  f.write("set pagination off\nset width 0\nset print thread-events off\nhandle SIGSEGV stop print nopass\nrun\n"
-                          "echo == the thread that stopped\\n\nbt\necho == all threads\\n\nthread apply all -c bt\ninfo sharedlibrary\nkill\n")
+              under = [gdb, "-batch"]
+              for i, line in enumerate(os.environ["GDB_LINES"].splitlines()):
+                  under += ["-x", os.path.join(os.environ["RUNNER_TEMP"], f"under{i}.gdb")]
+                  with open(under[-1], "w") as f:
+                      f.write(line + "\n")
+              under.append("--args")
 
           # A test binary that is through but does not end, or whose child keeps its output open: says which
           # of the two, shows its processes and stacks, and ends them.
@@ -299,8 +391,12 @@ jobs:
               for t in part["tests"]:
                   print(f"     Running {t['exe']} ({t['crate']})")
                   env = {**os.environ, "CARGO_MANIFEST_DIR": f"{plan['top']}/{t['crate']}", "TEMP": temp, "TMP": temp}
-                  start = [gdb, "-batch", "-x", under, "--args"] if under else []
-                  p = subprocess.Popen([*start, os.path.join(tests, *t["exe"].split("/")), *part["pass"]], cwd=os.path.join(top, t["crate"]), env=env,
+                  if os.environ["PAGE_HEAP"] == "true":
+                      key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options" + "\\" + os.path.basename(t["exe"])
+                      with winreg.CreateKey(winreg.HKEY_LOCAL_MACHINE, key) as k:
+                          winreg.SetValueEx(k, "GlobalFlag", 0, winreg.REG_DWORD, 0x02000000)
+                          winreg.SetValueEx(k, "PageHeapFlags", 0, winreg.REG_DWORD, 3)
+                  p = subprocess.Popen([*under, os.path.join(tests, *t["exe"].split("/")), *part["pass"]], cwd=os.path.join(top, t["crate"]), env=env,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
                                        creationflags=subprocess.CREATE_DEFAULT_ERROR_MODE)  # the runner's turns the debugger off
                   lines = queue.Queue()
