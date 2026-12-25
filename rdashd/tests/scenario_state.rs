@@ -1,0 +1,433 @@
+//! NFR-CEQ-08's InstantSend scenarios and superblocks, live: the inputs dashd was recorded with
+//! (LK1b's IS1 to IS4 and GV1b's R6 to R10) go to the pinned dashd and to rdashd, two processes
+//! told the same at the same mock time, and after every recorded observation the consensus state of
+//! the two is the same: the coins' `hash_serialized_2` and `muhash`, the masternode list with every
+//! field, the mined quorum commitments, the deployments, the chain tips and their status, and of
+//! each block of the scenario its standing and ChainLock. The locks, the governance objects and
+//! the mempool are compared with them.
+//!
+//! What the recordings say of the verdicts, the tip, the locks and the votes must hold on both
+//! nodes too, so two nodes that miss a scenario in the same way fail.
+//!
+//! `generate` is not run: a block one node mines is not the other's. The recording submits each
+//! mined block again, which is how both nodes get it; there dashd's `duplicate` is a first
+//! acceptance.
+#![cfg(unix)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use common::RetainedHome;
+use common::mine::parse_hex;
+use common::net::{Binary, Node, scaled};
+use common::peer::Peer;
+use serde_json::{Value, json};
+
+const LOCKS: &str = "../dashd-node/tests/fixtures/lk1b-dashd-v24.0.6";
+const SUPERBLOCKS: &str = "../dashd-governance/tests/fixtures/dashd-v24.0.0";
+
+/// The recorder's options that shape a node's chain or its answers; the rest are its ports, logs
+/// and connections.
+const KEPT: [&str; 6] =
+    ["-dip3params", "-testactivationheight", "-budgetparams", "-llmqtest", "-txindex", "-minimum"];
+
+fn fixture(dir: &str, file: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(dir).join(file)
+}
+
+fn bootstrap(dir: &str, name: &str) -> Vec<String> {
+    let mut text = String::new();
+    let file = std::fs::File::open(fixture(dir, "bootstrap.json.gz")).unwrap();
+    flate2::read::GzDecoder::new(file).read_to_string(&mut text).unwrap();
+    let json: Value = serde_json::from_str(&text).unwrap();
+    let chain = if name.starts_with("R7-") {
+        &json["chainlock"]
+    } else {
+        &json
+    };
+    serde_json::from_value(chain["blocks"].clone()).unwrap()
+}
+
+/// `method`'s result, or its error as an object.
+fn ask(node: &Node, method: &str, params: &Value) -> Value {
+    match node.try_call(method, &params.to_string()) {
+        Ok(result) => serde_json::from_str(&result.write()).unwrap(),
+        Err(e) => json!({"error": {"code": e.code, "message": e.message}}),
+    }
+}
+
+/// `list` in an order of its own: Core gives these in the order of a hash map or of pointers.
+fn sorted(mut list: Value) -> Value {
+    if let Some(items) = list.as_array_mut() {
+        let hash = |v: &Value| v.get("hash").or(v.get("proTxHash")).unwrap_or(v).to_string();
+        items.sort_by_key(hash);
+    }
+    list
+}
+
+fn without(mut object: Value, keys: &[&str]) -> Value {
+    for key in keys {
+        object.as_object_mut().unwrap().remove(*key).unwrap_or_else(|| panic!("no {key}"));
+    }
+    object
+}
+
+type State = BTreeMap<&'static str, Value>;
+
+struct Pair {
+    name: String,
+    /// dashd, then rdashd.
+    nodes: [Node; 2],
+    peers: Vec<Peer>,
+    /// The blocks the scenario asked for, and the transactions whose locks it follows.
+    blocks: Vec<String>,
+    txids: Value,
+    comparisons: usize,
+}
+
+impl Pair {
+    fn start(name: &str, home: &RetainedHome, args: &[&str], mocktime: u64) -> Pair {
+        let nodes = [Binary::dashd(), Binary::rdashd()];
+        let mut index = 0;
+        let nodes = nodes.map(|binary| {
+            let mut node = Node::new(&binary, home, index, args);
+            index += 1;
+            node.blocksonly = false;
+            node.start_with(Some(mocktime), &[]);
+            node
+        });
+        Pair {
+            name: name.to_owned(),
+            nodes,
+            peers: Vec::new(),
+            blocks: Vec::new(),
+            txids: json!([]),
+            comparisons: 0,
+        }
+    }
+
+    /// `method` on both nodes, which must answer the same.
+    fn both(&self, method: &str, params: &Value) -> Value {
+        let [theirs, ours] = [0, 1].map(|i| ask(&self.nodes[i], method, params));
+        assert_eq!(theirs, ours, "{}: {method}: dashd, rdashd", self.name);
+        theirs
+    }
+
+    /// Waits until both nodes answer the query `method` alike, and as `recorded` if given.
+    fn query(&self, method: &str, params: &Value, recorded: Option<&Value>) {
+        let deadline = Instant::now() + scaled(60);
+        loop {
+            let [theirs, ours] = [0, 1].map(|i| ask(&self.nodes[i], method, params));
+            if theirs == ours && recorded.is_none_or(|r| *r == theirs) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{}: {method}:\n  dashd  {theirs}\n  rdashd {ours}\n  recorded {recorded:?}",
+                self.name
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn state(&self, node: &Node) -> State {
+        let get = |method: &str, params: Value| ask(node, method, &params);
+        let chain = get("getblockchaininfo", json!([]));
+        let best = chain["bestblockhash"].clone();
+        let blocks = self.blocks.iter().map(|b| get("getblock", json!([b, 1]))).collect();
+        BTreeMap::from([
+            ("chain", without(chain, &["size_on_disk", "verificationprogress"])),
+            ("tips", sorted(get("getchaintips", json!([])))),
+            (
+                "coins",
+                without(get("gettxoutsetinfo", json!(["hash_serialized_2"])), &["disk_size"]),
+            ),
+            ("muhash", without(get("gettxoutsetinfo", json!(["muhash"])), &["disk_size"])),
+            ("masternodes", sorted(get("protx", json!(["list", "registered", true])))),
+            ("quorums", get("quorum", json!(["listextended"]))),
+            ("tip", get("getblock", json!([best, 2]))),
+            ("blocks", Value::Array(blocks)),
+            ("bestchainlock", get("getbestchainlock", json!([]))),
+            ("islocks", get("getislocks", json!([self.txids]))),
+            ("mempool", sorted(get("getrawmempool", json!([])))),
+            ("sync", get("mnsync", json!(["status"]))),
+            ("governance", get("getgovernanceinfo", json!([]))),
+            ("objects", get("gobject", json!(["list", "all"]))),
+        ])
+    }
+
+    /// The parts of the state the nodes differ in, and of what was recorded those a node lacks.
+    fn differences(&self, recorded: &[(&'static str, &'static str, Value)]) -> Vec<String> {
+        let [theirs, ours] = [0, 1].map(|i| self.state(&self.nodes[i]));
+        let mut out: Vec<String> = theirs
+            .iter()
+            .filter(|(part, value)| ours[*part] != **value)
+            .map(|(part, value)| format!("{part}:\n  dashd  {value}\n  rdashd {}", ours[part]))
+            .collect();
+        for (part, pointer, want) in recorded {
+            for (who, state) in [("dashd", &theirs), ("rdashd", &ours)] {
+                let got = state[part].pointer(pointer).unwrap_or(&Value::Null);
+                if got != want {
+                    out.push(format!("{part}{pointer}: {who} {got}\n  recorded {want}"));
+                }
+            }
+        }
+        out
+    }
+
+    /// Waits for both nodes to be in one state that has what was `recorded`: locks, votes and
+    /// scheduled work arrive after the call that brings them.
+    fn compare(&mut self, at: &str, recorded: &[(&'static str, &'static str, Value)]) {
+        let deadline = Instant::now() + scaled(60);
+        loop {
+            let differences = self.differences(recorded);
+            if differences.is_empty() {
+                self.comparisons += 1;
+                return;
+            }
+            assert!(Instant::now() < deadline, "{} {at}:\n{}", self.name, differences.join("\n"));
+            for peer in &mut self.peers {
+                peer.answer();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn bootstrap(&self, blocks: &[String]) {
+        for block in blocks {
+            assert_eq!(self.both("submitblock", &json!([block])), Value::Null);
+        }
+    }
+
+    /// Sends the message to both nodes; an `inv` the recorded dashd `answered` with `getdata` is
+    /// waited for until each node has asked for all of it.
+    fn send(&mut self, command: &str, payload: &[u8], answered: bool) {
+        for peer in &mut self.peers {
+            let from = peer.requests.len();
+            peer.send(command, payload.to_vec());
+            peer.sync_with_ping();
+            if command == "inv" && answered {
+                assert_eq!(payload.len(), 1 + 36 * usize::from(payload[0]), "an inv");
+                let wanted: Vec<&[u8]> = payload[1..].chunks(36).map(|i| &i[4..]).collect();
+                peer.answer_until("the getdata", 60, |p| {
+                    wanted.iter().all(|w| p.requests[from..].iter().any(|r| r.hash[..] == **w))
+                });
+            }
+        }
+    }
+
+    fn stop(mut self) -> usize {
+        self.peers.clear();
+        for node in &mut self.nodes {
+            node.stop();
+        }
+        self.comparisons
+    }
+}
+
+/// What `check is` recorded that both nodes must have. After a restart the mempool is dashd's
+/// reload of it, which IS3b does not test (`PROVENANCE.md`).
+fn locks_recorded(check: &Value) -> Vec<(&'static str, &'static str, Value)> {
+    let mut out = vec![
+        ("chain", "/bestblockhash", check["best"]["hash"].clone()),
+        ("chain", "/initialblockdownload", check["ibd"].clone()),
+        ("tips", "", sorted(check["tips"].clone())),
+        ("islocks", "", check["islocks"].clone()),
+        ("bestchainlock", "", check["bestchainlock"].clone()),
+    ];
+    if check["label"] != "restart" {
+        out.push(("mempool", "", sorted(check["mempool"].clone())));
+    }
+    out
+}
+
+/// What `check gobject` recorded that both nodes must have: the tip, the objects and the votes
+/// that decide each one.
+fn governance_recorded(check: &Value) -> Vec<(&'static str, &'static str, Value)> {
+    vec![
+        ("chain", "/bestblockhash", check["chain"]["bestblockhash"].clone()),
+        ("governance", "/nextsuperblock", check["budget"]["height"].clone()),
+        ("objects", "", check["objects"].clone()),
+    ]
+}
+
+/// Tells both nodes what the recording `name` tells dashd and compares them at each of its
+/// observations; returns how often.
+fn replay(dir: &str, name: &str) -> usize {
+    let text = std::fs::read_to_string(fixture(dir, &format!("{name}.txt"))).unwrap();
+    let lines: Vec<&str> = text.lines().filter(|l| !l.starts_with("log ")).collect();
+    let args = lines.iter().find_map(|l| l.strip_prefix("# args: ")).unwrap();
+    let args: Vec<&str> =
+        args.split(' ').filter(|a| KEPT.iter().any(|k| a.starts_with(k))).collect();
+    let blocks = bootstrap(dir, name);
+    let home = RetainedHome::new("scenario-state");
+    let field = |line: &str, i: usize| line.split(' ').nth(i).unwrap().to_owned();
+    let mocktime: u64 =
+        lines.iter().find_map(|l| l.strip_prefix("mocktime ")).unwrap().parse().unwrap();
+    let mut pair = Pair::start(name, &home, &args, mocktime);
+    if dir == SUPERBLOCKS {
+        pair.bootstrap(&blocks);
+    }
+    // `getislocks` was asked for the locked transaction, then for its rival.
+    let checks: Vec<Value> = lines
+        .iter()
+        .filter_map(|l| l.strip_prefix("check is "))
+        .map(|c| serde_json::from_str(c).unwrap())
+        .collect();
+    if let Some(check) = checks.first() {
+        let locked = checks.iter().find_map(|c| c["islocks"][0]["txid"].as_str());
+        let mut txids: Vec<&String> = check["txs"].as_object().unwrap().keys().collect();
+        txids.sort_by_key(|t| Some(t.as_str()) != locked);
+        pair.txids = json!(txids);
+    }
+    let mut answer = Value::Null;
+    let mut mined = 0;
+    for (i, line) in lines.iter().enumerate() {
+        let rest = line.split_once(' ').map_or("", |(_, rest)| rest);
+        match line.split(' ').next().unwrap() {
+            "#" | "" | "<" | "mocktime" | "rand" => {}
+            "bootstrap" => pair.bootstrap(&blocks[..rest.parse().unwrap()]),
+            "ibd" => {
+                for node in &pair.nodes {
+                    let info = ask(node, "getblockchaininfo", &json!([]));
+                    assert_eq!(info["initialblockdownload"], rest == "1", "{name}: {line}");
+                }
+            }
+            "time" => {
+                pair.both("setmocktime", &json!([rest.parse::<u64>().unwrap()]));
+            }
+            "mockscheduler" => {
+                pair.both("mockscheduler", &json!([rest.parse::<u64>().unwrap()]));
+                pair.peers.iter_mut().for_each(Peer::sync_with_ping);
+            }
+            "accept" => {
+                assert_eq!(rest, "1", "{name}: one peer");
+                let version =
+                    lines[i..].iter().find_map(|l| l.strip_prefix("> 1 version ")).unwrap();
+                pair.peers = pair
+                    .nodes
+                    .iter()
+                    .map(|n| Peer::dial_version(n.p2p_port, false, parse_hex(version)))
+                    .collect();
+            }
+            ">" => {
+                let command = field(line, 2);
+                if !["version", "verack", "pong"].contains(&command.as_str()) {
+                    let mut replies = lines[i + 1..].iter().take_while(|l| l.starts_with("< "));
+                    let answered = replies.any(|l| l.starts_with("< 1 getdata "));
+                    pair.send(&command, &parse_hex(&field(line, 3)), answered);
+                }
+            }
+            "mnsync" => answer = pair.both("mnsync", &json!([rest])),
+            "invalidateblock" => answer = pair.both("invalidateblock", &json!([rest])),
+            "reconsiderblock" => answer = pair.both("reconsiderblock", &json!([rest])),
+            "generate" => mined = field(line, 1).parse().unwrap(),
+            "submitblock" => {
+                answer = pair.both("submitblock", &json!([rest]));
+                if mined > 0 {
+                    mined -= 1;
+                    assert_eq!(answer, Value::Null, "{name}: a mined block");
+                    answer = "duplicate".into();
+                }
+            }
+            "restart" => {
+                pair.peers.clear();
+                let extra: Vec<String> = rest.split_whitespace().map(str::to_owned).collect();
+                for node in &mut pair.nodes {
+                    node.stop();
+                    node.start_with(Some(mocktime), &extra);
+                }
+            }
+            "check" => {
+                let (kind, check) = rest.split_once(' ').unwrap();
+                let check: Value = serde_json::from_str(check).unwrap();
+                let label = check["label"].as_str().unwrap_or_default().to_owned();
+                match kind {
+                    "score" => {}
+                    "is" => pair.compare(&label, &locks_recorded(&check)),
+                    "gobject" => pair.compare(&label, &governance_recorded(&check)),
+                    "rpc" => match check["method"].as_str().unwrap() {
+                        "mnsync" | "submitblock" | "invalidateblock" | "reconsiderblock" => {
+                            assert_eq!(answer, check["result"], "{name}: {}", check["method"]);
+                        }
+                        "getblock" => {
+                            let hash = check["params"][0].as_str().unwrap();
+                            if !pair.blocks.iter().any(|b| b == hash) {
+                                pair.blocks.push(hash.to_owned());
+                            }
+                            let got = pair.both("getblock", &json!([hash, 1]));
+                            for key in ["height", "confirmations", "chainlock"] {
+                                assert_eq!(got[key], check["result"][key], "{name}: {hash} {key}");
+                            }
+                            pair.compare(hash, &[]);
+                        }
+                        "generatetodescriptor" => {}
+                        method => {
+                            let same = ["getbestchainlock", "getrawmempool", "spork", "quorum"];
+                            let recorded = same.contains(&method).then_some(&check["result"]);
+                            pair.query(method, &check["params"], recorded);
+                        }
+                    },
+                    kind => panic!("{name}: check {kind}"),
+                }
+            }
+            record => panic!("{name}: {record}"),
+        }
+    }
+    assert_eq!(mined, 0, "{name}: mined blocks not submitted");
+    pair.stop()
+}
+
+macro_rules! scenarios {
+    ($($test:ident: $dir:ident $name:literal, $comparisons:literal;)*) => {$(
+        #[test]
+        fn $test() {
+            assert_eq!(replay($dir, $name), $comparisons, "{}: comparisons", $name);
+        }
+    )*};
+}
+
+scenarios! {
+    is1_a_block_against_a_lock_is_refused: LOCKS "IS1", 0;
+    is2_a_chainlocked_block_removes_the_lock: LOCKS "IS2", 0;
+    is3_in_initial_sync_no_lock_is_taken: LOCKS "IS3", 0;
+    is3b_in_initial_sync_a_stored_lock_stops_no_block: LOCKS "IS3b", 0;
+    is4_the_lock_is_gone_though_the_payee_fails: LOCKS "IS4", 0;
+    r6_a_superblock_pays_its_trigger: SUPERBLOCKS "R6", 0;
+    r6_the_trigger_with_more_votes_is_paid: SUPERBLOCKS "R6-rank", 0;
+    r6_a_tie_goes_to_the_lower_hash: SUPERBLOCKS "R6-tie", 0;
+    r7_unsynced_only_the_bounds_hold: SUPERBLOCKS "R7", 0;
+    r7_a_chainlocked_block_skips_the_check: SUPERBLOCKS "R7-chainlocked", 0;
+    r7_without_the_chainlock_it_is_refused: SUPERBLOCKS "R7-control", 0;
+    r8_reorgs_across_a_superblock: SUPERBLOCKS "R8", 0;
+    r8_a_reorg_below_the_trigger: SUPERBLOCKS "R8-future", 0;
+    r9_a_restart_keeps_the_trigger: SUPERBLOCKS "R9", 0;
+    r10_changed_keys_drop_their_votes: SUPERBLOCKS "R10", 0;
+}
+
+/// A control: a block only dashd was given shows in each part of the state it changes.
+#[test]
+fn a_block_one_node_lacks_shows_in_the_comparison() {
+    let blocks = bootstrap(SUPERBLOCKS, "R6");
+    let home = RetainedHome::new("scenario-state-control");
+    let args = [
+        "-dip3params=2:2",
+        "-testactivationheight=v20@100",
+        "-testactivationheight=mn_rr@100",
+        "-budgetparams=10:10:10",
+    ];
+    let mut pair = Pair::start("control", &home, &args, 1_700_002_490);
+    let (last, shared) = blocks.split_last().unwrap();
+    pair.bootstrap(shared);
+    pair.compare("shared", &[]);
+    assert_eq!(ask(&pair.nodes[0], "submitblock", &json!([last])), Value::Null);
+    let differences = pair.differences(&[]).join("\n");
+    for part in ["chain", "tips", "coins", "muhash", "masternodes", "tip"] {
+        assert!(differences.contains(&format!("{part}:\n")), "{part} is alike:\n{differences}");
+    }
+    pair.stop();
+}
