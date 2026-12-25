@@ -1,0 +1,2 @@
+#!/bin/sh
+exec rdashd -datadir="$HOME/.dashcore" "$@"
