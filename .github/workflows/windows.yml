@@ -83,6 +83,9 @@ jobs:
               raise SystemExit("::error::check-windows.sh exports no variables")
           env = subprocess.run(["bash", "-euc", "".join(lines) + "env -0"], check=True, stdout=subprocess.PIPE, text=True).stdout
           env = dict(v.split("=", 1) for v in env.split("\0") if v)
+          # cargo test's options that take the next word; any other word before `--` is the test filter.
+          valued = {"-p", "--package", "--exclude", "--test", "--bin", "--example", "--bench", "-F", "--features", "-j", "--jobs",
+                    "--profile", "--target", "--target-dir", "--manifest-path", "--message-format", "--color", "--config", "-Z"}
           parts = []
           for i, run in enumerate(os.environ["RUNS"].split(";"), 1):
               args = run.split()
@@ -104,7 +107,8 @@ jobs:
                       tests.append({"exe": name, "crate": os.path.relpath(os.path.dirname(m["manifest_path"]), top)})
               if not tests:
                   raise SystemExit(f"::error::list {i} has no test binary")
-              parts.append({"args": " ".join(args), "pass": args[cut + 1:], "tests": tests})
+              names = [a for before, a in zip(["", *args], args[:cut]) if not a.startswith("-") and before not in valued]
+              parts.append({"args": " ".join(args), "pass": names + args[cut + 1:], "tests": tests})
           json.dump({"top": top, "parts": parts}, open("tests/plan.json", "w"))
 
       - name: Tests for the Windows job
@@ -227,12 +231,25 @@ jobs:
                   if q["ProcessId"] in tree or len(tree) == 1 and p.poll() is not None:
                       print(f"process {q['ProcessId']}, parent {q['ParentProcessId']}: {q['CommandLine']}")
               gdb = shutil.which("gdb") or next((g for g in (r"C:\mingw64\bin\gdb.exe", r"C:\msys64\mingw64\bin\gdb.exe") if os.path.exists(g)), None)
-              if p.poll() is None:
-                  # A file: the runner's gdb is a launcher that splits an argument at its spaces.
-                  script = os.path.join(os.environ["RUNNER_TEMP"], "stacks.gdb")
+              if p.poll() is None and not gdb:
+                  print("no gdb on this runner")
+              elif p.poll() is None:
+                  # A file: the runner's gdb is a launcher that splits an argument at its spaces. The first thread
+                  # comes first, and `echo` flushes, so that a gdb that is too slow still leaves something.
+                  script, log = (os.path.join(os.environ["RUNNER_TEMP"], "stacks." + e) for e in ("gdb", "txt"))
                   with open(script, "w") as f:
-                      f.write("set pagination off\nset width 0\nthread apply all bt\n")
-                  print(tell([gdb, "-p", str(p.pid), "-batch", "-x", script]) if gdb else "no gdb on this runner")
+                      f.write("set pagination off\nset width 0\n")
+                      for what in ("thread apply 1 -c bt", "info threads", "thread apply all -c bt"):
+                          f.write(f"echo == {what}\\n\n{what}\necho \\n\n")
+                  with open(log, "wb") as f:
+                      g = subprocess.Popen([gdb, "-p", str(p.pid), "-batch", "-x", script], stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
+                      try:
+                          g.wait(600)
+                      except subprocess.TimeoutExpired:
+                          print("gdb was not through after 600 s; what it had:")
+                          print(tell(["taskkill", "/F", "/T", "/PID", str(g.pid)]).strip())
+                  with open(log, encoding="utf-8", errors="replace") as f:
+                      print(f.read())
               for pid in reversed(tree):
                   if pid != p.pid or p.poll() is None:
                       print(tell(["taskkill", "/F", "/PID", str(pid)]).strip())
