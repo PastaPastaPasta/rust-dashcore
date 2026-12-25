@@ -204,7 +204,7 @@ jobs:
       - name: test
         shell: python -u {0}
         run: |
-          import json, os, queue, re, shutil, subprocess, sys, threading, time
+          import json, os, queue, re, shutil, subprocess, sys, threading, time, winreg
           sys.stdout.reconfigure(encoding="utf-8", errors="replace", newline="\n")
 
           def tell(args, limit=120):
@@ -213,6 +213,18 @@ jobs:
               except (OSError, subprocess.TimeoutExpired) as e:
                   out = str(e).encode()
               return out.decode("utf-8", "replace")
+
+          gdb = shutil.which("gdb") or next((g for g in (r"C:\mingw64\bin\gdb.exe", r"C:\msys64\mingw64\bin\gdb.exe") if os.path.exists(g)), None)
+
+          # Windows starts this debugger on a process that crashes, and it writes the stacks to crash.txt.
+          crash = os.path.join(os.environ["RUNNER_TEMP"], "crash.txt")
+          if gdb:
+              script = os.path.join(os.environ["RUNNER_TEMP"], "crash.gdb")
+              with open(script, "w") as f:
+                  f.write("set pagination off\nset width 0\nset logging file " + crash.replace("\\", "/") + "\nset logging redirect on\nset logging enabled on\nthread apply all -c bt\n")
+              with winreg.CreateKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\AeDebug") as k:
+                  winreg.SetValueEx(k, "Debugger", 0, winreg.REG_SZ, f'"{gdb}" -p %ld -batch -x {script}')
+                  winreg.SetValueEx(k, "Auto", 0, winreg.REG_SZ, "1")
 
           # A test binary that is through but does not end, or whose child keeps its output open: says which
           # of the two, shows its processes and stacks, and ends them.
@@ -230,7 +242,6 @@ jobs:
               for q in procs:
                   if q["ProcessId"] in tree or len(tree) == 1 and p.poll() is not None:
                       print(f"process {q['ProcessId']}, parent {q['ParentProcessId']}: {q['CommandLine']}")
-              gdb = shutil.which("gdb") or next((g for g in (r"C:\mingw64\bin\gdb.exe", r"C:\msys64\mingw64\bin\gdb.exe") if os.path.exists(g)), None)
               if p.poll() is None and not gdb:
                   print("no gdb on this runner")
               elif p.poll() is None:
@@ -294,6 +305,10 @@ jobs:
                   if p.returncode:
                       print(f"error: {t['exe']} ended with {p.returncode:#x}")
                       rcs.append(p.returncode)
+                      if os.path.exists(crash):
+                          with open(crash, encoding="utf-8", errors="replace") as f:
+                              print(f.read())
+                          os.remove(crash)
               print(f"SUITE rc={len(rcs)} passed={n[0]} failed={n[1]} ignored={n[2]} binaries={len(part['tests'])} wall_s={time.time() - t0:.0f} on Windows, args: {part['args']}")
               for line in sorted(set(failed)):
                   print("SUITE " + line)
