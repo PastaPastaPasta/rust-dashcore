@@ -1393,6 +1393,12 @@ jobs:
           du -sh target
           df -h /
 
+      # Before the strip step, which removes the binary. The condition is for snapshots of older heads.
+      - name: Run rdashd under launchd
+        if: ${{ hashFiles('contrib/node/release/launchd-smoke.sh') != '' }}
+        timeout-minutes: 5
+        run: contrib/node/release/launchd-smoke.sh target/debug/rdashd
+
       - name: Strip the macOS dependency cache
         id: strip
         if: steps.restore.outputs.cache-hit != 'true' && github.ref_name == github.event.repository.default_branch
