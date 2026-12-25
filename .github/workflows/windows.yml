@@ -31,6 +31,11 @@ on:
         required: false
         type: string
         default: ""
+      gdb:
+        description: "With runs: start each test binary under gdb, which stops at its first access violation"
+        required: false
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -203,6 +208,8 @@ jobs:
 
       - name: test
         shell: python -u {0}
+        env:
+          UNDER_GDB: ${{ inputs.gdb }}
         run: |
           import json, os, queue, re, shutil, subprocess, sys, threading, time, winreg
           sys.stdout.reconfigure(encoding="utf-8", errors="replace", newline="\n")
@@ -227,6 +234,15 @@ jobs:
                   winreg.SetValueEx(k, "Auto", 0, winreg.REG_SZ, "1")
               with winreg.CreateKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\Windows Error Reporting") as k:
                   winreg.SetValueEx(k, "DontShowUI", 0, winreg.REG_DWORD, 1)
+
+          # Under gdb from the start: also an access violation that the program would survive ends it, with the stacks.
+          under = os.path.join(os.environ["RUNNER_TEMP"], "under.gdb") if os.environ["UNDER_GDB"] == "true" else None
+          if under:
+              if not gdb:
+                  sys.exit("::error::no gdb on this runner")
+              with open(under, "w") as f:
+                  f.write("set pagination off\nset width 0\nset print thread-events off\nhandle SIGSEGV stop print nopass\nrun\n"
+                          "echo == the thread that stopped\\n\nbt\necho == all threads\\n\nthread apply all -c bt\ninfo sharedlibrary\nkill\n")
 
           # A test binary that is through but does not end, or whose child keeps its output open: says which
           # of the two, shows its processes and stacks, and ends them.
@@ -283,29 +299,35 @@ jobs:
               for t in part["tests"]:
                   print(f"     Running {t['exe']} ({t['crate']})")
                   env = {**os.environ, "CARGO_MANIFEST_DIR": f"{plan['top']}/{t['crate']}", "TEMP": temp, "TMP": temp}
-                  p = subprocess.Popen([os.path.join(tests, *t["exe"].split("/")), *part["pass"]], cwd=os.path.join(top, t["crate"]), env=env,
+                  start = [gdb, "-batch", "-x", under, "--args"] if under else []
+                  p = subprocess.Popen([*start, os.path.join(tests, *t["exe"].split("/")), *part["pass"]], cwd=os.path.join(top, t["crate"]), env=env,
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
                                        creationflags=subprocess.CREATE_DEFAULT_ERROR_MODE)  # the runner's turns the debugger off
                   lines = queue.Queue()
                   threading.Thread(target=lambda p=p, lines=lines: ([lines.put(l) for l in p.stdout], lines.put(None)), daemon=True).start()
-                  ended = False
+                  ended = done = False
                   try:
-                      while (line := lines.get(timeout=60 if ended else None)) is not None:
+                      while (line := lines.get(timeout=(600 if under else 60) if ended else None)) is not None:
                           line = line.rstrip("\r\n")
                           print(line)
                           if m := re.match(r"test result: .*? (\d+) passed; (\d+) failed; (\d+) ignored", line):
                               n = [a + int(b) for a, b in zip(n, m.groups())]
                               ended = True
+                          elif re.match(r"\[Inferior 1 \(process \d+\) exited normally\]", line):
+                              done = True
                           elif re.match(r"test .* FAILED$", line):
                               failed.append(line)
                       p.wait(60)
                   except (queue.Empty, subprocess.TimeoutExpired):
-                      print(f"error: {t['exe']} did not end within 60 s of its last line")
+                      print(f"error: {t['exe']} did not end within {600 if under else 60} s of its last line")
                       failed.append(f"{t['exe']} did not end")
                       rcs.append(1)
                       stop(p)
                       continue
-                  if p.returncode:
+                  if under and not done:
+                      print(f"error: {t['exe']} did not exit normally under gdb")
+                      rcs.append(1)
+                  elif p.returncode and not under:
                       print(f"error: {t['exe']} ended with {p.returncode:#x}")
                       rcs.append(p.returncode)
                       if os.path.exists(crash):
