@@ -221,10 +221,12 @@ jobs:
           if gdb:
               script = os.path.join(os.environ["RUNNER_TEMP"], "crash.gdb")
               with open(script, "w") as f:
-                  f.write("set pagination off\nset width 0\nset logging file " + crash.replace("\\", "/") + "\nset logging redirect on\nset logging enabled on\nthread apply all -c bt\n")
+                  f.write("set pagination off\nset width 0\nset logging file " + crash.replace("\\", "/") + "\nset logging redirect on\nset logging enabled on\nthread apply all -c bt\ninfo sharedlibrary\n")
               with winreg.CreateKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\AeDebug") as k:
                   winreg.SetValueEx(k, "Debugger", 0, winreg.REG_SZ, f'"{gdb}" -p %ld -batch -x {script}')
                   winreg.SetValueEx(k, "Auto", 0, winreg.REG_SZ, "1")
+              with winreg.CreateKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\Windows Error Reporting") as k:
+                  winreg.SetValueEx(k, "DontShowUI", 0, winreg.REG_DWORD, 1)
 
           # A test binary that is through but does not end, or whose child keeps its output open: says which
           # of the two, shows its processes and stacks, and ends them.
@@ -250,7 +252,7 @@ jobs:
                   script, log = (os.path.join(os.environ["RUNNER_TEMP"], "stacks." + e) for e in ("gdb", "txt"))
                   with open(script, "w") as f:
                       f.write("set pagination off\nset width 0\n")
-                      for what in ("thread apply 1 -c bt", "info threads", "thread apply all -c bt"):
+                      for what in ("thread apply 1 -c bt", "info threads", "thread apply all -c bt", "info sharedlibrary"):
                           f.write(f"echo == {what}\\n\n{what}\necho \\n\n")
                   with open(log, "wb") as f:
                       g = subprocess.Popen([gdb, "-p", str(p.pid), "-batch", "-x", script], stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
@@ -282,7 +284,8 @@ jobs:
                   print(f"     Running {t['exe']} ({t['crate']})")
                   env = {**os.environ, "CARGO_MANIFEST_DIR": f"{plan['top']}/{t['crate']}", "TEMP": temp, "TMP": temp}
                   p = subprocess.Popen([os.path.join(tests, *t["exe"].split("/")), *part["pass"]], cwd=os.path.join(top, t["crate"]), env=env,
-                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+                                       creationflags=subprocess.CREATE_DEFAULT_ERROR_MODE)  # the runner's turns the debugger off
                   lines = queue.Queue()
                   threading.Thread(target=lambda p=p, lines=lines: ([lines.put(l) for l in p.stdout], lines.put(None)), daemon=True).start()
                   ended = False
