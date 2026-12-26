@@ -1,0 +1,89 @@
+# macos: node-gate.yml's macOS job alone, on one checked snapshot of the personal fork.
+#
+# CI-S0 dispatches this file from the default branch, to sort the failures of a head whose macOS job is
+# known to be red. It never gates a merge: node-gate.yml does. The commands are the snapshot's own
+# MACOS_BUILD lines. Unlike the job in node-gate.yml it goes on after a red command, so one run shows
+# them all; it still ends red. It saves no cache.
+name: macos
+run-name: macos ${{ inputs.snapshot }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      snapshot:
+        description: "wip/ci-s0/<name>-<12-hex> or ci/<12-hex> snapshot branch"
+        required: true
+        type: string
+      source:
+        description: "Full SHA the snapshot was made from (checked against its message)"
+        required: true
+        type: string
+
+permissions: {}
+
+env:
+  # As in node-gate.yml: the closure's units are only fresh under the same profile and flags.
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_NET_RETRY: "10"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  macos:
+    name: macOS
+    runs-on: macos-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: refs/heads/${{ inputs.snapshot }}
+          persist-credentials: false
+
+      - name: Toolchain
+        id: tool
+        env:
+          SOURCE: ${{ inputs.source }}
+        run: |
+          [[ "$SOURCE" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::source is not a full SHA"; exit 1; }
+          [ "$(git log -1 --format=%s | awk '{print $NF}')" = "$SOURCE" ] || { echo "::error::the snapshot is not source's"; exit 1; }
+          channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal
+          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          gate=.github/workflows/node-gate.yml
+          gen=$(sed -n 's/^  CACHE_GEN: //p' "$gate")
+          sed -n '/^      MACOS_BUILD: |$/,/^    steps:$/p' "$gate" | sed -n 's/^        \(cargo .*\)$/\1/p' > "$RUNNER_TEMP/build.txt"
+          [ -n "$gen" ] && [ -s "$RUNNER_TEMP/build.txt" ] || { echo "::error::cannot read CACHE_GEN or MACOS_BUILD from $gate"; exit 1; }
+          echo "prefix=node-macos-$gen-$(rustc -Vv | shasum -a 256 | cut -c1-16)-" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the macOS dependency cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          key: ${{ steps.tool.outputs.prefix }}none
+          restore-keys: ${{ steps.tool.outputs.prefix }}
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+
+      - name: Check and link
+        run: |
+          red=0
+          while read -r -a cmd; do
+            rc=0 s=$SECONDS
+            "${cmd[@]}" < /dev/null || rc=$?
+            echo "MACOS rc=$rc wall_s=$((SECONDS - s)): ${cmd[*]}" | tee -a "$GITHUB_STEP_SUMMARY"
+            [ "$rc" = 0 ] || red=1
+          done < "$RUNNER_TEMP/build.txt"
+          exit "$red"
+
+      - name: Run rdashd under launchd
+        if: ${{ !cancelled() && hashFiles('contrib/node/release/launchd-smoke.sh', 'target/debug/rdashd') != '' }}
+        timeout-minutes: 5
+        run: |
+          [ -x target/debug/rdashd ] || { echo "::error::rdashd was not built"; exit 1; }
+          contrib/node/release/launchd-smoke.sh target/debug/rdashd
