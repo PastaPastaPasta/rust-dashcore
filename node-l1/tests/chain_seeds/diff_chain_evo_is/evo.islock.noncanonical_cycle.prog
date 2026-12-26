@@ -1,0 +1,3 @@
+# S3is: a lock on the tip's cycle, signed by the quorum of the cycle before: class
+# noncanonical-cycle.
+islock is_lock_other_cycle 0
