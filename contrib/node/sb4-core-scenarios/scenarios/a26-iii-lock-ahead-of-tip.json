@@ -1,0 +1,44 @@
+{
+ "name": "a26-iii-lock-ahead-of-tip",
+ "description": "a lock whose known header is more than SIGN_HEIGHT_OFFSET (8) above the tip: A1..A80 active, B71..B100 header-only on A70; lock B89 is dropped without a verdict, lock B88 is taken (v24.1)",
+ "rows": [
+  "A-26"
+ ],
+ "network": "regtest",
+ "args": [
+  "-dip3params=2000:2000",
+  "-testactivationheight=v20@2000",
+  "-testactivationheight=mn_rr@2000"
+ ],
+ "ops": [
+  {
+   "op": "build",
+   "branch": "A",
+   "parent": "G",
+   "count": 80,
+   "submit": "connect"
+  },
+  {
+   "op": "build",
+   "branch": "B",
+   "parent": "A70",
+   "count": 30,
+   "submit": "headers"
+  },
+  {
+   "op": "spork19",
+   "value": "on"
+  },
+  {
+   "op": "timer"
+  },
+  {
+   "op": "cl",
+   "block": "B89"
+  },
+  {
+   "op": "cl",
+   "block": "B88"
+  }
+ ]
+}
