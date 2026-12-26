@@ -1363,7 +1363,7 @@ jobs:
           build_hash=$({ printf '%s' "$MACOS_BUILD"; cat "$RUNNER_TEMP/strip.py"; } | shasum -a 256 | cut -c1-16)
           prefix=node-macos-$CACHE_GEN-$rustc_hash-$build_hash-
           echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
-          echo "key=${prefix}${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '**/Cargo.toml') }}" >> "$GITHUB_OUTPUT"
+          echo "key=${prefix}${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml', '**/Cargo.toml') }}" >> "$GITHUB_OUTPUT"
 
       # A default-branch run builds cold unless its key is there, so no stale unit is saved; a push run
       # also takes the newest cache with the same toolchain and build list.
