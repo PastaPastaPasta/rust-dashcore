@@ -37,6 +37,11 @@
 #   cj1      beside nightly, gated the same way: contrib/node/cj1-nightly.sh (CJ1-W7). Never part of a verdict; saves no cache.
 #   crash    beside nightly, gated the same way: contrib/node/crash-nightly.sh, the CRASH scenarios no gate runs (BL-126).
 #            Never part of a verdict; saves no cache.
+#
+# An `arm` dispatch runs deps and the shards that test, all on ubuntu-24.04-arm, and nothing else (DEC-3600):
+# Linux on ARM is a tier-1 platform, and the gate's own runs are x86-64. It restores and saves no cache.
+# Never part of a verdict.
+#
 # Every job prints its metrics to the log too (step summaries are not readable through the API).
 #
 # Known differences from local tier 1 (the step-inventory diff tracks them):
@@ -58,7 +63,7 @@
 # (DEC-699) for the integration tip, and only when its shards rebuilt third-party units: Summary
 # prints the dispatch then, and the cache metric (exact hits, MB restored) on every run.
 name: node-gate
-run-name: node-gate ${{ (github.event_name == 'schedule' || inputs.nightly) && 'nightly ' || '' }}${{ inputs.snapshot || ((github.event_name == 'schedule' || inputs.nightly) && 'nightly/integration') || github.ref_name }} ${{ github.event.head_commit.message || (inputs.deps_only && 'deps only') || (inputs.source && format('ci snapshot of {0} {1}', inputs.source_ref, inputs.source)) || github.sha }}
+run-name: node-gate ${{ (github.event_name == 'schedule' || inputs.nightly) && 'nightly ' || inputs.arm && 'arm ' || '' }}${{ inputs.snapshot || ((github.event_name == 'schedule' || inputs.nightly) && 'nightly/integration') || github.ref_name }} ${{ github.event.head_commit.message || (inputs.deps_only && 'deps only') || (inputs.source && format('ci snapshot of {0} {1}', inputs.source_ref, inputs.source)) || github.sha }}
 
 on:
   push:
@@ -94,12 +99,17 @@ on:
         description: "With nightly: B4B_SEED to replay a night (default: the UTC date)"
         required: false
         type: string
+      arm:
+        description: "Run the test shards alone, on ubuntu-24.04-arm (weekly and on a release commit, DEC-3600)"
+        required: false
+        type: boolean
+        default: false
 
 permissions: {}
 
 concurrency:
   # The nightly holds its group for hours: its own, so master's deps_only dispatches never queue behind it.
-  group: node-gate-${{ (github.event_name == 'schedule' || inputs.nightly) && 'nightly-' || '' }}${{ github.ref }}-${{ inputs.snapshot }}
+  group: node-gate-${{ (github.event_name == 'schedule' || inputs.nightly) && 'nightly-' || inputs.arm && 'arm-' || '' }}${{ github.ref }}-${{ inputs.snapshot }}
   cancel-in-progress: false
 
 env:
@@ -127,7 +137,7 @@ env:
 jobs:
   deps:
     name: Deps
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.arm && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 240
     permissions:
       contents: read
@@ -263,6 +273,7 @@ jobs:
           fi
           versions=$(printf '%s\n' "$lanes" "$v24" "$pin" | sort -uV | paste -sd ' ')
           echo "versions=$versions" >> "$GITHUB_OUTPUT"
+          [ "$RUNNER_ARCH" = X64 ] || exit 0  # the cache holds x86-64 binaries
           echo "key=node-dashd-v1-$RUNNER_OS-${versions// /+}-$data" | tee -a "$GITHUB_OUTPUT"
 
       - name: Look up the dashd cache
@@ -525,6 +536,7 @@ jobs:
         shell: python3 {0}
         env:
           MATRIX: ${{ steps.plan.outputs.matrix }}
+          ARM: ${{ inputs.arm }}
         run: |
           import json, os
           include = json.loads(os.environ["MATRIX"])["include"]
@@ -576,6 +588,8 @@ jobs:
               raise SystemExit(f"split: gate-lib would keep {len(rest)} runs and give {len(own)} away")
           add(e, {**e, "shard": "gate-lib-chainstate", "lib": own})
           e["lib"] = rest
+          if os.environ["ARM"] == "true":
+              include = [x for x in include if x["kind"] in ("test", "lib")]
           for x in include:
               print(f"{x['shard']}: {x['targets'] or x['kind']}" + "".join(f" {k}={x[k]}" for k in ("only", "skip") if x.get(k))
                     + "".join(f" {r['crate']}{r['tag']}" for r in x.get("lib", ())))
@@ -698,7 +712,7 @@ jobs:
 
   static:
     name: Static
-    if: ${{ !inputs.deps_only && !(github.event_name == 'schedule' || inputs.nightly) }}
+    if: ${{ !inputs.deps_only && !inputs.arm && !(github.event_name == 'schedule' || inputs.nightly) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -813,7 +827,7 @@ jobs:
   # Loom models (check-loom.sh) on every run (BL-931).
   loom:
     name: Loom
-    if: ${{ !inputs.deps_only && !(github.event_name == 'schedule' || inputs.nightly) }}
+    if: ${{ !inputs.deps_only && !inputs.arm && !(github.event_name == 'schedule' || inputs.nightly) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -839,13 +853,14 @@ jobs:
     needs: deps
     # A failed deps build (a workspace compile error, say) still gives every lane its own verdict.
     if: ${{ !cancelled() && !inputs.deps_only && !(github.event_name == 'schedule' || inputs.nightly) && needs.deps.outputs.matrix != '' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    runs-on: ${{ inputs.arm && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: ${{ inputs.arm && 240 || 120 }}  # ARM has no dependency cache
     permissions:
       contents: read
       actions: read  # the cache's stored size, for the metrics
     strategy:
       fail-fast: false
+      max-parallel: ${{ inputs.arm && 10 || 256 }}  # an ARM run leaves the trains their runners
       matrix: ${{ fromJSON(needs.deps.outputs.matrix) }}
     env:
       METRICS: ${{ github.workspace }}/../metrics-${{ matrix.shard }}.txt
@@ -964,6 +979,8 @@ jobs:
           # The dashd tests return early, and pass, when SKIP_DASHD_TESTS is set; libtest keeps their
           # skip line out of the log, so a set variable fails the shard instead (BL-608).
           [ -z "${SKIP_DASHD_TESTS+x}" ] || { echo "::error::SKIP_DASHD_TESTS is set: the dashd tests would pass without running"; exit 1; }
+          # dash-sha256's and dash-x11's comparisons fail if this CPU doesn't give them the ARM code.
+          [ "$RUNNER_ARCH" != ARM64 ] || export DASH_SHA256_EXPECT='standard;arm_shani(1way,2way)' DASH_X11_EXPECT=aes
           # A part of a split shard: cargo hands every test binary to this runner, which runs or leaves
           # out the test binaries `only` or `skip` names (a regex). Cargo still prints "Running"
           # for a binary left out; the runner's own line follows it.
@@ -980,7 +997,8 @@ jobs:
           [ -z "$match" ] || echo "$name" >> "$SPLIT_LOG"
           SH
             chmod +x "$RUNNER_TEMP/split-runner"
-            export SPLIT_LOG=$RUNNER_TEMP/split.log CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=$RUNNER_TEMP/split-runner
+            CARGO_HOST=$(rustc -vV | sed -n 's/^host: //p' | tr - _)
+            export SPLIT_LOG=$RUNNER_TEMP/split.log "CARGO_TARGET_${CARGO_HOST^^}_RUNNER=$RUNNER_TEMP/split-runner"
             : > "$SPLIT_LOG"
           fi
           /usr/bin/time -f 'test_s=%e test_cpu_s=%U+%S test_peak_kb=%M' -a -o "$METRICS" \
@@ -1305,7 +1323,7 @@ jobs:
   macos:
     name: macOS
     # Not on the nightly: its default-branch runs would build and save this lane's cache.
-    if: ${{ !(github.event_name == 'schedule' || inputs.nightly) }}
+    if: ${{ !inputs.arm && !(github.event_name == 'schedule' || inputs.nightly) }}
     runs-on: macos-latest
     timeout-minutes: 60
     permissions:
@@ -1447,7 +1465,7 @@ jobs:
     needs: [deps, static, loom, shard, macos]
     # Not after a cancel: its failure on cancelled shards would make the cancelled run look red to
     # rdc-ci-verdict.sh, which counts a cancelled run with a failed job as red.
-    if: ${{ !cancelled() && !inputs.deps_only && !(github.event_name == 'schedule' || inputs.nightly) }}
+    if: ${{ !cancelled() && !inputs.deps_only && !inputs.arm && !(github.event_name == 'schedule' || inputs.nightly) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
