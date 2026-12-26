@@ -1,0 +1,10 @@
+#!/bin/bash
+# BL-371: the fuzz flavor's compiler. blst's objects keep their sancov edge counters but lose
+# trace-cmp: libFuzzer gains nothing from comparisons inside the field arithmetic, and the callbacks
+# cost a BLS-heavy oracle call time.
+# Installed as nocmp-clang and nocmp-clang++ (a symlink); runs clang or clang++ accordingly.
+real=clang; case "$0" in *++) real=clang++ ;; esac
+for a in "$@"; do
+    case "$a" in *src/blst/*.c|*src/blst/*.S) exec "${real}" "$@" -fno-sanitize-coverage=trace-cmp ;; esac
+done
+exec "${real}" "$@"
