@@ -1,0 +1,53 @@
+{
+ "build_tree": "/work/scratch/ch5/rec/ftree",
+ "core": {
+  "commit": "70150ddbfe993820295a630617e3d78d381c299f",
+  "describe": "v24.1.0-rc.3-1-g70150ddbfe99",
+  "sha256": {
+   "dash-cli": "7e9e571f4ea4fd02349e88517ac0c5aff7537916af6ae144792acdbd2eea1e64",
+   "dash-wallet": "eaac014459c30b5bd874b4428b40ba025e8b37bfa747a0565573dbbdde7db449",
+   "dashd": "965f8af21c4c7796c2fdd24876110919120878cd69dd1f976c904adc9ff88d15"
+  }
+ },
+ "network": "regtest",
+ "node": "node4",
+ "prng_seed": 7776791386999380413,
+ "records": {
+  "decisions": {
+   "A": 301,
+   "H": 1
+  },
+  "digest": {
+   "C": 301,
+   "D": 6,
+   "H": 1
+  }
+ },
+ "rig": {
+  "files": {
+   "build.sh": "9fe7064304357cceb090e1a070c2b545409d27033190d0233582f900ec645492",
+   "capture-replay.py": "47b4479f89577bcd5cfb9bc98bb4eacc23022801a36da3bdab138c55a1984a03",
+   "common.py": "d6c4d11b64538ea0661d896ca8270e5dac4272d7732b520b1ef57c6c909c96fc",
+   "dashd-wrapper": "d262d2f4a05ddc7b520ba9b2c4f26c24b6095881141a16af2183ce1bb25702f1",
+   "dml-leg.sh": "fa1de20a6ed27bb64ace546aacb8c78d13ab021731632c4482175a7c652a2b89",
+   "extract.py": "c2951621e18790a8640bc3bf217c288ea93f33f5d9c53004d1e789203413b667",
+   "ft-list.txt": "4d2b371de1e8734830ed385680f9ca7f2768e7f05911af680592efcfeb2289fd",
+   "overhead.py": "6206d24629e25cb48189cd882fc16d22cbce8d290afcba92a427682674eaa58a",
+   "record-ft.py": "97485c05ba84811597b06f88991777a04eba14f690515f6292b6f64b787fc60c",
+   "store-vectors.sh": "009344803676004801eb36293c21f824c23ce02419b4148308a57a2c85b8eda6"
+  },
+  "rdc_commit": "39dbf77fd2ae38917764c335d0c2cbb1cc080cdb",
+  "rig_dirty": false
+ },
+ "started": "2026-12-25T17:40:42Z",
+ "stopped": "2026-12-25T17:42:34Z",
+ "test": "feature_llmq_simplepose.py",
+ "test_args": [],
+ "test_sha256": "43a3e24ea225933b8ee07ce700d6daf7f379a03797b8d4073c40f890a826f716",
+ "timeout_factor": "4",
+ "tip_heights": [
+  128,
+  428
+ ],
+ "unstarted_nodes": []
+}
