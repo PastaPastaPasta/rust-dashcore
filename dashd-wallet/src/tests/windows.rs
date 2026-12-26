@@ -1,0 +1,120 @@
+//! What only Windows does with a wallet's files.
+
+use std::fs::{self, File, OpenOptions};
+use std::os::windows::fs::OpenOptionsExt as _;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+
+use dashd_wallet_api::SecretBytes;
+use rusqlite::{Connection, Transaction};
+
+use super::{create, params, service};
+use crate::db::fs::open_sole;
+use crate::db::tables::ALL;
+use crate::db::{OsFs, Storage};
+
+fn icacls(path: &Path, args: &[&str]) -> String {
+    let done = Command::new("icacls").arg(path).args(args).output().expect("runs");
+    let text = String::from_utf8_lossy(&done.stdout).into_owned();
+    assert!(done.status.success(), "{text}{}", String::from_utf8_lossy(&done.stderr));
+    text
+}
+
+/// What somebody has set for the wallet's file or for a backup stays when another file replaces it.
+#[test]
+fn a_new_file_keeps_the_access_list_of_the_old_one() {
+    const EVERYONE: &str = "*S-1-1-0:R";
+    let user = format!("{}:F", std::env::var("USERNAME").expect("a name"));
+    let only_me = ["/inheritance:r", "/grant:r", &user];
+    for set in [&only_me[..], &["/grant", EVERYONE], &[]] {
+        let (dir, service) = service();
+        let wallet = create(&service, "w");
+        let (file, copy) = (dir.path().join("w/wallet.dat"), dir.path().join("copy.dat"));
+        wallet.backup(&copy).expect("backs up");
+        for path in [&file, &copy] {
+            let was = icacls(path, &[]);
+            if !set.is_empty() {
+                icacls(path, set);
+                assert_ne!(icacls(path, &[]), was);
+            }
+        }
+        let was = [&file, &copy].map(|path| icacls(path, &[]));
+        // A file that takes over the directory's list has this one from now on.
+        icacls(dir.path(), &["/grant", "*S-1-5-32-546:(OI)(CI)R"]);
+        let expected = [&file, &copy].map(|path| icacls(path, &[]));
+        assert_eq!(expected == was, set.len() == only_me.len(), "{was:?} {expected:?}");
+
+        wallet.encrypt(&SecretBytes::new(b"pass".to_vec())).expect("encrypts");
+        wallet.backup(&copy).expect("backs up again");
+        assert_eq!([&file, &copy].map(|path| icacls(path, &[])), expected, "{set:?}");
+    }
+}
+
+/// The journal of another program that is writing to the wallet's file.
+#[test]
+fn a_file_in_use_is_not_replaced_and_keeps_its_journal() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let w = dir.path().join("w");
+    let storage = Storage::new(&params(), Arc::new(OsFs), ALL, false);
+    let fill = |value: &'static str| {
+        move |tx: &Transaction<'_>| {
+            tx.execute_batch(&format!(
+                "CREATE TABLE more (v);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+                 INSERT INTO more SELECT printf('%200s', '{value}') FROM n;"
+            ))
+        }
+    };
+    let rows = |conn: &Connection, value: &str| -> i64 {
+        let sql = "SELECT count(*) FROM more WHERE trim(v) = ?";
+        conn.query_row(sql, [value], |row| row.get(0)).expect("reads")
+    };
+    let lock = storage.create(&w, fill("old")).expect("creates").into_lock().expect("its lock");
+    let write_new = || {
+        let done = storage.write_successor(&w, &lock, fill("new"), |_| Ok(()));
+        done.unwrap_or_else(|e| panic!("{}", e.text));
+    };
+    let (file, journal) = (w.join("wallet.dat"), w.join("wallet.dat-journal"));
+
+    let other = Connection::open(&file).expect("opens");
+    // Its pages go to the file before the commit.
+    other
+        .execute_batch(
+            "PRAGMA cache_size = 1; PRAGMA cache_spill = 1;
+             BEGIN IMMEDIATE; UPDATE more SET v = 'theirs';",
+        )
+        .expect("writes");
+    let was = fs::read(&journal).expect("reads");
+    assert!(was.len() > 100_000);
+    write_new();
+    let error = storage.replace(&w, &lock).expect_err("it is in use").text;
+    assert!(error.starts_with("Failed to replace "), "{error}");
+    assert!(fs::read(&journal).expect("reads") == was);
+    other.execute_batch("ROLLBACK").expect("rolls back");
+    assert_eq!(rows(&other, "old"), 3000);
+    drop(other);
+
+    write_new();
+    storage.replace(&w, &lock).unwrap_or_else(|e| panic!("{}", e.text));
+    assert_eq!(rows(&Connection::open(&file).expect("opens"), "new"), 3000);
+}
+
+/// Else a file with two names could lose the one that was opened before the names are counted, and
+/// what is under the other one would be wiped.
+#[test]
+fn a_file_to_wipe_keeps_its_name() {
+    const DELETE: u32 = 0x0001_0000;
+    let dir = tempfile::tempdir().expect("a directory");
+    let (name, other) = (dir.path().join("name"), dir.path().join("other"));
+    File::create(&name).expect("creates");
+    let file = open_sole(&name).expect("opens");
+    fs::remove_file(&name).expect_err("it is open");
+    fs::rename(&name, &other).expect_err("it is open");
+    drop(file);
+
+    let remover = OpenOptions::new().access_mode(DELETE).open(&name).expect("opens");
+    open_sole(&name).expect_err("somebody may remove it");
+    drop(remover);
+    open_sole(&name).expect("opens");
+}
