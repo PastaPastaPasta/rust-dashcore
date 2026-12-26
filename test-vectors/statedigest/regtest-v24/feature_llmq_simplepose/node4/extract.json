@@ -1,0 +1,90 @@
+{
+ "bip9": {
+  "groups": [],
+  "unchecked": []
+ },
+ "blocks_dat_sha256": "d4ce8c1024d8b53275f969219fb4f20cb79655d976a89d279daf8a8db12acaec",
+ "chain_args": [
+  "-llmqtestinstantsendparams=5:3",
+  "-llmqtestparams=5:3",
+  "-llmqtestplatformparams=5:3",
+  "-dip3params=2:2",
+  "-testactivationheight=v20@9999",
+  "-testactivationheight=mn_rr@9999",
+  "-testactivationheight=v24@9999"
+ ],
+ "check_sha256": "4a28ea6ff2b72a56869cde7d9d2cf10ea7e25005a2008b0c6cd192897b39bd0b",
+ "conformance_sha256": "431052a03ef65f966663369d6179fdde86ccd1c114bb75cf1ac3d923a02943e7",
+ "core": {
+  "commit": "70150ddbfe993820295a630617e3d78d381c299f",
+  "describe": "v24.1.0-rc.3-1-g70150ddbfe99",
+  "sha256": {
+   "dash-cli": "7e9e571f4ea4fd02349e88517ac0c5aff7537916af6ae144792acdbd2eea1e64",
+   "dash-wallet": "eaac014459c30b5bd874b4428b40ba025e8b37bfa747a0565573dbbdde7db449",
+   "dashd": "965f8af21c4c7796c2fdd24876110919120878cd69dd1f976c904adc9ff88d15"
+  }
+ },
+ "dec177": {
+  "legs": [
+   "oracle canonical re-encode",
+   "oracle hash = RPC hash",
+   "hash = sha256d(hex)"
+  ],
+  "samples": 12,
+  "verdicts": {
+   "match": 12
+  }
+ },
+ "decisions": {
+  "sha256": "d925057886061301d83a477179cd2d87eeb7502cc12ba8ad5e8c0a9a882ff0d8"
+ },
+ "digest": {
+  "sha256": "7d3601ac93497ff481cb3ae72b05a0d88d08ba7a03105fb0ee78f779fc9cbb5f"
+ },
+ "golden": {
+  "heights": [
+   128,
+   428
+  ],
+  "lines": 1834,
+  "sha256": "f1238997fe84074c576c45e30045556c54ed0e4dc8e16397535070c4f615e0cc"
+ },
+ "mocktime": 1417720718,
+ "other_params_runs": [],
+ "reproducible": true,
+ "rig": {
+  "files": {
+   "build.sh": "1895a1f201e7920f8f3b2f351eecd0193b50aa3c359030cfd57abb557a9bc8a1",
+   "capture-replay.py": "47b4479f89577bcd5cfb9bc98bb4eacc23022801a36da3bdab138c55a1984a03",
+   "common.py": "d6c4d11b64538ea0661d896ca8270e5dac4272d7732b520b1ef57c6c909c96fc",
+   "dashd-wrapper": "d262d2f4a05ddc7b520ba9b2c4f26c24b6095881141a16af2183ce1bb25702f1",
+   "dml-leg.sh": "fa1de20a6ed27bb64ace546aacb8c78d13ab021731632c4482175a7c652a2b89",
+   "extract.py": "c2951621e18790a8640bc3bf217c288ea93f33f5d9c53004d1e789203413b667",
+   "ft-list.txt": "4d2b371de1e8734830ed385680f9ca7f2768e7f05911af680592efcfeb2289fd",
+   "overhead.py": "6206d24629e25cb48189cd882fc16d22cbce8d290afcba92a427682674eaa58a",
+   "record-ft.py": "97485c05ba84811597b06f88991777a04eba14f690515f6292b6f64b787fc60c",
+   "store-vectors.sh": "009344803676004801eb36293c21f824c23ce02419b4148308a57a2c85b8eda6"
+  },
+  "rdc_commit": "11786acdd78d30500f2a6dfca5db9d055a0a400c",
+  "rig_dirty": false
+ },
+ "summary": {
+  "bip9_unchecked": [],
+  "blocks": 301,
+  "chain": "regtest",
+  "mnl_counter_adjusted": 0,
+  "run": "1e03447dcdfabb0e43c54f288e5170f2d61999850324d5fc089fad7c8952f7d0",
+  "skipped": [],
+  "sparse": {
+   "canonical_mnlist": 12,
+   "deploymentinfo": 301,
+   "mn_payments": 301,
+   "protx_list": 301,
+   "protx_listdiff": 301,
+   "quorum_info": 12,
+   "quorum_listextended": 301,
+   "rotationinfo": 3
+  },
+  "tip": 428
+ }
+}
