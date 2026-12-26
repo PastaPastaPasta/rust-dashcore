@@ -7,7 +7,7 @@
 # `runs` holds argument lists separated by `;`, and each gets a job of its own:
 #   suite=test      `cargo test --locked --no-fail-fast <args>`, with dashd 23.1.0, the regtest data and
 #                   the v24 dashd in place. A run that passes no test fails. `machines` repeats each list
-#                   on ubuntu-24.04-arm or macos-latest, with the toolchain only: no dashd and no data.
+#                   on ubuntu-24.04-arm (dashd's ARM releases) or macos-latest (the toolchain only: no dashd, no data).
 #   suite=mutants   `cargo mutants --in-place <args>`, each list cut into `shards` jobs. Missed and timed
 #                   out mutants are listed, not failed on; a baseline that doesn't build or pass fails.
 #
@@ -97,10 +97,11 @@ jobs:
           runners = {"x64": "ubuntu-24.04", "arm": "ubuntu-24.04-arm", "macos": "macos-latest"}
           machines = e["MACHINES"].split(",")
           need(set(machines) <= set(runners) and len(set(machines)) == len(machines), "machines is not a list of x64, arm and macos")
-          need(machines == ["x64"] or e["SUITE"] == "test" and e["RDASHD"] != "true", "arm and macos run only test, without rdashd")
+          need(machines == ["x64"] or e["SUITE"] == "test", "arm and macos run only test")
+          need("macos" not in machines or e["RDASHD"] != "true", "macos runs without rdashd")
           n = int(e["SHARDS"]) if e["SUITE"] == "mutants" else 1
           include = [{"id": f"{i}-{k}" + (f"-{m}" if m != "x64" else ""), "args": r, "shard": f"{k}/{n}",
-                      "runner": runners[m], "x64": m == "x64",
+                      "runner": runners[m], "x64": m == "x64", "linux": m != "macos",
                       "name": f"{i}: {r[:80]}" + (f" [{k + 1} of {n}]" if n > 1 else "") + (f" ({m})" if m != "x64" else "")}
                      for i, r in enumerate(runs, 1) for m in machines for k in range(n)]
           need(len(include) <= 16, f"{len(include)} jobs (want at most 16)")
@@ -127,7 +128,7 @@ jobs:
           persist-credentials: false
 
       - name: Free disk space
-        if: matrix.x64
+        if: matrix.linux
         uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
         with:
           tool-cache: true
@@ -150,6 +151,7 @@ jobs:
           [ -n "$gen" ] && [ "$(grep -c . <<< "$v24")" = 1 ] || { echo "::error::cannot read CACHE_GEN or the v24 dashd version from $gate"; exit 1; }
           echo "prefix=node-deps-$gen-$RUNNER_OS-$(rustc -Vv | shasum -a 256 | cut -c1-16)-" >> "$GITHUB_OUTPUT"
           echo "v24=$v24" >> "$GITHUB_OUTPUT"
+          [ "$RUNNER_OS-$RUNNER_ARCH" != Linux-ARM64 ] || grep -m1 '^Features' /proc/cpuinfo
 
       - name: Restore the dependency closure
         id: restore
@@ -177,7 +179,7 @@ jobs:
           path: ~/.rust-dashcore-test
 
       - name: dashd and the regtest data
-        if: matrix.x64
+        if: matrix.linux
         env:
           GH_TOKEN: ${{ github.token }}
           V24: ${{ steps.tool.outputs.v24 }}
