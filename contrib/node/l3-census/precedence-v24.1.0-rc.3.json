@@ -1,0 +1,2054 @@
+{
+ "provenance": {
+  "tag": "v24.1.0-rc.3",
+  "commit": "ff7d37b6ed0c3b739df3e9e74ba013a13410bca8",
+  "blobs": {
+   "src/validation.cpp": "4bfda4e70ba8476d101c17d6fcf7ebb163126edd",
+   "src/consensus/tx_check.cpp": "7414b546b4c27a5c0e3e8edf0a113e841aac7e4d",
+   "src/consensus/tx_verify.cpp": "ce179ec2192e38c9f217b130ced4d4f41f9e5499",
+   "src/evo/specialtxman.cpp": "dcea1579fbfaf9d560b0c0eae8a53976bc548b94",
+   "src/rpc/mining.cpp": "ad9004ea2ba6c60995dca2dced4523dc41289506"
+  },
+  "calltree_version": 1,
+  "inventory_sha256": "5e1e0e02ab1427f10312b8e69c70a855f037c50c6b9c11d933590c34f0baf455",
+  "note": "l3-census.py calltree (O10 plan §4.2): per mode, the RPC roots over a10's 16 functions; each node's position is its index among its parent's children; node-l1's l3::precedence walks it (§4.3)"
+ },
+ "attrs": {
+  "fCheckPOW": {
+   "kind": "mode",
+   "values": {
+    "Submit": true,
+    "Proposal": false,
+    "Header": true
+   },
+   "cite": "vh:396 default true (PNB v:5503, AB v:5429, ABH v:5230); TBV with false (mi:766)"
+  },
+  "fCheckMerkleRoot": {
+   "kind": "mode",
+   "values": {
+    "Submit": true,
+    "Proposal": true,
+    "Header": true
+   },
+   "cite": "vh:396 default true; TBV with true (mi:766)"
+  },
+  "fJustCheck": {
+   "kind": "mode",
+   "values": {
+    "Submit": false,
+    "Proposal": true,
+    "Header": false
+   },
+   "cite": "TBV calls ConnectBlock with true (v:5597); ConnectTip with false"
+  },
+  "fRequested": {
+   "kind": "mode",
+   "values": {
+    "Submit": true,
+    "Proposal": true,
+    "Header": true
+   },
+   "cite": "submitblock passes force_processing=true (mi:1109)"
+  },
+  "par": {
+   "kind": "par",
+   "cite": "pvChecks = parallel_script_checks ? &vChecks : nullptr (v:3057); HasThreads iff -par > 1 (node/chainstatemanager_args.cpp:52-59)"
+  },
+  "pass": {
+   "kind": "pass",
+   "cite": "PNB's `if (ret)` after CheckBlock (v:5504)"
+  },
+  "fChecked": {
+   "kind": "fact",
+   "default": false,
+   "cite": "v:4981 block.fChecked (a fresh block)"
+  },
+  "merkle_checked": {
+   "kind": "fact",
+   "default": false,
+   "cite": "v:4933 m_checked_merkle_root"
+  },
+  "not_genesis": {
+   "kind": "fact",
+   "default": true,
+   "cite": "v:5213 hash != hashGenesisBlock"
+  },
+  "known_header": {
+   "kind": "fact",
+   "default": false,
+   "cite": "v:5214 miSelf found"
+  },
+  "prev_not_valid_scripts": {
+   "kind": "fact",
+   "default": false,
+   "cite": "v:5280 !pindexPrev->IsValid(BLOCK_VALID_SCRIPTS)"
+  },
+  "already_have": {
+   "kind": "fact",
+   "default": false,
+   "cite": "v:5414 BLOCK_HAVE_DATA"
+  },
+  "prior_pruned": {
+   "kind": "fact",
+   "default": false,
+   "cite": "v:5416"
+  },
+  "less_work": {
+   "kind": "fact",
+   "default": false,
+   "cite": "v:5417"
+  },
+  "too_far_ahead": {
+   "kind": "fact",
+   "default": false,
+   "cite": "v:5418; fTooFarAhead (v:5404, BLOCKS_NEAR_TIP) is read only inside !fRequested (v:5415), which L3's routes never reach: submitblock passes force_processing=true (mi:1109) and a proposal runs TestBlockValidity"
+  },
+  "below_min_work": {
+   "kind": "fact",
+   "default": false,
+   "cite": "v:5424"
+  },
+  "genesis": {
+   "kind": "fact",
+   "default": false,
+   "cite": "v:2850"
+  },
+  "bip30": {
+   "kind": "fact",
+   "default": true,
+   "cite": "v:2904-2917 fEnforceBIP30"
+  },
+  "v24": {
+   "kind": "fact",
+   "default": false,
+   "cite": "v:2992 fV24Active_context; st:1012 rules.v24"
+  },
+  "fScriptChecks": {
+   "kind": "fact",
+   "default": true,
+   "cite": "v:2856-2885 (assumevalid off: true)"
+  },
+  "not_ibd": {
+   "kind": "fact",
+   "default": true,
+   "cite": "v:3106 (a10's legs leave IBD)"
+  },
+  "bg_sync": {
+   "kind": "fact",
+   "default": false,
+   "cite": "v:5526 BackgroundSyncInProgress() (a snapshot chainstate; no L3 route loads one)"
+  },
+  "script_cached": {
+   "kind": "fact",
+   "default": false,
+   "cite": "v:2334 g_scriptExecutionCache"
+  },
+  "dip3": {
+   "kind": "fact",
+   "default": false,
+   "cite": "v:313/v:315 fDIP0003Active_context (DIP3 at 2000, D49)"
+  },
+  "heightincb": {
+   "kind": "fact",
+   "default": true,
+   "cite": "v:5187 DeploymentActiveAfter(HEIGHTINCB) (chainparams.cpp:938 regtest BIP34Height 1, consensus/params.h:220)"
+  },
+  "cb_type5": {
+   "kind": "fact",
+   "default": false,
+   "cite": "st:972 vtx[0]->nType == TRANSACTION_COINBASE"
+  },
+  "cbtx_decoded": {
+   "kind": "fact",
+   "default": false,
+   "cite": "st:1088 opt_cbTx.has_value()"
+  },
+  "exception": {
+   "kind": "fact",
+   "default": false,
+   "cite": "a catch clause (st:354, st:1150)"
+  },
+  "coinbase": {
+   "kind": "iter",
+   "domain": "block.vtx",
+   "default": [
+    0
+   ],
+   "cite": "tx.IsCoinBase() (v:2999, v:3051, tc:59, v:2319)"
+  },
+  "special_version": {
+   "kind": "iter",
+   "domain": "block.vtx",
+   "default": [],
+   "cite": "v:317 tx.IsSpecialTxVersion()"
+  },
+  "asset_unlock": {
+   "kind": "iter",
+   "domain": "block.vtx",
+   "default": [],
+   "cite": "tv:165 an asset unlock"
+  },
+  "has_lock_inputs": {
+   "kind": "iter",
+   "domain": "block.vtx",
+   "default": [],
+   "cite": "v:3110 instantsend::HasLockInputs"
+  },
+  "cb_type5_at": {
+   "kind": "iter",
+   "domain": "block.vtx",
+   "default": [],
+   "cite": "st:1021 i == 0 && nType == TRANSACTION_COINBASE"
+  },
+  "has_payload": {
+   "kind": "iter",
+   "domain": "block.vtx",
+   "default": [],
+   "cite": "st:300 HasExtraPayloadField()"
+  }
+ },
+ "modes": {
+  "Submit": [
+   {
+    "n": "row",
+    "line": 1084,
+    "key": "mining.cpp:submitblock@pre1084:Block does not start with a coinbase",
+    "kind": "pre"
+   },
+   {
+    "n": "row",
+    "line": 1094,
+    "key": "mining.cpp:submitblock@pre1094:duplicate",
+    "kind": "pre"
+   },
+   {
+    "n": "row",
+    "line": 1097,
+    "key": "mining.cpp:submitblock@pre1097:duplicate-invalid",
+    "kind": "pre"
+   },
+   {
+    "n": "call",
+    "line": 1109,
+    "callee": "ProcessNewBlock"
+   }
+  ],
+  "Proposal": [
+   {
+    "n": "row",
+    "line": 754,
+    "key": "mining.cpp:getblocktemplate@pre754:duplicate",
+    "kind": "pre"
+   },
+   {
+    "n": "row",
+    "line": 756,
+    "key": "mining.cpp:getblocktemplate@pre756:duplicate-invalid",
+    "kind": "pre"
+   },
+   {
+    "n": "row",
+    "line": 758,
+    "key": "mining.cpp:getblocktemplate@pre758:duplicate-inconclusive",
+    "kind": "pre"
+   },
+   {
+    "n": "row",
+    "line": 762,
+    "key": "mining.cpp:getblocktemplate@pre762:inconclusive-not-best-prevblk",
+    "kind": "pre"
+   },
+   {
+    "n": "call",
+    "line": 766,
+    "callee": "TestBlockValidity"
+   }
+  ],
+  "Header": [
+   {
+    "n": "row",
+    "line": 1145,
+    "key": "mining.cpp:submitheader@pre1145:Must submit previous header",
+    "kind": "pre"
+   },
+   {
+    "n": "call",
+    "line": 1151,
+    "callee": "AcceptBlockHeader"
+   }
+  ]
+ },
+ "functions": {
+  "CheckBlockHeader": {
+   "file": "validation.cpp",
+   "line": 4915,
+   "body": [
+    {
+     "n": "row",
+     "line": 4918,
+     "key": "validation.cpp:CheckBlockHeader#1:high-hash",
+     "kind": "R",
+     "guards": [
+      [
+       "fCheckPOW",
+       true
+      ]
+     ]
+    },
+    {
+     "n": "row",
+     "line": 4925,
+     "key": "validation.cpp:CheckBlockHeader#2:devnet-genesis",
+     "kind": "R"
+    },
+    {
+     "n": "return",
+     "line": 4928
+    }
+   ]
+  },
+  "CheckMerkleRoot": {
+   "file": "validation.cpp",
+   "line": 4932,
+   "body": [
+    {
+     "n": "block",
+     "line": 4933,
+     "guards": [
+      [
+       "merkle_checked",
+       true
+      ]
+     ],
+     "body": [
+      {
+       "n": "return",
+       "line": 4933
+      }
+     ]
+    },
+    {
+     "n": "row",
+     "line": 4938,
+     "key": "validation.cpp:CheckMerkleRoot#1:bad-txnmrklroot",
+     "kind": "R"
+    },
+    {
+     "n": "row",
+     "line": 4948,
+     "key": "validation.cpp:CheckMerkleRoot#2:bad-txns-duplicate",
+     "kind": "R"
+    },
+    {
+     "n": "row",
+     "line": 4962,
+     "key": "validation.cpp:CheckMerkleRoot#3:bad-cbtx-assetunlockmerkleroot",
+     "kind": "R"
+    },
+    {
+     "n": "return",
+     "line": 4970
+    }
+   ]
+  },
+  "CheckBlock": {
+   "file": "validation.cpp",
+   "line": 4974,
+   "body": [
+    {
+     "n": "block",
+     "line": 4981,
+     "guards": [
+      [
+       "fChecked",
+       true
+      ]
+     ],
+     "body": [
+      {
+       "n": "return",
+       "line": 4982
+      }
+     ]
+    },
+    {
+     "n": "call",
+     "line": 4987,
+     "callee": "CheckBlockHeader"
+    },
+    {
+     "n": "call",
+     "line": 4991,
+     "callee": "CheckMerkleRoot",
+     "guards": [
+      [
+       "fCheckMerkleRoot",
+       true
+      ]
+     ]
+    },
+    {
+     "n": "row",
+     "line": 5001,
+     "key": "validation.cpp:CheckBlock#1:bad-blk-length",
+     "kind": "R"
+    },
+    {
+     "n": "row",
+     "line": 5005,
+     "key": "validation.cpp:CheckBlock#2:bad-cb-missing",
+     "kind": "R"
+    },
+    {
+     "n": "loop",
+     "line": 5006,
+     "domain": "block.vtx",
+     "start": 1,
+     "body": [
+      {
+       "n": "row",
+       "line": 5008,
+       "key": "validation.cpp:CheckBlock#3:bad-cb-multiple",
+       "kind": "R"
+      }
+     ]
+    },
+    {
+     "n": "loop",
+     "line": 5012,
+     "domain": "block.vtx",
+     "body": [
+      {
+       "n": "call",
+       "line": 5014,
+       "callee": "CheckTransaction"
+      },
+      {
+       "n": "row",
+       "line": 5018,
+       "key": "validation.cpp:CheckBlock@W:CheckTransaction",
+       "kind": "W"
+      }
+     ]
+    },
+    {
+     "n": "loop",
+     "line": 5023,
+     "domain": "block.vtx",
+     "body": []
+    },
+    {
+     "n": "row",
+     "line": 5029,
+     "key": "validation.cpp:CheckBlock#4:bad-blk-sigops",
+     "kind": "R"
+    },
+    {
+     "n": "return",
+     "line": 5038
+    }
+   ]
+  },
+  "ContextualCheckBlockHeader": {
+   "file": "validation.cpp",
+   "line": 5077,
+   "body": [
+    {
+     "n": "row",
+     "line": 5091,
+     "key": "validation.cpp:ContextualCheckBlockHeader#1:bad-diffbits",
+     "kind": "R"
+    },
+    {
+     "n": "row",
+     "line": 5095,
+     "key": "validation.cpp:ContextualCheckBlockHeader#2:bad-diffbits",
+     "kind": "R"
+    },
+    {
+     "n": "row",
+     "line": 5107,
+     "key": "validation.cpp:ContextualCheckBlockHeader#3:bad-fork-prior-to-checkpoint",
+     "kind": "R"
+    },
+    {
+     "n": "row",
+     "line": 5113,
+     "key": "validation.cpp:ContextualCheckBlockHeader#4:time-too-old",
+     "kind": "R"
+    },
+    {
+     "n": "row",
+     "line": 5117,
+     "key": "validation.cpp:ContextualCheckBlockHeader#5:time-too-new",
+     "kind": "R"
+    },
+    {
+     "n": "row",
+     "line": 5124,
+     "key": "validation.cpp:ContextualCheckBlockHeader#6:bad-version(0x%08x)",
+     "kind": "R"
+    },
+    {
+     "n": "return",
+     "line": 5128
+    }
+   ]
+  },
+  "ContextualCheckBlock": {
+   "file": "validation.cpp",
+   "line": 5138,
+   "body": [
+    {
+     "n": "row",
+     "line": 5160,
+     "key": "validation.cpp:ContextualCheckBlock#1:bad-blk-length",
+     "kind": "R"
+    },
+    {
+     "n": "loop",
+     "line": 5165,
+     "domain": "block.vtx",
+     "body": [
+      {
+       "n": "row",
+       "line": 5167,
+       "key": "validation.cpp:ContextualCheckBlock#2:bad-txns-nonfinal",
+       "kind": "R"
+      },
+      {
+       "n": "call",
+       "line": 5170,
+       "callee": "ContextualCheckTransaction"
+      },
+      {
+       "n": "row",
+       "line": 5174,
+       "key": "validation.cpp:ContextualCheckBlock@W:ContextualCheckTransaction",
+       "kind": "W"
+      }
+     ]
+    },
+    {
+     "n": "row",
+     "line": 5182,
+     "key": "validation.cpp:ContextualCheckBlock#3:bad-blk-sigops",
+     "kind": "R"
+    },
+    {
+     "n": "block",
+     "line": 5187,
+     "guards": [
+      [
+       "heightincb",
+       true
+      ],
+      [
+       "dip3",
+       false
+      ]
+     ],
+     "body": [
+      {
+       "n": "row",
+       "line": 5192,
+       "key": "validation.cpp:ContextualCheckBlock#4:bad-cb-height",
+       "kind": "R"
+      }
+     ]
+    },
+    {
+     "n": "block",
+     "line": 5196,
+     "guards": [
+      [
+       "dip3",
+       true
+      ]
+     ],
+     "body": [
+      {
+       "n": "row",
+       "line": 5198,
+       "key": "validation.cpp:ContextualCheckBlock#5:bad-cb-type",
+       "kind": "R"
+      }
+     ]
+    },
+    {
+     "n": "return",
+     "line": 5202
+    }
+   ]
+  },
+  "ContextualCheckTransaction": {
+   "file": "validation.cpp",
+   "line": 311,
+   "body": [
+    {
+     "n": "block",
+     "line": 315,
+     "guards": [
+      [
+       "dip3",
+       true
+      ]
+     ],
+     "body": [
+      {
+       "n": "block",
+       "line": 317,
+       "guards": [
+        [
+         "special_version",
+         true
+        ]
+       ],
+       "body": [
+        {
+         "n": "row",
+         "line": 331,
+         "key": "validation.cpp:ContextualCheckTransaction#1:bad-txns-type",
+         "kind": "R"
+        },
+        {
+         "n": "row",
+         "line": 334,
+         "key": "validation.cpp:ContextualCheckTransaction#2:bad-txns-cb-type",
+         "kind": "R"
+        }
+       ]
+      },
+      {
+       "n": "block",
+       "line": 335,
+       "guards": [
+        [
+         "special_version",
+         false
+        ]
+       ],
+       "body": [
+        {
+         "n": "row",
+         "line": 336,
+         "key": "validation.cpp:ContextualCheckTransaction#3:bad-txns-type",
+         "kind": "R"
+        }
+       ]
+      },
+      {
+       "n": "row",
+       "line": 341,
+       "key": "validation.cpp:ContextualCheckTransaction#4:bad-txns-version",
+       "kind": "R",
+       "guards": [
+        [
+         "special_version",
+         false
+        ]
+       ]
+      }
+     ]
+    },
+    {
+     "n": "row",
+     "line": 347,
+     "key": "validation.cpp:ContextualCheckTransaction#5:bad-txns-oversize",
+     "kind": "R"
+    },
+    {
+     "n": "return",
+     "line": 349
+    }
+   ]
+  },
+  "AcceptBlockHeader": {
+   "file": "validation.cpp",
+   "line": 5206,
+   "body": [
+    {
+     "n": "block",
+     "line": 5213,
+     "guards": [
+      [
+       "not_genesis",
+       true
+      ]
+     ],
+     "body": [
+      {
+       "n": "block",
+       "line": 5214,
+       "guards": [
+        [
+         "known_header",
+         true
+        ]
+       ],
+       "body": [
+        {
+         "n": "row",
+         "line": 5221,
+         "key": "validation.cpp:AcceptBlockHeader#1:duplicate",
+         "kind": "R"
+        },
+        {
+         "n": "row",
+         "line": 5225,
+         "key": "validation.cpp:AcceptBlockHeader#2:duplicate",
+         "kind": "R"
+        },
+        {
+         "n": "return",
+         "line": 5227
+        }
+       ]
+      },
+      {
+       "n": "call",
+       "line": 5230,
+       "callee": "CheckBlockHeader"
+      },
+      {
+       "n": "row",
+       "line": 5240,
+       "key": "validation.cpp:AcceptBlockHeader#3:prev-blk-not-found",
+       "kind": "R"
+      },
+      {
+       "n": "row",
+       "line": 5247,
+       "key": "validation.cpp:AcceptBlockHeader#4:bad-prevblk",
+       "kind": "R"
+      },
+      {
+       "n": "row",
+       "line": 5253,
+       "key": "validation.cpp:AcceptBlockHeader#5:bad-prevblk-chainlock",
+       "kind": "R"
+      },
+      {
+       "n": "call",
+       "line": 5256,
+       "callee": "ContextualCheckBlockHeader"
+      },
+      {
+       "n": "block",
+       "line": 5280,
+       "guards": [
+        [
+         "prev_not_valid_scripts",
+         true
+        ]
+       ],
+       "body": [
+        {
+         "n": "loop",
+         "line": 5285,
+         "domain": "other",
+         "body": [
+          {
+           "n": "loop",
+           "line": 5289,
+           "domain": "other",
+           "body": []
+          },
+          {
+           "n": "row",
+           "line": 5295,
+           "key": "validation.cpp:AcceptBlockHeader#6:bad-prevblk",
+           "kind": "R"
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "n": "row",
+       "line": 5305,
+       "key": "validation.cpp:AcceptBlockHeader#7:bad-chainlock",
+       "kind": "R"
+      }
+     ]
+    },
+    {
+     "n": "return",
+     "line": 5332
+    }
+   ]
+  },
+  "AcceptBlock": {
+   "file": "validation.cpp",
+   "line": 5370,
+   "body": [
+    {
+     "n": "call",
+     "line": 5387,
+     "callee": "AcceptBlockHeader"
+    },
+    {
+     "n": "block",
+     "line": 5414,
+     "guards": [
+      [
+       "already_have",
+       true
+      ]
+     ],
+     "body": [
+      {
+       "n": "return",
+       "line": 5414
+      }
+     ]
+    },
+    {
+     "n": "block",
+     "line": 5415,
+     "guards": [
+      [
+       "fRequested",
+       false
+      ]
+     ],
+     "body": [
+      {
+       "n": "block",
+       "line": 5416,
+       "guards": [
+        [
+         "prior_pruned",
+         true
+        ]
+       ],
+       "body": [
+        {
+         "n": "return",
+         "line": 5416
+        }
+       ]
+      },
+      {
+       "n": "block",
+       "line": 5417,
+       "guards": [
+        [
+         "less_work",
+         true
+        ]
+       ],
+       "body": [
+        {
+         "n": "return",
+         "line": 5417
+        }
+       ]
+      },
+      {
+       "n": "block",
+       "line": 5418,
+       "guards": [
+        [
+         "too_far_ahead",
+         true
+        ]
+       ],
+       "body": [
+        {
+         "n": "return",
+         "line": 5418
+        }
+       ]
+      },
+      {
+       "n": "block",
+       "line": 5424,
+       "guards": [
+        [
+         "below_min_work",
+         true
+        ]
+       ],
+       "body": [
+        {
+         "n": "return",
+         "line": 5424
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "n": "call",
+     "line": 5429,
+     "callee": "CheckBlock",
+     "pruned": "X-unr re-call: fChecked (a10 E row AcceptBlock@E:CheckBlock, v:5429)"
+    },
+    {
+     "n": "call",
+     "line": 5430,
+     "callee": "ContextualCheckBlock"
+    },
+    {
+     "n": "return",
+     "line": 5480
+    }
+   ]
+  },
+  "ProcessNewBlock": {
+   "file": "validation.cpp",
+   "line": 5484,
+   "body": [
+    {
+     "n": "call",
+     "line": 5503,
+     "callee": "CheckBlock"
+    },
+    {
+     "n": "block",
+     "line": 5504,
+     "guards": [
+      [
+       "pass",
+       true
+      ]
+     ],
+     "body": [
+      {
+       "n": "call",
+       "line": 5506,
+       "callee": "AcceptBlock"
+      }
+     ]
+    },
+    {
+     "n": "call",
+     "line": 5519,
+     "callee": "ConnectBlock"
+    },
+    {
+     "n": "call",
+     "line": 5528,
+     "callee": "ConnectBlock",
+     "guards": [
+      [
+       "bg_sync",
+       true
+      ]
+     ]
+    },
+    {
+     "n": "return",
+     "line": 5535
+    }
+   ]
+  },
+  "TestBlockValidity": {
+   "file": "validation.cpp",
+   "line": 5561,
+   "body": [
+    {
+     "n": "row",
+     "line": 5568,
+     "key": "validation.cpp:TestBlockValidity#1:bad-chainlock",
+     "kind": "R"
+    },
+    {
+     "n": "call",
+     "line": 5582,
+     "callee": "ContextualCheckBlockHeader"
+    },
+    {
+     "n": "call",
+     "line": 5587,
+     "callee": "CheckBlock"
+    },
+    {
+     "n": "call",
+     "line": 5592,
+     "callee": "ContextualCheckBlock"
+    },
+    {
+     "n": "call",
+     "line": 5597,
+     "callee": "ConnectBlock"
+    },
+    {
+     "n": "return",
+     "line": 5602
+    }
+   ]
+  },
+  "ConnectBlock": {
+   "file": "validation.cpp",
+   "line": 2795,
+   "body": [
+    {
+     "n": "call",
+     "line": 2819,
+     "callee": "CheckBlock",
+     "pruned": "X-unr re-call: already passed with the same flags (a10 E row ConnectBlock@E:CheckBlock, v:2819)"
+    },
+    {
+     "n": "row",
+     "line": 2832,
+     "key": "validation.cpp:ConnectBlock#1:bad-chainlock",
+     "kind": "R"
+    },
+    {
+     "n": "block",
+     "line": 2850,
+     "guards": [
+      [
+       "genesis",
+       true
+      ]
+     ],
+     "body": [
+      {
+       "n": "return",
+       "line": 2853
+      }
+     ]
+    },
+    {
+     "n": "block",
+     "line": 2917,
+     "guards": [
+      [
+       "bip30",
+       true
+      ]
+     ],
+     "body": [
+      {
+       "n": "loop",
+       "line": 2918,
+       "domain": "block.vtx",
+       "body": [
+        {
+         "n": "loop",
+         "line": 2919,
+         "domain": "tx.vout",
+         "body": [
+          {
+           "n": "row",
+           "line": 2922,
+           "key": "validation.cpp:ConnectBlock#2:bad-txns-BIP30",
+           "kind": "R"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "n": "row",
+     "line": 2935,
+     "key": "validation.cpp:ConnectBlock#3:bad-sb-start",
+     "kind": "R"
+    },
+    {
+     "n": "call",
+     "line": 2977,
+     "callee": "ProcessSpecialTxsInBlock"
+    },
+    {
+     "n": "loop",
+     "line": 2993,
+     "domain": "block.vtx",
+     "body": [
+      {
+       "n": "block",
+       "line": 2999,
+       "guards": [
+        [
+         "coinbase",
+         false
+        ]
+       ],
+       "body": [
+        {
+         "n": "call",
+         "line": 3003,
+         "callee": "CheckTxInputs"
+        },
+        {
+         "n": "row",
+         "line": 3006,
+         "key": "validation.cpp:ConnectBlock@W:Consensus::CheckTxInputs",
+         "kind": "W"
+        },
+        {
+         "n": "block",
+         "line": 3013,
+         "guards": [
+          [
+           "v24",
+           true
+          ]
+         ],
+         "body": [
+          {
+           "n": "row",
+           "line": 3018,
+           "key": "validation.cpp:ConnectBlock@W:CheckSharedCollateralSpends",
+           "kind": "W"
+          }
+         ]
+        },
+        {
+         "n": "row",
+         "line": 3025,
+         "key": "validation.cpp:ConnectBlock#4:bad-txns-accumulated-fee-outofrange",
+         "kind": "R"
+        },
+        {
+         "n": "loop",
+         "line": 3032,
+         "domain": "tx.vin",
+         "body": []
+        },
+        {
+         "n": "row",
+         "line": 3038,
+         "key": "validation.cpp:ConnectBlock#5:bad-txns-nonfinal",
+         "kind": "R"
+        }
+       ]
+      },
+      {
+       "n": "row",
+       "line": 3048,
+       "key": "validation.cpp:ConnectBlock#6:bad-blk-sigops",
+       "kind": "R"
+      },
+      {
+       "n": "block",
+       "line": 3051,
+       "guards": [
+        [
+         "coinbase",
+         false
+        ]
+       ],
+       "body": [
+        {
+         "n": "call",
+         "line": 3057,
+         "callee": "CheckInputScripts",
+         "guards": [
+          [
+           "fScriptChecks",
+           true
+          ]
+         ]
+        },
+        {
+         "n": "row",
+         "line": 3059,
+         "key": "validation.cpp:ConnectBlock@W:CheckInputScripts",
+         "kind": "W"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "n": "row",
+     "line": 3085,
+     "key": "validation.cpp:ConnectBlock#7:block-validation-failed",
+     "kind": "wait"
+    },
+    {
+     "n": "block",
+     "line": 3106,
+     "guards": [
+      [
+       "not_ibd",
+       true
+      ]
+     ],
+     "body": [
+      {
+       "n": "loop",
+       "line": 3109,
+       "domain": "block.vtx",
+       "body": [
+        {
+         "n": "block",
+         "line": 3110,
+         "guards": [
+          [
+           "has_lock_inputs",
+           false
+          ]
+         ],
+         "body": [
+          {
+           "n": "skip",
+           "line": 3110
+          }
+         ]
+        },
+        {
+         "n": "row",
+         "line": 3120,
+         "key": "validation.cpp:ConnectBlock#8:conflict-tx-lock",
+         "kind": "R"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "n": "row",
+     "line": 3149,
+     "key": "validation.cpp:ConnectBlock#9:bad-cb-amount",
+     "kind": "R"
+    },
+    {
+     "n": "row",
+     "line": 3162,
+     "key": "validation.cpp:ConnectBlock#10:bad-cb-payee",
+     "kind": "R"
+    },
+    {
+     "n": "block",
+     "line": 3181,
+     "guards": [
+      [
+       "fJustCheck",
+       true
+      ]
+     ],
+     "body": [
+      {
+       "n": "return",
+       "line": 3182
+      }
+     ]
+    },
+    {
+     "n": "return",
+     "line": 3231
+    }
+   ]
+  },
+  "CheckInputScripts": {
+   "file": "validation.cpp",
+   "line": 2317,
+   "body": [
+    {
+     "n": "block",
+     "line": 2319,
+     "guards": [
+      [
+       "coinbase",
+       true
+      ]
+     ],
+     "body": [
+      {
+       "n": "return",
+       "line": 2319
+      }
+     ]
+    },
+    {
+     "n": "block",
+     "line": 2334,
+     "guards": [
+      [
+       "script_cached",
+       true
+      ]
+     ],
+     "body": [
+      {
+       "n": "return",
+       "line": 2335
+      }
+     ]
+    },
+    {
+     "n": "loop",
+     "line": 2342,
+     "domain": "tx.vin",
+     "body": [
+      {
+       "n": "block",
+       "line": 2355,
+       "guards": [
+        [
+         "par",
+         true
+        ]
+       ],
+       "body": [
+        {
+         "n": "defer",
+         "line": 2355,
+         "row": "validation.cpp:CheckInputScripts#2:mandatory-script-verify-flag-failed (%s)",
+         "wait": "validation.cpp:ConnectBlock#7:block-validation-failed"
+        }
+       ]
+      },
+      {
+       "n": "block",
+       "line": 2357,
+       "guards": [
+        [
+         "par",
+         false
+        ]
+       ],
+       "body": [
+        {
+         "n": "row",
+         "line": 2372,
+         "key": "validation.cpp:CheckInputScripts#1:non-mandatory-script-verify-flag (%s)",
+         "kind": "R"
+        },
+        {
+         "n": "row",
+         "line": 2383,
+         "key": "validation.cpp:CheckInputScripts#2:mandatory-script-verify-flag-failed (%s)",
+         "kind": "R"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "n": "return",
+     "line": 2396
+    }
+   ]
+  },
+  "CheckTransaction": {
+   "file": "tx_check.cpp",
+   "line": 14,
+   "body": [
+    {
+     "n": "row",
+     "line": 27,
+     "key": "tx_check.cpp:CheckTransaction#1:bad-txns-vin-empty",
+     "kind": "R"
+    },
+    {
+     "n": "row",
+     "line": 29,
+     "key": "tx_check.cpp:CheckTransaction#2:bad-txns-vout-empty",
+     "kind": "R"
+    },
+    {
+     "n": "row",
+     "line": 32,
+     "key": "tx_check.cpp:CheckTransaction#3:bad-txns-oversize",
+     "kind": "R"
+    },
+    {
+     "n": "row",
+     "line": 34,
+     "key": "tx_check.cpp:CheckTransaction#4:bad-txns-payload-oversize",
+     "kind": "R"
+    },
+    {
+     "n": "loop",
+     "line": 38,
+     "domain": "tx.vout",
+     "body": [
+      {
+       "n": "row",
+       "line": 40,
+       "key": "tx_check.cpp:CheckTransaction#5:bad-txns-vout-negative",
+       "kind": "R"
+      },
+      {
+       "n": "row",
+       "line": 42,
+       "key": "tx_check.cpp:CheckTransaction#6:bad-txns-vout-toolarge",
+       "kind": "R"
+      },
+      {
+       "n": "row",
+       "line": 45,
+       "key": "tx_check.cpp:CheckTransaction#7:bad-txns-txouttotal-toolarge",
+       "kind": "R"
+      }
+     ]
+    },
+    {
+     "n": "loop",
+     "line": 54,
+     "domain": "tx.vin",
+     "body": [
+      {
+       "n": "row",
+       "line": 56,
+       "key": "tx_check.cpp:CheckTransaction#8:bad-txns-inputs-duplicate",
+       "kind": "R"
+      }
+     ]
+    },
+    {
+     "n": "block",
+     "line": 59,
+     "guards": [
+      [
+       "coinbase",
+       true
+      ]
+     ],
+     "body": [
+      {
+       "n": "row",
+       "line": 66,
+       "key": "tx_check.cpp:CheckTransaction#9:bad-cb-length",
+       "kind": "R"
+      }
+     ]
+    },
+    {
+     "n": "block",
+     "line": 67,
+     "guards": [
+      [
+       "coinbase",
+       false
+      ]
+     ],
+     "body": [
+      {
+       "n": "loop",
+       "line": 68,
+       "domain": "tx.vin",
+       "body": [
+        {
+         "n": "row",
+         "line": 70,
+         "key": "tx_check.cpp:CheckTransaction#10:bad-txns-prevout-null",
+         "kind": "R"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "n": "return",
+     "line": 73
+    }
+   ]
+  },
+  "CheckTxInputs": {
+   "file": "tx_verify.cpp",
+   "line": 164,
+   "body": [
+    {
+     "n": "block",
+     "line": 165,
+     "guards": [
+      [
+       "asset_unlock",
+       true
+      ]
+     ],
+     "body": [
+      {
+       "n": "return",
+       "line": 166
+      }
+     ]
+    },
+    {
+     "n": "row",
+     "line": 171,
+     "key": "tx_verify.cpp:Consensus::CheckTxInputs#1:bad-txns-inputs-missingorspent",
+     "kind": "R"
+    },
+    {
+     "n": "loop",
+     "line": 176,
+     "domain": "tx.vin",
+     "body": [
+      {
+       "n": "row",
+       "line": 183,
+       "key": "tx_verify.cpp:Consensus::CheckTxInputs#2:bad-txns-premature-spend-of-coinbase",
+       "kind": "R"
+      },
+      {
+       "n": "row",
+       "line": 190,
+       "key": "tx_verify.cpp:Consensus::CheckTxInputs#3:bad-txns-inputvalues-outofrange",
+       "kind": "R"
+      }
+     ]
+    },
+    {
+     "n": "row",
+     "line": 196,
+     "key": "tx_verify.cpp:Consensus::CheckTxInputs#4:bad-txns-in-belowout",
+     "kind": "R"
+    },
+    {
+     "n": "row",
+     "line": 203,
+     "key": "tx_verify.cpp:Consensus::CheckTxInputs#5:bad-txns-fee-outofrange",
+     "kind": "R"
+    },
+    {
+     "n": "return",
+     "line": 207
+    }
+   ]
+  },
+  "CheckSpecialTxInner": {
+   "file": "specialtxman.cpp",
+   "line": 297,
+   "body": [
+    {
+     "n": "block",
+     "line": 300,
+     "guards": [
+      [
+       "has_payload",
+       false
+      ]
+     ],
+     "body": [
+      {
+       "n": "return",
+       "line": 301
+      }
+     ]
+    },
+    {
+     "n": "row",
+     "line": 304,
+     "key": "specialtxman.cpp:CheckSpecialTxInner#1:bad-tx-type-dip3-inactive",
+     "kind": "R"
+    },
+    {
+     "n": "block",
+     "line": 308,
+     "pruned": "E-evo:Validators: the validator arms past the DIP3 gate (st:304; a10 §6.1, Q-F)"
+    },
+    {
+     "n": "block",
+     "line": 354,
+     "guards": [
+      [
+       "exception",
+       true
+      ]
+     ],
+     "body": [
+      {
+       "n": "row",
+       "line": 356,
+       "key": "specialtxman.cpp:CheckSpecialTxInner#5:failed-check-special-tx",
+       "kind": "R"
+      }
+     ]
+    },
+    {
+     "n": "row",
+     "line": 359,
+     "key": "specialtxman.cpp:CheckSpecialTxInner#6:bad-tx-type-check",
+     "kind": "R"
+    }
+   ]
+  },
+  "ProcessSpecialTxsInBlock": {
+   "file": "specialtxman.cpp",
+   "line": 957,
+   "body": [
+    {
+     "n": "block",
+     "line": 972,
+     "guards": [
+      [
+       "fScriptChecks",
+       true
+      ],
+      [
+       "cb_type5",
+       true
+      ]
+     ],
+     "body": [
+      {
+       "n": "row",
+       "line": 975,
+       "key": "specialtxman.cpp:ProcessSpecialTxsInBlock#1:bad-cbtx-invalid",
+       "kind": "R"
+      },
+      {
+       "n": "row",
+       "line": 982,
+       "key": "specialtxman.cpp:ProcessSpecialTxsInBlock@W:CheckCbTx",
+       "kind": "W"
+      },
+      {
+       "n": "row",
+       "line": 987,
+       "key": "specialtxman.cpp:ProcessSpecialTxsInBlock#2:bad-cbtx-payload",
+       "kind": "R"
+      }
+     ]
+    },
+    {
+     "n": "row",
+     "line": 993,
+     "key": "specialtxman.cpp:ProcessSpecialTxsInBlock#3:bad-cbtx-version",
+     "kind": "R"
+    },
+    {
+     "n": "loop",
+     "line": 1009,
+     "domain": "block.vtx",
+     "body": [
+      {
+       "n": "row",
+       "line": 1014,
+       "key": "specialtxman.cpp:ProcessSpecialTxsInBlock@W:CheckSharedCollateralTemplateOutputs",
+       "kind": "W"
+      },
+      {
+       "n": "block",
+       "line": 1021,
+       "guards": [
+        [
+         "cb_type5_at",
+         true
+        ]
+       ],
+       "body": [
+        {
+         "n": "skip",
+         "line": 1021
+        }
+       ]
+      },
+      {
+       "n": "call",
+       "line": 1027,
+       "callee": "CheckSpecialTxInner"
+      },
+      {
+       "n": "row",
+       "line": 1029,
+       "key": "specialtxman.cpp:ProcessSpecialTxsInBlock@W:CheckSpecialTxInner",
+       "kind": "W"
+      }
+     ]
+    },
+    {
+     "n": "block",
+     "line": 1088,
+     "guards": [
+      [
+       "cbtx_decoded",
+       true
+      ]
+     ],
+     "body": [
+      {
+       "n": "row",
+       "line": 1099,
+       "key": "specialtxman.cpp:ProcessSpecialTxsInBlock#4:bad-cbtx-mnmerkleroot",
+       "kind": "R"
+      },
+      {
+       "n": "row",
+       "line": 1114,
+       "key": "specialtxman.cpp:ProcessSpecialTxsInBlock#5:bad-cbtx-quorummerkleroot",
+       "kind": "R"
+      }
+     ]
+    },
+    {
+     "n": "block",
+     "line": 1150,
+     "guards": [
+      [
+       "exception",
+       true
+      ]
+     ],
+     "body": [
+      {
+       "n": "row",
+       "line": 1152,
+       "key": "specialtxman.cpp:ProcessSpecialTxsInBlock#6:failed-procspectxsinblock",
+       "kind": "R"
+      }
+     ]
+    },
+    {
+     "n": "return",
+     "line": 1155
+    }
+   ]
+  }
+ },
+ "pruned": [
+  {
+   "key": "specialtxman.cpp:CheckSpecialTxInner#2:bad-cbtx-invalid",
+   "reason": "E-evo:Validators: the validator arms past the DIP3 gate (st:304; a10 §6.1, Q-F)"
+  },
+  {
+   "key": "specialtxman.cpp:CheckSpecialTxInner#3:bad-cbtx-payload",
+   "reason": "E-evo:Validators: the validator arms past the DIP3 gate (st:304; a10 §6.1, Q-F)"
+  },
+  {
+   "key": "specialtxman.cpp:CheckSpecialTxInner#4:bad-qc-payload",
+   "reason": "E-evo:Validators: the validator arms past the DIP3 gate (st:304; a10 §6.1, Q-F)"
+  }
+ ],
+ "structural_reach": {
+  "mining.cpp:getblocktemplate@pre754:duplicate": [
+   "Proposal"
+  ],
+  "mining.cpp:getblocktemplate@pre756:duplicate-invalid": [
+   "Proposal"
+  ],
+  "mining.cpp:getblocktemplate@pre758:duplicate-inconclusive": [
+   "Proposal"
+  ],
+  "mining.cpp:getblocktemplate@pre762:inconclusive-not-best-prevblk": [
+   "Proposal"
+  ],
+  "mining.cpp:submitblock@pre1084:Block does not start with a coinbase": [
+   "Submit"
+  ],
+  "mining.cpp:submitblock@pre1094:duplicate": [
+   "Submit"
+  ],
+  "mining.cpp:submitblock@pre1097:duplicate-invalid": [
+   "Submit"
+  ],
+  "mining.cpp:submitheader@pre1145:Must submit previous header": [
+   "Header"
+  ],
+  "specialtxman.cpp:CheckSpecialTxInner#1:bad-tx-type-dip3-inactive": [
+   "Submit",
+   "Proposal"
+  ],
+  "specialtxman.cpp:CheckSpecialTxInner#5:failed-check-special-tx": [
+   "Submit",
+   "Proposal"
+  ],
+  "specialtxman.cpp:CheckSpecialTxInner#6:bad-tx-type-check": [
+   "Submit",
+   "Proposal"
+  ],
+  "specialtxman.cpp:ProcessSpecialTxsInBlock#1:bad-cbtx-invalid": [
+   "Submit",
+   "Proposal"
+  ],
+  "specialtxman.cpp:ProcessSpecialTxsInBlock#2:bad-cbtx-payload": [
+   "Submit",
+   "Proposal"
+  ],
+  "specialtxman.cpp:ProcessSpecialTxsInBlock#3:bad-cbtx-version": [
+   "Submit",
+   "Proposal"
+  ],
+  "specialtxman.cpp:ProcessSpecialTxsInBlock#4:bad-cbtx-mnmerkleroot": [
+   "Submit",
+   "Proposal"
+  ],
+  "specialtxman.cpp:ProcessSpecialTxsInBlock#5:bad-cbtx-quorummerkleroot": [
+   "Submit",
+   "Proposal"
+  ],
+  "specialtxman.cpp:ProcessSpecialTxsInBlock#6:failed-procspectxsinblock": [
+   "Submit",
+   "Proposal"
+  ],
+  "specialtxman.cpp:ProcessSpecialTxsInBlock@W:CheckCbTx": [
+   "Submit",
+   "Proposal"
+  ],
+  "specialtxman.cpp:ProcessSpecialTxsInBlock@W:CheckSharedCollateralTemplateOutputs": [
+   "Submit",
+   "Proposal"
+  ],
+  "specialtxman.cpp:ProcessSpecialTxsInBlock@W:CheckSpecialTxInner": [
+   "Submit",
+   "Proposal"
+  ],
+  "tx_check.cpp:CheckTransaction#10:bad-txns-prevout-null": [
+   "Submit",
+   "Proposal"
+  ],
+  "tx_check.cpp:CheckTransaction#1:bad-txns-vin-empty": [
+   "Submit",
+   "Proposal"
+  ],
+  "tx_check.cpp:CheckTransaction#2:bad-txns-vout-empty": [
+   "Submit",
+   "Proposal"
+  ],
+  "tx_check.cpp:CheckTransaction#3:bad-txns-oversize": [
+   "Submit",
+   "Proposal"
+  ],
+  "tx_check.cpp:CheckTransaction#4:bad-txns-payload-oversize": [
+   "Submit",
+   "Proposal"
+  ],
+  "tx_check.cpp:CheckTransaction#5:bad-txns-vout-negative": [
+   "Submit",
+   "Proposal"
+  ],
+  "tx_check.cpp:CheckTransaction#6:bad-txns-vout-toolarge": [
+   "Submit",
+   "Proposal"
+  ],
+  "tx_check.cpp:CheckTransaction#7:bad-txns-txouttotal-toolarge": [
+   "Submit",
+   "Proposal"
+  ],
+  "tx_check.cpp:CheckTransaction#8:bad-txns-inputs-duplicate": [
+   "Submit",
+   "Proposal"
+  ],
+  "tx_check.cpp:CheckTransaction#9:bad-cb-length": [
+   "Submit",
+   "Proposal"
+  ],
+  "tx_verify.cpp:Consensus::CheckTxInputs#1:bad-txns-inputs-missingorspent": [
+   "Submit",
+   "Proposal"
+  ],
+  "tx_verify.cpp:Consensus::CheckTxInputs#2:bad-txns-premature-spend-of-coinbase": [
+   "Submit",
+   "Proposal"
+  ],
+  "tx_verify.cpp:Consensus::CheckTxInputs#3:bad-txns-inputvalues-outofrange": [
+   "Submit",
+   "Proposal"
+  ],
+  "tx_verify.cpp:Consensus::CheckTxInputs#4:bad-txns-in-belowout": [
+   "Submit",
+   "Proposal"
+  ],
+  "tx_verify.cpp:Consensus::CheckTxInputs#5:bad-txns-fee-outofrange": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:AcceptBlockHeader#1:duplicate": [
+   "Submit",
+   "Header"
+  ],
+  "validation.cpp:AcceptBlockHeader#2:duplicate": [
+   "Submit",
+   "Header"
+  ],
+  "validation.cpp:AcceptBlockHeader#3:prev-blk-not-found": [
+   "Submit",
+   "Header"
+  ],
+  "validation.cpp:AcceptBlockHeader#4:bad-prevblk": [
+   "Submit",
+   "Header"
+  ],
+  "validation.cpp:AcceptBlockHeader#5:bad-prevblk-chainlock": [
+   "Submit",
+   "Header"
+  ],
+  "validation.cpp:AcceptBlockHeader#6:bad-prevblk": [
+   "Submit",
+   "Header"
+  ],
+  "validation.cpp:AcceptBlockHeader#7:bad-chainlock": [
+   "Submit",
+   "Header"
+  ],
+  "validation.cpp:CheckBlock#1:bad-blk-length": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:CheckBlock#2:bad-cb-missing": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:CheckBlock#3:bad-cb-multiple": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:CheckBlock#4:bad-blk-sigops": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:CheckBlock@W:CheckTransaction": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:CheckBlockHeader#1:high-hash": [
+   "Submit",
+   "Proposal",
+   "Header"
+  ],
+  "validation.cpp:CheckBlockHeader#2:devnet-genesis": [
+   "Submit",
+   "Proposal",
+   "Header"
+  ],
+  "validation.cpp:CheckInputScripts#1:non-mandatory-script-verify-flag (%s)": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:CheckInputScripts#2:mandatory-script-verify-flag-failed (%s)": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:CheckMerkleRoot#1:bad-txnmrklroot": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:CheckMerkleRoot#2:bad-txns-duplicate": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:CheckMerkleRoot#3:bad-cbtx-assetunlockmerkleroot": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ConnectBlock#10:bad-cb-payee": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ConnectBlock#1:bad-chainlock": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ConnectBlock#2:bad-txns-BIP30": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ConnectBlock#3:bad-sb-start": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ConnectBlock#4:bad-txns-accumulated-fee-outofrange": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ConnectBlock#5:bad-txns-nonfinal": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ConnectBlock#6:bad-blk-sigops": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ConnectBlock#7:block-validation-failed": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ConnectBlock#8:conflict-tx-lock": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ConnectBlock#9:bad-cb-amount": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ConnectBlock@W:CheckInputScripts": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ConnectBlock@W:CheckSharedCollateralSpends": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ConnectBlock@W:Consensus::CheckTxInputs": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ContextualCheckBlock#1:bad-blk-length": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ContextualCheckBlock#2:bad-txns-nonfinal": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ContextualCheckBlock#3:bad-blk-sigops": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ContextualCheckBlock#4:bad-cb-height": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ContextualCheckBlock#5:bad-cb-type": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ContextualCheckBlock@W:ContextualCheckTransaction": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ContextualCheckBlockHeader#1:bad-diffbits": [
+   "Submit",
+   "Proposal",
+   "Header"
+  ],
+  "validation.cpp:ContextualCheckBlockHeader#2:bad-diffbits": [
+   "Submit",
+   "Proposal",
+   "Header"
+  ],
+  "validation.cpp:ContextualCheckBlockHeader#3:bad-fork-prior-to-checkpoint": [
+   "Submit",
+   "Proposal",
+   "Header"
+  ],
+  "validation.cpp:ContextualCheckBlockHeader#4:time-too-old": [
+   "Submit",
+   "Proposal",
+   "Header"
+  ],
+  "validation.cpp:ContextualCheckBlockHeader#5:time-too-new": [
+   "Submit",
+   "Proposal",
+   "Header"
+  ],
+  "validation.cpp:ContextualCheckBlockHeader#6:bad-version(0x%08x)": [
+   "Submit",
+   "Proposal",
+   "Header"
+  ],
+  "validation.cpp:ContextualCheckTransaction#1:bad-txns-type": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ContextualCheckTransaction#2:bad-txns-cb-type": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ContextualCheckTransaction#3:bad-txns-type": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ContextualCheckTransaction#4:bad-txns-version": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:ContextualCheckTransaction#5:bad-txns-oversize": [
+   "Submit",
+   "Proposal"
+  ],
+  "validation.cpp:TestBlockValidity#1:bad-chainlock": [
+   "Proposal"
+  ]
+ }
+}
