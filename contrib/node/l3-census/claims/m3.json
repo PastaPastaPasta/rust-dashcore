@@ -1,0 +1,3553 @@
+{
+ "provenance": {
+  "tag": "v24.1.0-rc.3",
+  "commit": "ff7d37b6ed0c3b739df3e9e74ba013a13410bca8",
+  "claims_version": 2,
+  "inputs": {
+   "inventory-tree-v24.1.0-rc.3.json": "e90a4f9ab6deae78271f97c251e06235fc92904c5a249103f0f117b93c9c0402",
+   "inventory-v24.1.0-rc.3.json": "5e1e0e02ab1427f10312b8e69c70a855f037c50c6b9c11d933590c34f0baf455",
+   "o10-overlay-v24.1.0-rc.3.json": "e5466572d8e1b8843c7552786791a8486ca48a09bfa158ef928818b7ae0d837e"
+  },
+  "note": "l3-census.py o10-check (O10 plan §5.3): every row and case M3 requires, and every row and string deferred past M3 (never covered)"
+ },
+ "milestone": "M3",
+ "inputs": {
+  "union": [
+   "av",
+   "full",
+   "o10_alt_smoke",
+   "o10_gen",
+   "o10_pairs",
+   "tier1",
+   "warn"
+  ],
+  "regime": [
+   "o10_regime"
+  ],
+  "refused": [
+   "devnet",
+   "o10_dip3",
+   "replay"
+  ]
+ },
+ "rows": [
+  {
+   "key": "validation.cpp:CheckBlockHeader#1:high-hash",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:CheckBlockHeader#2:devnet-genesis",
+   "a10_decision": "X-reg",
+   "require": "exercised",
+   "or": "unproven-exempt(DEC)",
+   "slice": "O10-11",
+   "source": "o10 overlay"
+  },
+  {
+   "key": "validation.cpp:CheckMerkleRoot#1:bad-txnmrklroot",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:CheckMerkleRoot#2:bad-txns-duplicate",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:CheckBlock#1:bad-blk-length",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:CheckBlock#2:bad-cb-missing",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:CheckBlock#3:bad-cb-multiple",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:CheckBlock#4:bad-blk-sigops",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:ContextualCheckBlockHeader#1:bad-diffbits",
+   "a10_decision": "X-reg",
+   "require": "exercised",
+   "or": "unproven-exempt(DEC)",
+   "slice": "O10-11",
+   "source": "o10 overlay"
+  },
+  {
+   "key": "validation.cpp:ContextualCheckBlockHeader#2:bad-diffbits",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:ContextualCheckBlockHeader#3:bad-fork-prior-to-checkpoint",
+   "a10_decision": "X-reg",
+   "require": "exercised",
+   "or": "unproven-exempt(DEC)",
+   "slice": "O10-11",
+   "source": "o10 overlay"
+  },
+  {
+   "key": "validation.cpp:ContextualCheckBlockHeader#4:time-too-old",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:ContextualCheckBlockHeader#5:time-too-new",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:ContextualCheckBlockHeader#6:bad-version(0x%08x)",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:ContextualCheckBlock#1:bad-blk-length",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:ContextualCheckBlock#2:bad-txns-nonfinal",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:ContextualCheckBlock#3:bad-blk-sigops",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:ContextualCheckBlock#4:bad-cb-height",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:ContextualCheckTransaction#5:bad-txns-oversize",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:AcceptBlockHeader#1:duplicate",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:AcceptBlockHeader#3:prev-blk-not-found",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:AcceptBlockHeader#4:bad-prevblk",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:AcceptBlockHeader#6:bad-prevblk",
+   "a10_decision": "X-unr",
+   "require": "proven-unreachable",
+   "proof": "a10 inventory: validation.cpp:AcceptBlockHeader#6:bad-prevblk (SetBlockFailureFlags has marked the descendants of every block in m_failed_blocks, so such a parent is refused as failed first)"
+  },
+  {
+   "key": "validation.cpp:ConnectBlock#2:bad-txns-BIP30",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:ConnectBlock#3:bad-sb-start",
+   "a10_decision": "X-reg",
+   "require": "unproven-exempt",
+   "dec": "DEC-988",
+   "owner": "L3",
+   "source": "o10 overlay"
+  },
+  {
+   "key": "validation.cpp:ConnectBlock#4:bad-txns-accumulated-fee-outofrange",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:ConnectBlock#5:bad-txns-nonfinal",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:ConnectBlock#6:bad-blk-sigops",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:ConnectBlock#7:block-validation-failed",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:ConnectBlock#9:bad-cb-amount",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "validation.cpp:CheckInputScripts#1:non-mandatory-script-verify-flag (%s)",
+   "a10_decision": "X-unr",
+   "require": "proven-unreachable",
+   "proof": "a10 inventory: validation.cpp:CheckInputScripts#1:non-mandatory-script-verify-flag (%s) (block flags carry no non-mandatory bits, so hasNonMandatoryFlags is false)"
+  },
+  {
+   "key": "validation.cpp:CheckInputScripts#2:mandatory-script-verify-flag-failed (%s)",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "tx_check.cpp:CheckTransaction#1:bad-txns-vin-empty",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "tx_check.cpp:CheckTransaction#2:bad-txns-vout-empty",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "tx_check.cpp:CheckTransaction#3:bad-txns-oversize",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "tx_check.cpp:CheckTransaction#4:bad-txns-payload-oversize",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "tx_check.cpp:CheckTransaction#5:bad-txns-vout-negative",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "tx_check.cpp:CheckTransaction#6:bad-txns-vout-toolarge",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "tx_check.cpp:CheckTransaction#7:bad-txns-txouttotal-toolarge",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "tx_check.cpp:CheckTransaction#8:bad-txns-inputs-duplicate",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "tx_check.cpp:CheckTransaction#9:bad-cb-length",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "tx_check.cpp:CheckTransaction#10:bad-txns-prevout-null",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "tx_verify.cpp:Consensus::CheckTxInputs#1:bad-txns-inputs-missingorspent",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "tx_verify.cpp:Consensus::CheckTxInputs#2:bad-txns-premature-spend-of-coinbase",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "tx_verify.cpp:Consensus::CheckTxInputs#3:bad-txns-inputvalues-outofrange",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "tx_verify.cpp:Consensus::CheckTxInputs#4:bad-txns-in-belowout",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "tx_verify.cpp:Consensus::CheckTxInputs#5:bad-txns-fee-outofrange",
+   "a10_decision": "X-unr",
+   "require": "proven-unreachable",
+   "proof": "a10 inventory: tx_verify.cpp:Consensus::CheckTxInputs#5:bad-txns-fee-outofrange (0 <= out <= in <= MAX_MONEY already enforced by :190/:196 and tc:40-45)"
+  },
+  {
+   "key": "specialtxman.cpp:CheckSpecialTxInner#1:bad-tx-type-dip3-inactive",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "specialtxman.cpp:CheckSpecialTxInner#2:bad-cbtx-invalid",
+   "a10_decision": "X-unr",
+   "require": "proven-unreachable",
+   "proof": "a10 inventory: specialtxman.cpp:CheckSpecialTxInner#2:bad-cbtx-invalid (after the DIP3 gate at :228 (pre-DIP3 regime))"
+  },
+  {
+   "key": "specialtxman.cpp:CheckSpecialTxInner#3:bad-cbtx-payload",
+   "a10_decision": "X-unr",
+   "require": "proven-unreachable",
+   "proof": "a10 inventory: specialtxman.cpp:CheckSpecialTxInner#3:bad-cbtx-payload (after the gate)"
+  },
+  {
+   "key": "specialtxman.cpp:CheckSpecialTxInner#4:bad-qc-payload",
+   "a10_decision": "X-unr",
+   "require": "proven-unreachable",
+   "proof": "a10 inventory: specialtxman.cpp:CheckSpecialTxInner#4:bad-qc-payload (after the gate)"
+  },
+  {
+   "key": "specialtxman.cpp:CheckSpecialTxInner#5:failed-check-special-tx",
+   "a10_decision": "X-unr",
+   "require": "proven-unreachable",
+   "proof": "a10 inventory: specialtxman.cpp:CheckSpecialTxInner#5:failed-check-special-tx (after the gate (exception catch))"
+  },
+  {
+   "key": "specialtxman.cpp:CheckSpecialTxInner#6:bad-tx-type-check",
+   "a10_decision": "X-unr",
+   "require": "proven-unreachable",
+   "proof": "a10 inventory: specialtxman.cpp:CheckSpecialTxInner#6:bad-tx-type-check (after the gate)"
+  },
+  {
+   "key": "specialtxman.cpp:ProcessSpecialTxsInBlock#1:bad-cbtx-invalid",
+   "a10_decision": "X-unr",
+   "require": "proven-unreachable",
+   "proof": "a10 inventory: specialtxman.cpp:ProcessSpecialTxsInBlock#1:bad-cbtx-invalid (vtx[0] is a coinbase (CheckBlock#2 runs first on every path))"
+  },
+  {
+   "key": "specialtxman.cpp:ProcessSpecialTxsInBlock#2:bad-cbtx-payload",
+   "a10_decision": "C",
+   "require": "exercised"
+  },
+  {
+   "key": "specialtxman.cpp:ProcessSpecialTxsInBlock#3:bad-cbtx-version",
+   "a10_decision": "X-reg",
+   "require": "proven-unreachable",
+   "modes": [
+    "Submit",
+    "Proposal"
+   ],
+   "proof": "o10 overlay: specialtxman.cpp:ProcessSpecialTxsInBlock#3:bad-cbtx-version"
+  },
+  {
+   "key": "specialtxman.cpp:ProcessSpecialTxsInBlock#6:failed-procspectxsinblock",
+   "a10_decision": "X-unr",
+   "require": "proven-unreachable",
+   "proof": "a10 inventory: specialtxman.cpp:ProcessSpecialTxsInBlock#6:failed-procspectxsinblock (the catch of a non-EvoDb exception; the pre-DIP3 path has no throwing callee)"
+  },
+  {
+   "key": "validation.cpp:AcceptBlock@E:CheckBlock",
+   "a10_decision": "X-unr",
+   "require": "proven-unreachable",
+   "proof": "a10 inventory: validation.cpp:AcceptBlock@E:CheckBlock (re-call: fChecked)"
+  },
+  {
+   "key": "validation.cpp:ConnectBlock@E:CheckBlock",
+   "a10_decision": "X-unr",
+   "require": "proven-unreachable",
+   "proof": "a10 inventory: validation.cpp:ConnectBlock@E:CheckBlock (re-call: already passed with the same flags)"
+  }
+ ],
+ "cases": [
+  {
+   "id": "o10.pair.class1",
+   "slice": "O10-2",
+   "par": [
+    "par1",
+    "par4"
+   ],
+   "require": "exercised",
+   "class": "cross-call within one tx iteration",
+   "source": "§4.5"
+  },
+  {
+   "id": "o10.pair.class1.solos",
+   "slice": "O10-2",
+   "require": "exercised",
+   "source": "§4.5, M-1 solo controls"
+  },
+  {
+   "id": "o10.pair.class2",
+   "slice": "O10-2",
+   "par": [
+    "par1",
+    "par4"
+   ],
+   "require": "exercised",
+   "class": "same loop, different tx, both orders",
+   "source": "§4.5"
+  },
+  {
+   "id": "o10.pair.class2.solos",
+   "slice": "O10-2",
+   "require": "exercised",
+   "source": "§4.5, M-1 solo controls"
+  },
+  {
+   "id": "o10.pair.class3",
+   "slice": "O10-2",
+   "par": [
+    "par1",
+    "par4"
+   ],
+   "require": "exercised",
+   "class": "same tx, different callee rows",
+   "source": "§4.5"
+  },
+  {
+   "id": "o10.pair.class3.solos",
+   "slice": "O10-2",
+   "require": "exercised",
+   "source": "§4.5, M-1 solo controls"
+  },
+  {
+   "id": "o10.pair.class4",
+   "slice": "O10-2",
+   "par": [
+    "par1",
+    "par4"
+   ],
+   "require": "exercised",
+   "class": "input order within CheckTxInputs",
+   "source": "§4.5"
+  },
+  {
+   "id": "o10.pair.class4.solos",
+   "slice": "O10-2",
+   "require": "exercised",
+   "source": "§4.5, M-1 solo controls"
+  },
+  {
+   "id": "o10.pair.class5",
+   "slice": "O10-2",
+   "par": [
+    "par1",
+    "par4"
+   ],
+   "require": "exercised",
+   "class": "mode-divergent (Submit != Proposal)",
+   "source": "§4.5"
+  },
+  {
+   "id": "o10.pair.class5.solos",
+   "slice": "O10-2",
+   "require": "exercised",
+   "source": "§4.5, M-1 solo controls"
+  },
+  {
+   "id": "o10.pair.class6",
+   "slice": "O10-2",
+   "par": [
+    "par1",
+    "par4"
+   ],
+   "require": "exercised",
+   "class": "par-divergent, deduplicated against a10 group M",
+   "source": "§4.5"
+  },
+  {
+   "id": "o10.pair.class6.solos",
+   "slice": "O10-2",
+   "require": "exercised",
+   "source": "§4.5, M-1 solo controls"
+  },
+  {
+   "id": "o10.pair.class7",
+   "slice": "O10-2",
+   "par": [
+    "par1",
+    "par4"
+   ],
+   "require": "exercised",
+   "class": "AcceptBlockHeader prev-state x header defect",
+   "source": "§4.5"
+  },
+  {
+   "id": "o10.pair.class7.solos",
+   "slice": "O10-2",
+   "require": "exercised",
+   "source": "§4.5, M-1 solo controls"
+  },
+  {
+   "id": "o10.pair.class8",
+   "slice": "O10-2",
+   "par": [
+    "par1",
+    "par4"
+   ],
+   "require": "exercised",
+   "class": "header-only pairs in CCBH order",
+   "source": "§4.5"
+  },
+  {
+   "id": "o10.pair.class8.solos",
+   "slice": "O10-2",
+   "require": "exercised",
+   "source": "§4.5, M-1 solo controls"
+  },
+  {
+   "id": "o10.pair.class9",
+   "slice": "O10-2",
+   "par": [
+    "par1",
+    "par4"
+   ],
+   "require": "exercised",
+   "class": "pre-loop row x loop-body row, at index 1 and the last index",
+   "source": "§4.5"
+  },
+  {
+   "id": "o10.pair.class9.solos",
+   "slice": "O10-2",
+   "require": "exercised",
+   "source": "§4.5, M-1 solo controls"
+  },
+  {
+   "id": "o10.pair.class10",
+   "slice": "O10-2",
+   "par": [
+    "par1",
+    "par4"
+   ],
+   "require": "exercised",
+   "class": "loop-body row x post-loop row, at index 1 and the last index",
+   "source": "§4.5"
+  },
+  {
+   "id": "o10.pair.class10.solos",
+   "slice": "O10-2",
+   "require": "exercised",
+   "source": "§4.5, M-1 solo controls"
+  },
+  {
+   "id": "o10.w.W1",
+   "slice": "O10-2",
+   "par": [
+    "par1",
+    "par4"
+   ],
+   "require": "exercised",
+   "source": "§4.4"
+  },
+  {
+   "id": "o10.w.W1.solos",
+   "slice": "O10-2",
+   "require": "exercised",
+   "source": "§4.4, M-1 solo controls"
+  },
+  {
+   "id": "o10.w.W2",
+   "slice": "O10-2",
+   "par": [
+    "par1",
+    "par4"
+   ],
+   "require": "exercised",
+   "source": "§4.4"
+  },
+  {
+   "id": "o10.w.W2.solos",
+   "slice": "O10-2",
+   "require": "exercised",
+   "source": "§4.4, M-1 solo controls"
+  },
+  {
+   "id": "o10.w.W3",
+   "slice": "O10-2",
+   "par": [
+    "par1",
+    "par4"
+   ],
+   "require": "exercised",
+   "source": "§4.4"
+  },
+  {
+   "id": "o10.w.W3.solos",
+   "slice": "O10-2",
+   "require": "exercised",
+   "source": "§4.4, M-1 solo controls"
+  },
+  {
+   "id": "o10.w.W3b",
+   "slice": "O10-2",
+   "par": [
+    "par1",
+    "par4"
+   ],
+   "require": "exercised",
+   "source": "§4.4"
+  },
+  {
+   "id": "o10.w.W3b.solos",
+   "slice": "O10-2",
+   "require": "exercised",
+   "source": "§4.4, M-1 solo controls"
+  },
+  {
+   "id": "o10.w.W4",
+   "slice": "O10-2",
+   "par": [
+    "par1",
+    "par4"
+   ],
+   "require": "exercised",
+   "source": "§4.4"
+  },
+  {
+   "id": "o10.w.W4.solos",
+   "slice": "O10-2",
+   "require": "exercised",
+   "source": "§4.4, M-1 solo controls"
+  },
+  {
+   "id": "o10.w.W5",
+   "slice": "O10-2",
+   "par": [
+    "par1",
+    "par4"
+   ],
+   "require": "exercised",
+   "source": "§4.4"
+  },
+  {
+   "id": "o10.w.W5.solos",
+   "slice": "O10-2",
+   "require": "exercised",
+   "source": "§4.4, M-1 solo controls"
+  },
+  {
+   "id": "o10.w.W6",
+   "slice": "O10-2",
+   "par": [
+    "par1",
+    "par4"
+   ],
+   "require": "exercised",
+   "source": "§4.4"
+  },
+  {
+   "id": "o10.w.W6.solos",
+   "slice": "O10-2",
+   "require": "exercised",
+   "source": "§4.4, M-1 solo controls"
+  },
+  {
+   "id": "o10.time_mtp_edge",
+   "slice": "O10-3",
+   "modes": [
+    "Submit",
+    "Proposal",
+    "Header"
+   ],
+   "require": "exercised",
+   "source": "§3.1 (accept twins)"
+  },
+  {
+   "id": "o10.time_future_edge",
+   "slice": "O10-3",
+   "modes": [
+    "Submit",
+    "Proposal",
+    "Header"
+   ],
+   "require": "exercised",
+   "source": "§3.1 (accept twins)"
+  },
+  {
+   "id": "o10.gen.minimums",
+   "slice": "O10-3",
+   "require": "exercised",
+   "n_per_par": 2000,
+   "families": [
+    "hdr.version",
+    "hdr.prev",
+    "hdr.merkle",
+    "hdr.time",
+    "hdr.bits",
+    "cb.scriptsig",
+    "cb.value",
+    "cb.outputs",
+    "tx.version",
+    "tx.locktime",
+    "tx.sequence",
+    "tx.prevout",
+    "tx.value",
+    "tx.script",
+    "blk.structure"
+   ],
+   "min_verified_per_family": 40,
+   "min_distinct_bound": 25,
+   "source": "§3.4 (a run below a minimum is incomplete)"
+  },
+  {
+   "id": "o10.base.controls",
+   "slice": "O10-4",
+   "require": "exercised",
+   "source": "§6.2 (two base controls at one parent and mocktime: distinct hashes, both pass)"
+  }
+ ],
+ "deferred": [
+  {
+   "key": "validation.cpp:CheckMerkleRoot#3:bad-cbtx-assetunlockmerkleroot",
+   "a10_decision": "X-evo",
+   "source": "o10 overlay",
+   "status": "deferred",
+   "slice": "O10-5",
+   "dep": [
+    "MN0-2a",
+    "CH7a-4a",
+    "P-1"
+   ],
+   "milestone": "M4",
+   "reason": "evo: a decoded CbTx at MERKLE_ROOT_ASSETUNLOCKS; O10-5's leg (Q-2)"
+  },
+  {
+   "key": "validation.cpp:ContextualCheckBlock#5:bad-cb-type",
+   "a10_decision": "X-reg",
+   "source": "o10 overlay",
+   "status": "deferred",
+   "slice": "O10-5",
+   "dep": [
+    "MN0-2a",
+    "CH7a-4a",
+    "P-1"
+   ],
+   "milestone": "M4",
+   "reason": "regime-excluded: DIP3-gated (DIP3 at 2000 under D49); O10-5's leg (Q-2)"
+  },
+  {
+   "key": "validation.cpp:ContextualCheckTransaction#1:bad-txns-type",
+   "a10_decision": "X-reg",
+   "source": "o10 overlay",
+   "status": "deferred",
+   "slice": "O10-5",
+   "dep": [
+    "MN0-2a",
+    "CH7a-4a",
+    "P-1"
+   ],
+   "milestone": "M4",
+   "reason": "regime-excluded: DIP3-gated; O10-5's leg (Q-2)"
+  },
+  {
+   "key": "validation.cpp:ContextualCheckTransaction#2:bad-txns-cb-type",
+   "a10_decision": "X-reg",
+   "source": "o10 overlay",
+   "status": "deferred",
+   "slice": "O10-5",
+   "dep": [
+    "MN0-2a",
+    "CH7a-4a",
+    "P-1"
+   ],
+   "milestone": "M4",
+   "reason": "regime-excluded: DIP3-gated; O10-5's leg (Q-2)"
+  },
+  {
+   "key": "validation.cpp:ContextualCheckTransaction#3:bad-txns-type",
+   "a10_decision": "X-reg",
+   "source": "o10 overlay",
+   "status": "deferred",
+   "slice": "O10-5",
+   "dep": [
+    "MN0-2a",
+    "CH7a-4a",
+    "P-1"
+   ],
+   "milestone": "M4",
+   "reason": "regime-excluded: DIP3-gated; O10-5's leg (Q-2)"
+  },
+  {
+   "key": "validation.cpp:ContextualCheckTransaction#4:bad-txns-version",
+   "a10_decision": "X-reg",
+   "source": "o10 overlay",
+   "status": "deferred",
+   "slice": "O10-5",
+   "dep": [
+    "MN0-2a",
+    "CH7a-4a",
+    "P-1"
+   ],
+   "milestone": "M4",
+   "reason": "regime-excluded: DIP3-gated; O10-5's leg (Q-2)"
+  },
+  {
+   "key": "validation.cpp:AcceptBlockHeader#2:duplicate",
+   "a10_decision": "X-cl",
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-3",
+    "LK1a"
+   ],
+   "milestone": "M4",
+   "reason": "ChainLock and InstantSend rows (§5.3: X-cl → O10-7a; §3.3 CbTx/CL deps)"
+  },
+  {
+   "key": "validation.cpp:AcceptBlockHeader#5:bad-prevblk-chainlock",
+   "a10_decision": "X-cl",
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-3",
+    "LK1a"
+   ],
+   "milestone": "M4",
+   "reason": "ChainLock and InstantSend rows (§5.3: X-cl → O10-7a; §3.3 CbTx/CL deps)"
+  },
+  {
+   "key": "validation.cpp:AcceptBlockHeader#7:bad-chainlock",
+   "a10_decision": "X-cl",
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-3",
+    "LK1a"
+   ],
+   "milestone": "M4",
+   "reason": "ChainLock and InstantSend rows (§5.3: X-cl → O10-7a; §3.3 CbTx/CL deps)"
+  },
+  {
+   "key": "validation.cpp:TestBlockValidity#1:bad-chainlock",
+   "a10_decision": "X-cl",
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-3",
+    "LK1a"
+   ],
+   "milestone": "M4",
+   "reason": "ChainLock and InstantSend rows (§5.3: X-cl → O10-7a; §3.3 CbTx/CL deps)"
+  },
+  {
+   "key": "validation.cpp:ConnectBlock#1:bad-chainlock",
+   "a10_decision": "X-cl",
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-3",
+    "LK1a"
+   ],
+   "milestone": "M4",
+   "reason": "ChainLock and InstantSend rows (§5.3: X-cl → O10-7a; §3.3 CbTx/CL deps)"
+  },
+  {
+   "key": "validation.cpp:ConnectBlock@W:CheckSharedCollateralSpends",
+   "a10_decision": "W",
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "an evo wrapper or edge, for shared collateral: the spends' checks (§3.3; OD-L3-130 Q2, OD-L3-132)"
+  },
+  {
+   "key": "validation.cpp:ConnectBlock#8:conflict-tx-lock",
+   "a10_decision": "X-cl",
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-3",
+    "LK1a"
+   ],
+   "milestone": "M4",
+   "reason": "ChainLock and InstantSend rows (§5.3: X-cl → O10-7a; §3.3 CbTx/CL deps)"
+  },
+  {
+   "key": "validation.cpp:ConnectBlock#10:bad-cb-payee",
+   "a10_decision": "X-reg",
+   "status": "deferred",
+   "slice": "O10-9",
+   "dep": [
+    "SP1",
+    "MN0-3"
+   ],
+   "milestone": "M5",
+   "reason": "regime-excluded: the synced leg (D49, mnsync not synced on the census legs; §5.3, §3.3)"
+  },
+  {
+   "key": "specialtxman.cpp:ProcessSpecialTxsInBlock@W:CheckCbTx",
+   "a10_decision": "W",
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "an evo wrapper or edge, for the CbTx payload's checks (§3.3; OD-L3-130 Q2, OD-L3-132)"
+  },
+  {
+   "key": "specialtxman.cpp:ProcessSpecialTxsInBlock@W:CheckSharedCollateralTemplateOutputs",
+   "a10_decision": "W",
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "an evo wrapper or edge, for shared collateral: the template outputs (§3.3; OD-L3-130 Q2, OD-L3-132)"
+  },
+  {
+   "key": "specialtxman.cpp:ProcessSpecialTxsInBlock#4:bad-cbtx-mnmerkleroot",
+   "a10_decision": "X-evo",
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "a decoded CbTx's merkle roots (§3.3 CbTx fields and QcTx)"
+  },
+  {
+   "key": "specialtxman.cpp:ProcessSpecialTxsInBlock#5:bad-cbtx-quorummerkleroot",
+   "a10_decision": "X-evo",
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "a decoded CbTx's merkle roots (§3.3 CbTx fields and QcTx)"
+  },
+  {
+   "key": "specialtxman.cpp:ProcessSpecialTxsInBlock@E-evo:CbTxPayload",
+   "a10_decision": null,
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "an evo wrapper or edge, for the CbTx payload's merkle roots (§3.3; OD-L3-130 Q2, OD-L3-132)"
+  },
+  {
+   "key": "specialtxman.cpp:ProcessSpecialTxsInBlock@E-evo:QuorumBlockProcessor",
+   "a10_decision": null,
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "an evo wrapper or edge, for QcTx: the quorum commitments (§3.3; OD-L3-130 Q2, OD-L3-132)"
+  },
+  {
+   "key": "specialtxman.cpp:ProcessSpecialTxsInBlock@E-evo:MnhfProcessBlock",
+   "a10_decision": null,
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "an evo wrapper or edge, for MNHF: the block's signals (§3.3; OD-L3-130 Q2, OD-L3-132)"
+  },
+  {
+   "key": "specialtxman.cpp:CheckSpecialTxInner@E-evo:Validators",
+   "a10_decision": null,
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "an evo wrapper or edge, for special-tx validation (every special-tx family) (§3.3; OD-L3-130 Q2, OD-L3-132)"
+  },
+  {
+   "key": "specialtxman.cpp:ProcessSpecialTxsInBlock@E-evo:QuorumProcessing",
+   "a10_decision": null,
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "an evo wrapper or edge, for QcTx: the quorum processing (§3.3; OD-L3-130 Q2, OD-L3-132)"
+  },
+  {
+   "key": "specialtxman.cpp:ProcessSpecialTxsInBlock@E-evo:DmnList",
+   "a10_decision": null,
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "an evo wrapper or edge, for ProTx: the deterministic masternode list (§3.3; OD-L3-130 Q2, OD-L3-132)"
+  },
+  {
+   "key": "specialtxman.cpp:ProcessSpecialTxsInBlock@E-evo:MnhfSignals",
+   "a10_decision": null,
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "an evo wrapper or edge, for MNHF: the signals' activation (§3.3; OD-L3-130 Q2, OD-L3-132)"
+  },
+  {
+   "template": "bad-assetlocktx-credit-outofrange",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:67"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-assetlocktx-creditamount",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:82"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-assetlocktx-emptycreditoutputs",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:61"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-assetlocktx-multiple-return",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:45"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-assetlocktx-no-return",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:49"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-assetlocktx-non-empty-return",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:40"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-assetlocktx-opreturn-outofrange",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:42"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-assetlocktx-payload",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:53"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-assetlocktx-pubKeyHash",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:77"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-assetlocktx-script-pubkey",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:73"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-assetlocktx-type",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:32"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-assetlocktx-version",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:57"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-assetunlock-duplicated-index",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:214"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-assetunlock-not-verified",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:153"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-assetunlock-quorum-hash",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:218"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-assetunlock-quorum-internal-error",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:139"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-assetunlock-too-late",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:132"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-assetunlock-too-old-quorum",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:126",
+    "validation.cpp:835"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-assetunlocktx-have-input",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:191"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-assetunlocktx-payload",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:205",
+    "evo/assetlocktx.cpp:258"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-assetunlocktx-too-many-outs",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:195"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-assetunlocktx-type",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:187"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-assetunlocktx-version",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:210"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-cbtx-assetlocked-amount",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1205"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-cbtx-cldiff",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:254",
+    "evo/specialtxman.cpp:287"
+   ],
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "CbTx fields and QcTx (§3.3)"
+  },
+  {
+   "template": "bad-cbtx-cldiff-ancestor",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:269"
+   ],
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "CbTx fields and QcTx (§3.3)"
+  },
+  {
+   "template": "bad-cbtx-height",
+   "bucket": "evo",
+   "sites": [
+    "evo/cbtx.cpp:31"
+   ],
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "CbTx fields and QcTx (§3.3)"
+  },
+  {
+   "template": "bad-cbtx-invalid-clsig",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:282"
+   ],
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "CbTx fields and QcTx (§3.3)"
+  },
+  {
+   "template": "bad-cbtx-null-clsig",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:243"
+   ],
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "CbTx fields and QcTx (§3.3)"
+  },
+  {
+   "template": "bad-cbtx-older-clsig",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:246"
+   ],
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "CbTx fields and QcTx (§3.3)"
+  },
+  {
+   "template": "bad-cbtx-payload",
+   "bucket": "evo",
+   "sites": [
+    "evo/cbtx.cpp:65"
+   ],
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "CbTx fields and QcTx (§3.3)"
+  },
+  {
+   "template": "bad-cbtx-version",
+   "bucket": "evo",
+   "sites": [
+    "evo/cbtx.cpp:26",
+    "evo/cbtx.cpp:36",
+    "evo/cbtx.cpp:41",
+    "evo/cbtx.cpp:49"
+   ],
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "CbTx fields and QcTx (§3.3)"
+  },
+  {
+   "template": "bad-dip3-enf-block",
+   "bucket": "evo",
+   "sites": [
+    "evo/deterministicmns.cpp:911"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-mnhf-duplicate",
+   "bucket": "evo",
+   "sites": [
+    "evo/mnhftx.cpp:237",
+    "validation.cpp:938"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "MNHF (§3.3)"
+  },
+  {
+   "template": "bad-mnhf-duplicates-in-block",
+   "bucket": "evo",
+   "sites": [
+    "evo/mnhftx.cpp:206"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "MNHF (§3.3)"
+  },
+  {
+   "template": "bad-mnhf-invalid",
+   "bucket": "evo",
+   "sites": [
+    "evo/mnhftx.cpp:157"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "MNHF (§3.3)"
+  },
+  {
+   "template": "bad-mnhf-missing-quorum",
+   "bucket": "evo",
+   "sites": [
+    "evo/mnhftx.cpp:152"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "MNHF (§3.3)"
+  },
+  {
+   "template": "bad-mnhf-nbit-out-of-bounds",
+   "bucket": "evo",
+   "sites": [
+    "evo/mnhftx.cpp:104"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "MNHF (§3.3)"
+  },
+  {
+   "template": "bad-mnhf-non-ehf",
+   "bucket": "evo",
+   "sites": [
+    "evo/mnhftx.cpp:129"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "MNHF (§3.3)"
+  },
+  {
+   "template": "bad-mnhf-non-mn-fork",
+   "bucket": "evo",
+   "sites": [
+    "evo/mnhftx.cpp:242"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "MNHF (§3.3)"
+  },
+  {
+   "template": "bad-mnhf-payload",
+   "bucket": "evo",
+   "sites": [
+    "evo/mnhftx.cpp:120"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "MNHF (§3.3)"
+  },
+  {
+   "template": "bad-mnhf-quorum-hash",
+   "bucket": "evo",
+   "sites": [
+    "evo/mnhftx.cpp:134",
+    "evo/mnhftx.cpp:139"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "MNHF (§3.3)"
+  },
+  {
+   "template": "bad-mnhf-type",
+   "bucket": "evo",
+   "sites": [
+    "evo/mnhftx.cpp:115"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "MNHF (§3.3)"
+  },
+  {
+   "template": "bad-mnhf-version",
+   "bucket": "evo",
+   "sites": [
+    "evo/mnhftx.cpp:101"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "MNHF (§3.3)"
+  },
+  {
+   "template": "bad-prodis-actor",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1843"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-prodis-actor-output-zero",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1892"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-prodis-bonus",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1914"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-prodis-fee",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1911"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-prodis-hash",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1829",
+    "evo/specialtxman.cpp:1955"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-prodis-input",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1840"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-prodis-not-shared",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1833"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-prodis-payee",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1876",
+    "evo/specialtxman.cpp:1889"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-prodis-payee-count",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1862"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-prodis-penalty-floor",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1882"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-prodis-penalty-sum",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1898"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-prodis-sig",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1923",
+    "evo/specialtxman.cpp:1929"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-prodis-sig-count",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:575",
+    "evo/specialtxman.cpp:1849"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-prodis-version",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:572"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-collateral",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:466",
+    "evo/specialtxman.cpp:1341",
+    "evo/specialtxman.cpp:1361",
+    "evo/specialtxman.cpp:1644"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-collateral-dest",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1345",
+    "evo/specialtxman.cpp:1370",
+    "evo/specialtxman.cpp:1650"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-collateral-index",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1358"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-collateral-pkh",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1352"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-collateral-reuse",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:172"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-dup-key",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:500",
+    "evo/specialtxman.cpp:504",
+    "evo/specialtxman.cpp:507",
+    "evo/specialtxman.cpp:526",
+    "evo/specialtxman.cpp:594",
+    "evo/specialtxman.cpp:634",
+    "evo/specialtxman.cpp:766",
+    "evo/specialtxman.cpp:1410",
+    "evo/specialtxman.cpp:1414",
+    "evo/specialtxman.cpp:1417",
+    "evo/specialtxman.cpp:1426",
+    "evo/specialtxman.cpp:1531",
+    "evo/specialtxman.cpp:1619",
+    "evo/specialtxman.cpp:1660",
+    "evo/specialtxman.cpp:1799"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-dup-netinfo-entry",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:225",
+    "evo/specialtxman.cpp:487",
+    "evo/specialtxman.cpp:491",
+    "evo/specialtxman.cpp:548",
+    "evo/specialtxman.cpp:553",
+    "evo/specialtxman.cpp:1392",
+    "evo/specialtxman.cpp:1397",
+    "evo/specialtxman.cpp:1539",
+    "evo/specialtxman.cpp:1544"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-dup-platformnodeid",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1432",
+    "evo/specialtxman.cpp:1555"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-evo-version",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:321",
+    "evo/providertx.cpp:459"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-hash",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:562",
+    "evo/specialtxman.cpp:610",
+    "evo/specialtxman.cpp:675",
+    "evo/specialtxman.cpp:707",
+    "evo/specialtxman.cpp:737",
+    "evo/specialtxman.cpp:1495",
+    "evo/specialtxman.cpp:1595",
+    "evo/specialtxman.cpp:1697",
+    "txmempool.h:535"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-inputs-hash",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.h:573"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-key-not-same",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1438",
+    "evo/specialtxman.cpp:1668"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-key-null",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:347",
+    "evo/providertx.cpp:351",
+    "evo/providertx.cpp:505",
+    "evo/providertx.cpp:614"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-mode",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:327",
+    "evo/providertx.cpp:501"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-netinfo-addr",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:211",
+    "evo/providertx.cpp:249"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-netinfo-addr-type",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:215",
+    "evo/providertx.cpp:237",
+    "evo/providertx.cpp:245"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-netinfo-addr-unroutable",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:217"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-netinfo-bad",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:195",
+    "evo/providertx.cpp:219"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-netinfo-empty",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:190",
+    "evo/providertx.cpp:201",
+    "evo/providertx.cpp:267",
+    "evo/providertx.cpp:468"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-netinfo-entry",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:223",
+    "evo/specialtxman.cpp:494",
+    "evo/specialtxman.cpp:556",
+    "evo/specialtxman.cpp:1400",
+    "evo/specialtxman.cpp:1547"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-netinfo-maxlimit",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:227"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-netinfo-port",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:213"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-netinfo-version",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:263",
+    "evo/providertx.cpp:363",
+    "evo/providertx.cpp:465",
+    "evo/specialtxman.cpp:108",
+    "evo/specialtxman.cpp:152"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-operator-payee",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1562",
+    "evo/specialtxman.cpp:1565"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-operator-reward",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:371"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-payee",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:42"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-payee-dest",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:50"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-payee-dup",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:45"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-payee-reuse",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:54",
+    "evo/providertx.cpp:179"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-payload",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:442",
+    "evo/specialtxman.cpp:538",
+    "evo/specialtxman.cpp:605",
+    "evo/specialtxman.cpp:670",
+    "evo/specialtxman.cpp:702",
+    "evo/specialtxman.cpp:732",
+    "evo/specialtxman.cpp:1261"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-payout-reward",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:37"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-payout-reward-sum",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:59"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-payouts-count",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:30"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-payouts-evo",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1320",
+    "evo/specialtxman.cpp:1638"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-platform-dup-ports",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:310"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-platform-http-port",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:288",
+    "evo/providertx.cpp:298",
+    "evo/providertx.cpp:305"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-platform-nodeid",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:281"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-platform-p2p-port",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:285",
+    "evo/providertx.cpp:295",
+    "evo/providertx.cpp:302"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-reason",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:529"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-shared-mn",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:614",
+    "evo/specialtxman.cpp:1601"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-shares-amount",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:88"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-shares-amount-sum",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:93"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-shares-collateral-script",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1367"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-shares-count",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:82"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-shares-dup-key",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:120"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-shares-dup-refund",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:123"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-shares-early-period",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:110"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-shares-empty-fields",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:344"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-shares-evo",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1317"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-shares-external",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:333"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-shares-key-null",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:117"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-shares-owner-key",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:337"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-shares-payee",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:132"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-shares-payee-dest",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:136"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-shares-payee-reuse",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:139",
+    "evo/providertx.cpp:143"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-shares-payouts",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:340"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-shares-penalty",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:68",
+    "evo/providertx.cpp:74"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-shares-sig",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1467"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-sig",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1224",
+    "evo/specialtxman.cpp:1234",
+    "evo/specialtxman.cpp:1244",
+    "evo/specialtxman.cpp:1457"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-type",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:324",
+    "evo/providertx.cpp:462",
+    "evo/specialtxman.cpp:541",
+    "evo/specialtxman.cpp:1255"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-type-mismatch",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:565",
+    "evo/specialtxman.cpp:1503"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-version",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:318",
+    "evo/providertx.cpp:456",
+    "evo/providertx.cpp:498",
+    "evo/providertx.cpp:523",
+    "evo/specialtxman.cpp:1266"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-version-disallowed",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1312",
+    "evo/specialtxman.cpp:1514"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-protx-version-downgrade",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1294"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-proupshare-hash",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1730"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-proupshare-index",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:710",
+    "evo/specialtxman.cpp:1737"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-proupshare-not-shared",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1734"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-proupshare-payee",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:595"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-proupshare-payee-dest",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1743"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-proupshare-payee-reuse",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:720",
+    "evo/specialtxman.cpp:1746",
+    "evo/specialtxman.cpp:1750"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-proupshare-sig",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1763"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-proupshare-sig-size",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:592"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-proupshare-version",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:589"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-proupsharedreg-hash",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1784"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-proupsharedreg-not-shared",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:740",
+    "evo/specialtxman.cpp:1788"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-proupsharedreg-payee-reuse",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:769",
+    "evo/specialtxman.cpp:1804"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-proupsharedreg-sig",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1816"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-proupsharedreg-sig-count",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:617",
+    "evo/specialtxman.cpp:1793"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-proupsharedreg-version",
+   "bucket": "evo",
+   "sites": [
+    "evo/providertx.cpp:611"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-qc-block",
+   "bucket": "evo",
+   "sites": [
+    "llmq/blockprocessor.cpp:355",
+    "llmq/blockprocessor.cpp:363"
+   ],
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "CbTx fields and QcTx (§3.3)"
+  },
+  {
+   "template": "bad-qc-commitment-type",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:786",
+    "llmq/blockprocessor.cpp:609",
+    "llmq/commitment.cpp:242"
+   ],
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "CbTx fields and QcTx (§3.3)"
+  },
+  {
+   "template": "bad-qc-commitment-type-calc-cbtx-quorummerkleroot",
+   "bucket": "evo",
+   "sites": [
+    "evo/cbtx.cpp:116"
+   ],
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "CbTx fields and QcTx (§3.3)"
+  },
+  {
+   "template": "bad-qc-dup",
+   "bucket": "evo",
+   "sites": [
+    "llmq/blockprocessor.cpp:247",
+    "llmq/blockprocessor.cpp:383",
+    "llmq/blockprocessor.cpp:615"
+   ],
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "CbTx fields and QcTx (§3.3)"
+  },
+  {
+   "template": "bad-qc-height",
+   "bucket": "evo",
+   "sites": [
+    "llmq/blockprocessor.cpp:388",
+    "llmq/commitment.cpp:266"
+   ],
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "CbTx fields and QcTx (§3.3)"
+  },
+  {
+   "template": "bad-qc-invalid",
+   "bucket": "evo",
+   "sites": [
+    "llmq/blockprocessor.cpp:268",
+    "llmq/blockprocessor.cpp:405",
+    "llmq/commitment.cpp:292"
+   ],
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "CbTx fields and QcTx (§3.3)"
+  },
+  {
+   "template": "bad-qc-invalid-null",
+   "bucket": "evo",
+   "sites": [
+    "llmq/blockprocessor.cpp:373",
+    "llmq/commitment.cpp:284"
+   ],
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "CbTx fields and QcTx (§3.3)"
+  },
+  {
+   "template": "bad-qc-missing",
+   "bucket": "evo",
+   "sites": [
+    "llmq/blockprocessor.cpp:233"
+   ],
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "CbTx fields and QcTx (§3.3)"
+  },
+  {
+   "template": "bad-qc-not-allowed",
+   "bucket": "evo",
+   "sites": [
+    "llmq/blockprocessor.cpp:229"
+   ],
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "CbTx fields and QcTx (§3.3)"
+  },
+  {
+   "template": "bad-qc-payload",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:781",
+    "llmq/blockprocessor.cpp:602"
+   ],
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "CbTx fields and QcTx (§3.3)"
+  },
+  {
+   "template": "bad-qc-payload-calc-cbtx-quorummerkleroot",
+   "bucket": "evo",
+   "sites": [
+    "evo/cbtx.cpp:108"
+   ],
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "CbTx fields and QcTx (§3.3)"
+  },
+  {
+   "template": "bad-qc-premature",
+   "bucket": "evo",
+   "sites": [
+    "llmq/blockprocessor.cpp:624"
+   ],
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "CbTx fields and QcTx (§3.3)"
+  },
+  {
+   "template": "bad-qc-quorum-hash",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:794",
+    "llmq/commitment.cpp:272",
+    "llmq/commitment.cpp:277"
+   ],
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "CbTx fields and QcTx (§3.3)"
+  },
+  {
+   "template": "bad-qc-version",
+   "bucket": "evo",
+   "sites": [
+    "llmq/commitment.cpp:260"
+   ],
+   "status": "deferred",
+   "slice": "O10-7a",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "CH7b-3"
+   ],
+   "milestone": "M4",
+   "reason": "CbTx fields and QcTx (§3.3)"
+  },
+  {
+   "template": "bad-shared-collateral-create",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:1985",
+    "evo/specialtxman.cpp:1990"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-shared-collateral-spend",
+   "bucket": "evo",
+   "sites": [
+    "evo/specialtxman.cpp:828",
+    "evo/specialtxman.cpp:1971"
+   ],
+   "status": "deferred",
+   "slice": "O10-7b",
+   "dep": [
+    "MN0-3",
+    "CH7b-2"
+   ],
+   "milestone": "M4",
+   "reason": "ProTx and the special-tx type checks (§3.3 ProTx)"
+  },
+  {
+   "template": "bad-txns-assetunlock-fee-outofrange",
+   "bucket": "evo",
+   "sites": [
+    "evo/assetlocktx.cpp:262"
+   ],
+   "status": "deferred",
+   "slice": "O10-7c",
+   "dep": [
+    "MN0-3",
+    "CH7b-2",
+    "EV3"
+   ],
+   "milestone": "M5",
+   "reason": "asset lock/unlock and credit pool (§3.3; §1.3 M4-M5, listed under M5 where it closes)"
+  },
+  {
+   "template": "bad-txns-inputs-missingorspent",
+   "bucket": "block",
+   "sites": [
+    "validation.cpp:1002"
+   ],
+   "status": "deferred",
+   "slice": "O10-8",
+   "dep": [
+    "MP1a"
+   ],
+   "milestone": "M5",
+   "reason": "the mempool path (§3.3; ATMP-only occurrences)"
+  },
+  {
+   "template": "bad-txns-nonstandard-inputs",
+   "bucket": "atmp",
+   "sites": [
+    "validation.cpp:1042"
+   ],
+   "status": "deferred",
+   "slice": "O10-8",
+   "dep": [
+    "MP1a"
+   ],
+   "milestone": "M5",
+   "reason": "the mempool path (§3.3; ATMP-only occurrences)"
+  },
+  {
+   "template": "bad-txns-too-many-sigops",
+   "bucket": "atmp",
+   "sites": [
+    "validation.cpp:1070"
+   ],
+   "status": "deferred",
+   "slice": "O10-8",
+   "dep": [
+    "MP1a"
+   ],
+   "milestone": "M5",
+   "reason": "the mempool path (§3.3; ATMP-only occurrences)"
+  },
+  {
+   "plane": "peer-penalty",
+   "status": "deferred",
+   "slice": "O10-9",
+   "dep": [
+    "P4",
+    "P2b",
+    "SP1",
+    "GV1b"
+   ],
+   "milestone": "M5",
+   "reason": "Q-13: the P2P penalty plane (scores by result class, §3.3); every report states peer penalty untested/deferred until O10-9"
+  }
+ ]
+}
