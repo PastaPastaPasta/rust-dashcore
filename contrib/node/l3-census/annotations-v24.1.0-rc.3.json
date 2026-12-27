@@ -1,0 +1,88 @@
+{
+ "note": "v24.0.7 -> v24.1.0-rc.3: AbortNode became FatalError; the commitment's payload check moved in front of CheckLLMQCommitment, X-unr as its siblings after the DIP3 gate; the EvoDb error of a check without a chain; a failed block's descendants are marked with it, so the header walk of the failed set refuses nothing",
+ "rows": [
+  {
+   "key": "specialtxman.cpp:CheckSpecialTxInner#4:bad-qc-payload",
+   "sha": "3f9bb7519c8681db",
+   "paths": [
+    "Submit",
+    "Proposal"
+   ],
+   "decision": "X-unr",
+   "guards": {
+    "dip3": true
+   },
+   "covered_by": [],
+   "note": "after the gate"
+  },
+  {
+   "key": "specialtxman.cpp:CheckSpecialTxInner@F353",
+   "sha": "4d633f4bbbba7847",
+   "decision": "F",
+   "note": "EvoDb inconsistency, no chain given (the mempool's check only)"
+  }
+ ],
+ "changed": [
+  {
+   "from": "validation.cpp:AcceptBlockHeader#4:bad-prevblk",
+   "from_sha": "61bf6df67ca076f4",
+   "key": "validation.cpp:AcceptBlockHeader#4:bad-prevblk",
+   "sha": "61bf6df67ca076f4",
+   "covered_by": [
+    "S2",
+    "S6"
+   ]
+  },
+  {
+   "from": "validation.cpp:AcceptBlockHeader#6:bad-prevblk",
+   "from_sha": "61bf6df67ca076f4",
+   "key": "validation.cpp:AcceptBlockHeader#6:bad-prevblk",
+   "sha": "61bf6df67ca076f4",
+   "decision": "X-unr",
+   "guards": {"parent": "unmarked_descendant"},
+   "covered_by": [],
+   "note": "SetBlockFailureFlags has marked the descendants of every block in m_failed_blocks, so such a parent is refused as failed first"
+  },
+  {
+   "from": "validation.cpp:AcceptBlock@F4875",
+   "from_sha": "34700451dc3e654c",
+   "key": "validation.cpp:AcceptBlock@F5460",
+   "sha": "1ecc158488779ec8",
+   "note": "FatalError, system error"
+  },
+  {
+   "from": "validation.cpp:ConnectBlock@F2538",
+   "from_sha": "7fe6993518a15bdf",
+   "key": "validation.cpp:ConnectBlock@F2824",
+   "sha": "c44b5381f01abff4",
+   "note": "FatalError on a MUTATED re-call (also X-unr)"
+  },
+  {
+   "from": "validation.cpp:ConnectBlock@F2557",
+   "from_sha": "6c1b2b07fe1ce8b0",
+   "key": "validation.cpp:ConnectBlock@F2843",
+   "sha": "0de06aeb6963f9fd",
+   "note": "FatalError, EvoDb inconsistency"
+  }
+ ],
+ "lines": [
+  {
+   "key": "validation.cpp:ConnectBlock@E:CheckBlock",
+   "line": 2819,
+   "text": "if (!CheckBlock(block, state, params.GetConsensus(), !fJustCheck, !fJustCheck, &block_hash)) {"
+  },
+  {
+   "key": "specialtxman.cpp:ProcessSpecialTxsInBlock@E-evo:MnhfProcessBlock",
+   "line": 1137,
+   "text": "if (!m_mnhfman->ProcessBlock(block, pindex, fJustCheck, state)) {"
+  }
+ ],
+ "cites": [
+  {
+   "anchor": "bp:219-221",
+   "from": "bp:219-221",
+   "to": "bp:204",
+   "text": "if (!DeploymentActiveAt(*pindex, m_chainman.GetConsensus(), Consensus::DEPLOYMENT_DIP0003)) {"
+  }
+ ]
+}
