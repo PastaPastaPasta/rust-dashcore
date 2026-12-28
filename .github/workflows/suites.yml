@@ -50,6 +50,11 @@ on:
         required: false
         type: string
         default: "x64"
+      closed:
+        description: "Tests that stay out, as words <test program>:<test name>"
+        required: false
+        type: string
+        default: ""
 
 permissions: {}
 
@@ -79,6 +84,7 @@ jobs:
           RUNS: ${{ inputs.runs }}
           SHARDS: ${{ inputs.shards }}
           MACHINES: ${{ inputs.machines }}
+          CLOSED: ${{ inputs.closed }}
           RDASHD: ${{ inputs.rdashd }}
         run: |
           import json, os, re
@@ -99,6 +105,7 @@ jobs:
           need(set(machines) <= set(runners) and len(set(machines)) == len(machines), "machines is not a list of x64, arm and macos")
           need(machines == ["x64"] or e["SUITE"] == "test", "arm and macos run only test")
           need("macos" not in machines or e["RDASHD"] != "true", "macos runs without rdashd")
+          need(re.fullmatch(r"([a-z0-9_]+:[a-z0-9_]+( |$))*", e["CLOSED"]), "closed is not words <test program>:<test name>")
           n = int(e["SHARDS"]) if e["SUITE"] == "mutants" else 1
           include = [{"id": f"{i}-{k}" + (f"-{m}" if m != "x64" else ""), "args": r, "shard": f"{k}/{n}",
                       "runner": runners[m], "x64": m == "x64", "linux": m != "macos",
@@ -189,6 +196,36 @@ jobs:
           v=$(DASHVERSION=$V24 python3 contrib/setup-dashd.py | sed -n 's/^DASHD_PATH=//p')
           [ -x "$v" ] || { echo "::error::no dashd $V24"; exit 1; }
           echo "ST2_DASHD=$v" >> "$GITHUB_ENV"
+
+      - name: Tests that stay out
+        if: inputs.closed != ''
+        env:
+          NAMES: ${{ inputs.closed }}
+        run: |
+          cat > "$RUNNER_TEMP/closed-runner" <<'SH'
+          #!/usr/bin/env bash
+          # cargo's runner for test programs. CLOSED: words "<test program>:<test name>". A program that has such a test runs without it, by its exact name.
+          bin=$1 names=() skip=() found=0; shift; stem=$(basename "$bin" | sed -E 's/-[0-9a-f]{16}$//')
+          for w in $CLOSED; do if [ "${w%%:*}" = "$stem" ] || grep -qaF -- "${w#*:}" "$bin"; then names+=("${w#*:}"); fi; done
+          [ ${#names[@]} -gt 0 ] || exec "$bin" "$@"
+          die() { echo "::error::closed: $*"; exit 101; }
+          all=$("$bin" --list 2> /dev/null) || die "$stem does not list its tests"
+          for n in "${names[@]}"; do
+            f=$(awk -v t="$n" '/: test$/ { sub(/: test$/, ""); m = $0; sub(/.*::/, "", m); if (m == t) print }' <<< "$all")
+            if [ -z "$f" ]; then case " $CLOSED " in *" $stem:$n "*) die "$stem has no test $n any more" ;; esac; continue; fi
+            while IFS= read -r x; do skip+=(--skip "$x"); found=$((found + 1)); done <<< "$f"
+          done
+          [ $found -gt 0 ] || exec "$bin" "$@"
+          count() { "$bin" "$@" --list 2> /dev/null | grep -c ': test$'; }
+          before=$(count "$@") after=$(count "$@" "${skip[@]}"); mine=0
+          for ((i = 1; i < ${#skip[@]}; i += 2)); do if "$bin" "$@" --list 2> /dev/null | grep -qxF -- "${skip[i]}: test"; then mine=$((mine + 1)); echo "closed-name: ${skip[i]}"; fi; done
+          [ $((before - after)) = $mine ] || die "$stem would run $after of $before tests, with $mine to leave out"
+          echo "closed: $stem runs $after of $before tests, $mine left out: with the manager (DEC-3617)"
+          exec "$bin" "$@" "${skip[@]}"
+          SH
+          chmod +x "$RUNNER_TEMP/closed-runner"
+          host=$(rustc -vV | sed -n 's/^host: //p' | tr 'a-z-' 'A-Z_')
+          { echo "CLOSED=$NAMES"; echo "CLOSED_RUNNER=$RUNNER_TEMP/closed-runner"; echo "CARGO_TARGET_${host}_RUNNER=$RUNNER_TEMP/closed-runner"; } >> "$GITHUB_ENV"
 
       - name: rdashd-build
         if: inputs.suite == 'test' && inputs.rdashd
