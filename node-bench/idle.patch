@@ -1,0 +1,47 @@
+diff --git a/dashd-rpc/src/http/mod.rs b/dashd-rpc/src/http/mod.rs
+index cb0d86c2ec..734c489a7a 100644
+--- a/dashd-rpc/src/http/mod.rs
++++ b/dashd-rpc/src/http/mod.rs
+@@ -151,13 +151,21 @@ struct Replies {
+     waker: Waker,
+     /// All places for connections are taken: each reply closes its connection.
+     full: AtomicBool,
++    /// The event thread waits for something to do, or is about to. While it is busy, it writes the
++    /// replies itself, several in one turn, and the workers go on with the next calls.
++    waiting: AtomicBool,
+ }
+ 
+ impl ReplyTo {
+     fn send(mut self, status: u16, headers: Vec<(String, String)>, body: &[u8]) {
+         self.peer.close |= self.replies.full.load(Ordering::SeqCst);
+         let (bytes, close) = reply::render(&self.peer, status, headers, body);
+-        let sent = self.link.write(&bytes);
++        let waiting = self.replies.waiting.load(Ordering::SeqCst);
++        let sent = if waiting {
++            self.link.write(&bytes)
++        } else {
++            0
++        };
+         if sent == bytes.len() && !close && self.link.finish() {
+             return;
+         }
+@@ -428,6 +436,7 @@ impl HttpServer {
+                     sender: replies,
+                     waker,
+                     full: AtomicBool::new(false),
++                    waiting: AtomicBool::new(false),
+                 }),
+             }),
+             events: Some(EventLoop {
+@@ -727,7 +736,10 @@ impl EventLoop {
+             } else {
+                 Some(Duration::ZERO)
+             };
+-            if let Err(e) = self.poll.poll(&mut events, wait)
++            shared.replies.waiting.store(true, Ordering::SeqCst);
++            let polled = self.poll.poll(&mut events, wait);
++            shared.replies.waiting.store(false, Ordering::SeqCst);
++            if let Err(e) = polled
+                 && e.kind() != io::ErrorKind::Interrupted
+             {
+                 tracing::info!("HTTP: event loop failed: {e}");

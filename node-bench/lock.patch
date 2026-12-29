@@ -1,0 +1,13 @@
+diff --git a/dashd-rpc/src/http/mod.rs b/dashd-rpc/src/http/mod.rs
+index cb0d86c2ec..09b9101ee0 100644
+--- a/dashd-rpc/src/http/mod.rs
++++ b/dashd-rpc/src/http/mod.rs
+@@ -296,8 +296,6 @@ impl WorkQueue {
+             return Err(item);
+         }
+         queue.push_back(item);
+-        // Released first, or the worker wakes only to wait for the lock.
+-        drop(state);
+         self.cond.notify_one();
+         Ok(())
+     }
