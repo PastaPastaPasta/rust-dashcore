@@ -1,0 +1,494 @@
+commit 824f9d34c4a41bae5c53f7b87eac367ae157bdd2
+Author: pasta <pasta@dashboost.org>
+Date:   Tue Dec 29 02:42:19 2026 +0000
+
+    perf(dashd-rpc): let the worker write its reply itself
+    
+    Each RPC reply went back to the event thread, which woke, wrote it and slept
+    again. The worker now writes as far as the socket takes the bytes and wakes the
+    event thread only when something is left: the rest of a long reply, a
+    connection to close, or input that came during the call. That is one wake-up of
+    a thread less for each call.
+    
+    The worker is also woken after the queue's lock is released, not while it is
+    still taken.
+    
+    Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/dashd-rpc/src/http/mod.rs b/dashd-rpc/src/http/mod.rs
+index b95d35f319..cb0d86c2ec 100644
+--- a/dashd-rpc/src/http/mod.rs
++++ b/dashd-rpc/src/http/mod.rs
+@@ -6,7 +6,9 @@
+ //! The event thread waits on every socket at once with non-blocking I/O (mio, RP0-D7), so an
+ //! idle or half-sent connection costs its descriptor and buffers, never a thread. A connection
+ //! handles one request at a time, as `evhttp` does: the thread reads a request, hands it to a
+-//! worker, and reads the next one once the worker's reply is written.
++//! worker, and reads the next one once the worker's reply is written. The worker writes the reply
++//! itself as far as the socket takes it, and wakes the event thread only for what is left to do
++//! ([`Link`]): `evhttp` hands every reply back, which costs each call one more thread switch.
+ 
+ pub mod parse;
+ pub mod reply;
+@@ -66,14 +68,109 @@ struct PathHandler {
+     handler: Handler,
+ }
+ 
+-/// What a worker sends back to the connection: status, headers, body.
+-struct Reply(u16, Vec<(String, String)>, Vec<u8>);
++/// A connection's socket, and the answer to its request in flight. While a worker has the request,
++/// only the worker writes to the socket.
++struct Link {
++    stream: mio::net::TcpStream,
++    answer: Mutex<Answer>,
++}
++
++/// How far the answer to the request in flight is.
++#[derive(Clone, Copy)]
++enum Answer {
++    /// A worker has the request.
++    Working,
++    /// As `Working`, and the event thread has more to do on the connection after the reply.
++    Watched,
++    /// The whole reply was written at this time, and the event thread was not told.
++    Written(Instant),
++}
+ 
+-/// Where a request's reply goes: the event thread, for connection `conn`.
++impl Link {
++    fn answer(&self) -> std::sync::MutexGuard<'_, Answer> {
++        self.answer.lock().expect("not poisoned")
++    }
++
++    /// Asks the worker to tell the event thread once it has replied, unless it has: then since
++    /// when.
++    fn watch(&self) -> Option<Instant> {
++        let mut answer = self.answer();
++        if let Answer::Written(at) = *answer {
++            return Some(at);
++        }
++        *answer = Answer::Watched;
++        None
++    }
++
++    /// Notes that the reply is written, unless the event thread waits to be told.
++    fn finish(&self) -> bool {
++        let mut answer = self.answer();
++        let unwatched = matches!(*answer, Answer::Working);
++        if unwatched {
++            *answer = Answer::Written(Instant::now());
++        }
++        unwatched
++    }
++
++    /// Writes `bytes` as far as the socket takes them now. An error is left for the event thread,
++    /// whose own write meets it again.
++    fn write(&self, bytes: &[u8]) -> usize {
++        let mut sent = 0;
++        while sent < bytes.len() {
++            match (&self.stream).write(&bytes[sent..]) {
++                Ok(0) => break,
++                Ok(n) => sent += n,
++                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
++                Err(_) => break,
++            }
++        }
++        sent
++    }
++}
++
++/// What a worker leaves to the event thread: the reply's bytes, of which the first `sent` are
++/// written, and whether the connection closes after them.
++struct Reply {
++    bytes: Vec<u8>,
++    sent: usize,
++    close: bool,
++}
++
++/// Where a request's reply goes: connection `conn`.
+ struct ReplyTo {
+     conn: usize,
++    link: Arc<Link>,
++    peer: Peer,
++    replies: Arc<Replies>,
++}
++
++/// How workers reach the event thread.
++struct Replies {
+     sender: mpsc::Sender<(usize, Reply)>,
+-    waker: Arc<Waker>,
++    /// Wakes the event thread for a reply or `stop`.
++    waker: Waker,
++    /// All places for connections are taken: each reply closes its connection.
++    full: AtomicBool,
++}
++
++impl ReplyTo {
++    fn send(mut self, status: u16, headers: Vec<(String, String)>, body: &[u8]) {
++        self.peer.close |= self.replies.full.load(Ordering::SeqCst);
++        let (bytes, close) = reply::render(&self.peer, status, headers, body);
++        let sent = self.link.write(&bytes);
++        if sent == bytes.len() && !close && self.link.finish() {
++            return;
++        }
++        let reply = Reply {
++            bytes,
++            sent,
++            close,
++        };
++        // The server may be gone; what is left is then dropped, as `evhttp` drops it.
++        if self.replies.sender.send((self.conn, reply)).is_ok() {
++            let _ = self.replies.waker.wake();
++        }
++    }
+ }
+ 
+ /// A request handed to a handler (Core's `HTTPRequest`). Dropping it without a reply answers
+@@ -135,11 +232,7 @@ impl HttpRequest {
+         if (self.shutdown_requested)() {
+             self.write_header("Connection", "close");
+         }
+-        // The server may be gone; the reply is then dropped, as `evhttp` drops it.
+-        let reply = Reply(status, std::mem::take(&mut self.out_headers), body.into());
+-        if to.sender.send((to.conn, reply)).is_ok() {
+-            let _ = to.waker.wake();
+-        }
++        to.send(status, std::mem::take(&mut self.out_headers), &body.into());
+     }
+ }
+ 
+@@ -203,6 +296,8 @@ impl WorkQueue {
+             return Err(item);
+         }
+         queue.push_back(item);
++        // Released first, or the worker wakes only to wait for the lock.
++        drop(state);
+         self.cond.notify_one();
+         Ok(())
+     }
+@@ -258,19 +353,7 @@ struct Shared {
+     /// Set by `stop`: the event thread closes the listeners, waits for the requests in flight
+     /// and returns.
+     stopping: AtomicBool,
+-    /// Wakes the event thread for a reply or `stop`.
+-    waker: Arc<Waker>,
+-    replies: mpsc::Sender<(usize, Reply)>,
+-}
+-
+-impl Shared {
+-    fn reply_to(&self, conn: usize) -> ReplyTo {
+-        ReplyTo {
+-            conn,
+-            sender: self.replies.clone(),
+-            waker: Arc::clone(&self.waker),
+-        }
+-    }
++    replies: Arc<Replies>,
+ }
+ 
+ /// The HTTP server: init binds, `start` serves, `interrupt` refuses new requests, `stop`
+@@ -341,8 +424,11 @@ impl HttpServer {
+                 shutdown_requested,
+                 rejecting: AtomicBool::new(false),
+                 stopping: AtomicBool::new(false),
+-                waker: Arc::new(waker),
+-                replies,
++                replies: Arc::new(Replies {
++                    sender: replies,
++                    waker,
++                    full: AtomicBool::new(false),
++                }),
+             }),
+             events: Some(EventLoop {
+                 poll,
+@@ -446,7 +532,7 @@ impl HttpServer {
+             let _ = worker.join();
+         }
+         self.shared.stopping.store(true, Ordering::SeqCst);
+-        let _ = self.shared.waker.wake();
++        let _ = self.shared.replies.waker.wake();
+         tracing::debug!(target: "http", "Waiting for HTTP event thread to exit");
+         if let Some(thread) = self.event_thread.take() {
+             let _ = thread.join();
+@@ -609,19 +695,20 @@ enum Turn {
+ 
+ /// A connection, as the event thread keeps it.
+ struct Conn {
+-    stream: mio::net::TcpStream,
++    link: Arc<Link>,
+     peer: SocketAddr,
+     parser: Parser,
+     /// Bytes to write, of which the first `sent` are written.
+     out: Vec<u8>,
+     sent: usize,
+-    /// The request a worker is answering, as its reply is to be written.
+-    awaiting: Option<Peer>,
++    /// A worker has a request, or has answered it since the last look ([`Conn::settle`]).
++    awaiting: bool,
+     /// Close once `out` is written.
+     closing: bool,
+     /// The client closed its side.
+     eof: bool,
+-    /// The last read or write, which the idle timeout counts from.
++    /// The last read or write, which the idle timeout counts from; while a worker has a request,
++    /// the last look at it.
+     active: Instant,
+ }
+ 
+@@ -664,10 +751,9 @@ impl EventLoop {
+             // The replies there are now: one sent while these are handled (a pipelined request
+             // refused at once) waits for the next round, so no connection holds the thread.
+             let replies: Vec<_> = self.replies.try_iter().collect();
+-            let full = self.conns.len() >= self.most;
+             for (token, reply) in replies {
+                 if let Some(conn) = self.conns.get_mut(&token) {
+-                    conn.reply(reply, full);
++                    conn.reply(reply);
+                     self.drive(shared, token);
+                 }
+             }
+@@ -677,7 +763,10 @@ impl EventLoop {
+                 .filter_map(|(token, due)| (due <= now).then_some(token))
+                 .collect();
+             for token in expired {
+-                self.close(token);
++                match self.conns.get_mut(&token) {
++                    Some(conn) if conn.awaiting => conn.active = now,
++                    _ => self.close(shared, token),
++                }
+             }
+             if self.stalled {
+                 (self.stalled, self.failed) = (false, false);
+@@ -689,14 +778,15 @@ impl EventLoop {
+             if shared.stopping.load(Ordering::SeqCst) {
+                 if !self.listeners.is_empty() {
+                     self.listeners.clear();
+-                    let active = self.conns.values().filter(|c| c.in_flight()).count();
++                    let active =
++                        self.conns.values_mut().filter_map(|c| c.in_flight().then_some(())).count();
+                     if active != 0 {
+                         tracing::debug!(target: "http", "Waiting for {active} connections to stop HTTP server");
+                     }
+                 }
+-                if !self.conns.values().any(Conn::in_flight) {
++                if !self.conns.values_mut().any(Conn::in_flight) {
+                     for token in self.conns.keys().copied().collect::<Vec<_>>() {
+-                        self.close(token);
++                        self.close(shared, token);
+                     }
+                     return;
+                 }
+@@ -706,16 +796,24 @@ impl EventLoop {
+ 
+     /// When each connection is closed if nothing moves on it: after the server timeout, or, while
+     /// all places are taken and no part of a reply is left to write, after
+-    /// [`idle_when_full`](Self::idle_when_full) if that is shorter.
+-    fn deadlines(&self, shared: &Shared) -> impl Iterator<Item = (usize, Instant)> {
++    /// [`idle_when_full`](Self::idle_when_full) if that is shorter. A connection whose request a
++    /// worker has is not closed but looked at again, as the worker may reply without a word.
++    fn deadlines(&mut self, shared: &Shared) -> impl Iterator<Item = (usize, Instant)> {
+         let full = (self.conns.len() >= self.most).then_some(self.idle_when_full);
+-        self.conns.iter().filter_map(move |(&token, conn)| {
+-            let idle = full.filter(|_| !conn.in_flight());
++        self.conns.iter_mut().filter_map(move |(&token, conn)| {
++            conn.settle();
++            let idle = full.filter(|_| !conn.sending());
+             let timeout = shared.timeout.into_iter().chain(idle).min()?;
+-            Some((token, conn.deadline(timeout)?))
++            // Never when the time is past what a clock holds.
++            Some((token, conn.active.checked_add(timeout)?))
+         })
+     }
+ 
++    /// Tells the workers whether all places are taken.
++    fn note_full(&self, shared: &Shared) {
++        shared.replies.full.store(self.conns.len() >= self.most, Ordering::SeqCst);
++    }
++
+     /// Takes every connection waiting on listener `i`, as far as there are places.
+     fn accept(&mut self, shared: &Shared, i: usize) {
+         loop {
+@@ -759,17 +857,21 @@ impl EventLoop {
+             self.conns.insert(
+                 token,
+                 Conn {
+-                    stream,
++                    link: Arc::new(Link {
++                        stream,
++                        answer: Mutex::new(Answer::Working),
++                    }),
+                     peer,
+                     parser: Parser::new(),
+                     out: Vec::new(),
+                     sent: 0,
+-                    awaiting: None,
++                    awaiting: false,
+                     closing: false,
+                     eof: false,
+                     active: Instant::now(),
+                 },
+             );
++            self.note_full(shared);
+         }
+     }
+ 
+@@ -783,48 +885,69 @@ impl EventLoop {
+             Turn::Again => {
+                 self.pending.insert(token);
+             }
+-            Turn::Close => self.close(token),
++            Turn::Close => self.close(shared, token),
+         }
+     }
+ 
+-    fn close(&mut self, token: usize) {
+-        if let Some(mut conn) = self.conns.remove(&token) {
+-            let _ = self.poll.registry().deregister(&mut conn.stream);
+-            let _ = conn.stream.shutdown(Shutdown::Both);
++    fn close(&mut self, shared: &Shared, token: usize) {
++        if let Some(conn) = self.conns.remove(&token) {
++            // Closing the socket, here or as the worker that has just replied lets go of it, takes
++            // it off the poll.
++            let _ = conn.link.stream.shutdown(Shutdown::Both);
++            self.note_full(shared);
+         }
+     }
+ }
+ 
+ impl Conn {
+-    /// A worker's reply to the request in flight; the `last` one closes the connection.
+-    fn reply(&mut self, Reply(status, headers, body): Reply, last: bool) {
+-        let Some(mut peer) = self.awaiting.take() else {
+-            return;
+-        };
+-        peer.close |= last;
+-        let (bytes, close) = reply::render(&peer, status, headers, &body);
+-        if self.out.is_empty() {
+-            self.out = bytes;
+-        } else {
+-            self.out.extend_from_slice(&bytes);
++    /// What a worker leaves of its reply to the request in flight.
++    fn reply(&mut self, reply: Reply) {
++        self.awaiting = false;
++        if reply.sent < reply.bytes.len() {
++            (self.out, self.sent) = (reply.bytes, reply.sent);
+         }
+-        self.closing |= close;
++        self.closing |= reply.close;
+         self.active = Instant::now();
+     }
+ 
++    /// Takes note of a reply that a worker has written whole without telling.
++    fn settle(&mut self) {
++        if self.awaiting
++            && let Answer::Written(at) = *self.link.answer()
++        {
++            self.awaiting = false;
++            self.active = at;
++        }
++    }
++
++    /// Whether part of a reply is left to write.
++    fn sending(&self) -> bool {
++        self.sent < self.out.len()
++    }
++
+     /// Whether a request is in flight until its reply is written (Core's `HTTPRequestTracker`
+     /// counts a request until `evhttp` has sent it).
+-    fn in_flight(&self) -> bool {
+-        self.awaiting.is_some() || self.sent < self.out.len()
++    fn in_flight(&mut self) -> bool {
++        self.settle();
++        self.awaiting || self.sending()
+     }
+ 
+-    /// When the idle timeout `t` closes the connection: never while a worker answers it, nor
+-    /// when the time is past what a clock holds.
+-    fn deadline(&self, t: Duration) -> Option<Instant> {
+-        if self.awaiting.is_some() {
+-            return None;
++    /// Reads on while a worker has the request, once, so that the poll announces what comes after
++    /// it; the worker tells the event thread when there is more to do after its reply.
++    fn read_ahead(&mut self, chunk: &mut [u8]) -> Turn {
++        if self.parser.buffered() == 0 && !self.eof {
++            match (&self.link.stream).read(chunk) {
++                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Turn::Wait,
++                Ok(0) => self.eof = true,
++                Ok(n) => self.parser.feed(&chunk[..n]),
++                // The next turn reads again.
++                Err(_) => {}
++            }
++        }
++        match self.link.watch() {
++            None => Turn::Wait,
++            Some(_) => Turn::Again,
+         }
+-        self.active.checked_add(t)
+     }
+ }
+ 
+@@ -835,7 +958,7 @@ fn drive(shared: &Shared, token: usize, conn: &mut Conn) -> Turn {
+     let mut reads = 0;
+     loop {
+         if conn.sent < conn.out.len() {
+-            match conn.stream.write(&conn.out[conn.sent..]) {
++            match (&conn.link.stream).write(&conn.out[conn.sent..]) {
+                 Ok(0) => return Turn::Close,
+                 Ok(n) => {
+                     conn.sent += n;
+@@ -855,8 +978,12 @@ fn drive(shared: &Shared, token: usize, conn: &mut Conn) -> Turn {
+         if conn.closing {
+             return Turn::Close;
+         }
+-        if conn.awaiting.is_some() {
+-            return Turn::Wait;
++        if conn.awaiting {
++            let Some(at) = conn.link.watch() else {
++                return Turn::Wait;
++            };
++            conn.awaiting = false;
++            conn.active = at;
+         }
+         let out = &mut conn.out;
+         let next = conn.parser.next(conn.eof, |req, buffered| {
+@@ -868,7 +995,12 @@ fn drive(shared: &Shared, token: usize, conn: &mut Conn) -> Turn {
+             }
+         });
+         match next {
+-            Some(Ok(req)) => handle(shared, token, conn, req),
++            Some(Ok(req)) => {
++                handle(shared, token, conn, req);
++                if conn.awaiting {
++                    return conn.read_ahead(&mut chunk);
++                }
++            }
+             Some(Err(Failure::Closed)) => return Turn::Close,
+             Some(Err(failure)) => {
+                 conn.out.extend_from_slice(&failure_page(failure));
+@@ -877,7 +1009,7 @@ fn drive(shared: &Shared, token: usize, conn: &mut Conn) -> Turn {
+             // A `100 Continue` to write first.
+             None if !conn.out.is_empty() => {}
+             None if reads == READS => return Turn::Again,
+-            None => match conn.stream.read(&mut chunk) {
++            None => match (&conn.link.stream).read(&mut chunk) {
+                 Ok(0) => conn.eof = true,
+                 Ok(n) => {
+                     reads += 1;
+@@ -924,8 +1056,15 @@ fn handle(shared: &Shared, token: usize, conn: &mut Conn, req: Request) {
+         conn.closing = true;
+         return;
+     }
+-    conn.awaiting = Some(peer);
+-    dispatch(shared, req, conn.peer, shared.reply_to(token));
++    conn.awaiting = true;
++    *conn.link.answer() = Answer::Working;
++    let reply = ReplyTo {
++        conn: token,
++        link: Arc::clone(&conn.link),
++        peer,
++        replies: Arc::clone(&shared.replies),
++    };
++    dispatch(shared, req, conn.peer, reply);
+ }
+ 
+ /// Core's `http_request_cb`: the allow list, the method, the handler, the work queue. The reply
