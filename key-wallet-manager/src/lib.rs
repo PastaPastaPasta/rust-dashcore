@@ -177,6 +177,9 @@ pub struct WalletManager<T: WalletInfoInterface + Send + Sync + 'static = Manage
     /// can never confirm, so each is refused in every wallet when it arrives again. In memory for
     /// this session; at most [`MAX_BEATEN_BY_CHAIN_LOCK`], the one beaten lowest going first.
     beaten_by_chain_lock: BTreeMap<Txid, CoreBlockHeight>,
+    /// Per removed wallet, the generation the same wallet starts at when it is added again. It is
+    /// above every one a scan of the removed wallet can have noted.
+    past_generations: BTreeMap<WalletId, u64>,
     /// Event sender for wallet events.
     ///
     /// This is a *bounded, lossy* fan-out (capacity
@@ -305,6 +308,7 @@ impl<T: WalletInfoInterface + Send + Sync + 'static> WalletManager<T> {
             wallet_set_revision: 0,
             awaiting_chain_lock: BTreeMap::new(),
             beaten_by_chain_lock: BTreeMap::new(),
+            past_generations: BTreeMap::new(),
             event_sender: broadcast::Sender::new(DEFAULT_WALLET_EVENT_CAPACITY),
             // Persistence delivery is opt-in; the channel is created lazily when
             // a consumer calls `take_persistence_receiver`. See that field's docs.
