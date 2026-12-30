@@ -83,6 +83,24 @@ fn public_source(account: &Account) -> KeySource {
     KeySource::Public(account.account_xpub)
 }
 
+/// The source of an operator account's keys: its extended BLS public key.
+#[cfg(feature = "bls")]
+fn operator_source(account: &crate::account::BLSAccount) -> KeySource {
+    KeySource::BLSPublic(account.bls_public_key.clone())
+}
+
+/// The source of a platform node account's keys. Ed25519 derives hardened children only, so the
+/// private key is needed.
+#[cfg(feature = "eddsa")]
+fn platform_node_source(
+    xpriv: Option<crate::derivation_slip10::ExtendedEd25519PrivKey>,
+) -> KeySource {
+    match xpriv {
+        Some(priv_key) => KeySource::EdDSAPrivate(priv_key),
+        None => KeySource::NoKeySource,
+    }
+}
+
 fn is_platform_account() -> Error {
     Error::InvalidParameter("Use insert_platform_account() for Platform Payment accounts".into())
 }
@@ -563,7 +581,7 @@ impl ManagedAccountCollection {
     fn create_managed_keys_account_from_bls_account(
         account: &crate::account::BLSAccount,
     ) -> Result<ManagedCoreKeysAccount, crate::error::Error> {
-        let key_source = KeySource::BLSPublic(account.bls_public_key.clone());
+        let key_source = operator_source(account);
         let managed_type = ManagedAccountType::from_account_type(
             account.account_type,
             account.network,
@@ -579,10 +597,7 @@ impl ManagedAccountCollection {
         account: &crate::account::EdDSAAccount,
         xpriv: Option<crate::derivation_slip10::ExtendedEd25519PrivKey>,
     ) -> Result<ManagedCoreKeysAccount, crate::error::Error> {
-        let key_source = match xpriv {
-            Some(priv_key) => KeySource::EdDSAPrivate(priv_key),
-            None => KeySource::NoKeySource,
-        };
+        let key_source = platform_node_source(xpriv);
         let managed_type = ManagedAccountType::from_account_type(
             account.account_type,
             account.network,
