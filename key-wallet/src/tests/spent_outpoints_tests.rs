@@ -11,7 +11,7 @@ use crate::managed_account::managed_account_trait::ManagedAccountTrait;
 use crate::managed_account::reservation::ReservationToken;
 use crate::managed_account::transaction_record::TransactionDirection;
 use crate::managed_account::ManagedCoreFundsAccount;
-use crate::test_utils::{in_block, TestWalletContext};
+use crate::test_utils::{in_block, sign_owned_inputs, TestWalletContext};
 use crate::transaction_checking::{
     BlockInfo, TransactionCheckResult, TransactionContext, TransactionType,
 };
@@ -119,6 +119,7 @@ async fn restored_spends_release_only_removed_claimants(abandon: bool, funded: u
         let unrelated = OutPoint::new(funding.txid(), 1);
         let contested = OutPoint::new(Txid::from([0x55; 32]), 0);
         let loser = spend_paying(&[contested, spent], &ctx.receive_address);
+        let loser = sign_owned_inputs(&ctx.wallet, &ctx.managed_wallet, loser, &[&funding]).await;
         let claimant = match kind {
             0 => Some(loser.txid()),
             1 => None,
