@@ -1699,23 +1699,35 @@ mod tests {
             .collect()
     }
 
-    /// The first batch of a scan can begin in one file and end in the next. A file saved while it
-    /// is half filled would leave a gap after a kill.
+    /// Every requested filter can wait in memory, so a long range is requested in parts.
     #[tokio::test]
-    async fn the_first_batch_saves_no_half_filled_file() {
+    async fn backfill_requests_one_window_at_a_time() {
         let dir = TempDir::new().unwrap();
         let config = ClientConfig::testnet().with_storage_path(dir.path());
-        let storage = backfill_storage(&config, 0..BACKFILL_TIP, 0..0).await;
-        let mut manager = retaining_manager(&storage, 1_998).await;
-        let network: Arc<dyn NetworkManager> = Arc::new(MockNetworkManager::new());
-        filter_headers_reach(&mut manager, BACKFILL_TIP, &network).await;
+        let storage = DiskStorageManager::new(&config).await.unwrap();
+        let stored_start = BACKFILL_WINDOW + 1_500;
+        anchor_headers_at(&storage.block_headers(), 0, stored_start + 1).await;
+        let mut manager = retaining_manager(&storage, 0).await;
+        let mock = Arc::new(MockNetworkManager::new());
+        let network: Arc<dyn NetworkManager> = mock.clone();
 
-        // The first file ends at 1,999.
-        assert_eq!(reply_with_filters(&mut manager, 1_999..2_999, &network).await, Some(1_999));
+        manager.request_backfill(0, stored_start, &network).await.unwrap();
+        assert_eq!(lowest_requested(&mock).await, 1_500);
 
-        assert_eq!(storage.filter_tip_height().await.unwrap(), 2_998);
-        let saved = fs::read_dir(dir.path().join("filters")).unwrap().count();
-        assert_eq!(saved, 0, "storing a batch saves no file");
+        mock.clear_sent().await;
+        mock.release_requests_in_play().await;
+        manager.filter_pipeline = FiltersPipeline::new();
+        manager.request_backfill(0, 1_500, &network).await.unwrap();
+        assert_eq!(lowest_requested(&mock).await, 0);
+    }
+
+    async fn lowest_requested(mock: &MockNetworkManager) -> u32 {
+        let sent = mock.sent_messages().await;
+        let starts = sent.iter().map(|message| match message {
+            NetworkMessage::GetCFilters(get) => get.start_height,
+            other => panic!("Expected GetCFilters, got {other:?}"),
+        });
+        starts.min().unwrap()
     }
 
     #[tokio::test]
@@ -1726,8 +1738,11 @@ mod tests {
         let mut manager = retaining_manager(&storage, 0).await;
         let mock = Arc::new(MockNetworkManager::new());
         let network: Arc<dyn NetworkManager> = mock.clone();
+        // As left by the wallets synced before the older one joined.
+        manager.progress.update_committed_height(BACKFILL_TIP - 1);
         filter_headers_reach(&mut manager, BACKFILL_TIP - 1, &network).await;
         assert_eq!(take_filter_requests(&mock).await, [(0, 999), (1_000, 1_999), (2_000, 2_499)]);
+        assert_eq!(manager.progress.committed_height(), 0);
 
         // A batch counts at once, but waits for the one above it.
         assert_eq!(reply_with_filters(&mut manager, 1_000..2_000, &network).await, Some(2_500));
