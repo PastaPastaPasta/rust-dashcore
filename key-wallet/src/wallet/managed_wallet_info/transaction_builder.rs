@@ -23,6 +23,8 @@ use dashcore::Address;
 use dashcore::TxOut;
 use std::collections::HashSet;
 
+use super::build_request::{left_over, put_signatures};
+
 /// Most inputs Dash Core relays in an asset lock (`MAX_STANDARD_ASSET_LOCK_INPUTS`).
 pub const MAX_STANDARD_ASSET_LOCK_INPUTS: usize = 100;
 /// Largest asset lock in bytes that Dash Core relays.
@@ -365,11 +367,8 @@ impl TransactionBuilder {
     ) -> Result<(Transaction, Vec<Utxo>), BuilderError> {
         request.check()?;
         let height = request.current_height;
-        let reserved = funding
-            .iter()
-            .flat_map(|(reservations, _)| reservations.reserved(height))
-            .collect::<HashSet<OutPoint>>();
-        request.build(&reserved)
+        let held = funding.iter().map(|(reservations, _)| reservations.reserved(height)).collect();
+        request.build_around(held)
     }
 
     /// Build the unsigned transaction, returning it alongside the fee it pays
@@ -494,9 +493,9 @@ impl TransactionBuilder {
             }
         };
 
-        let total_output: u64 = tx.output.iter().map(|out| out.value).sum();
+        let fee = left_over(total_input, &tx.output);
 
-        Ok((tx, total_input.saturating_sub(total_output), reservation))
+        Ok((tx, fee, reservation))
     }
 
     /// A payload finalizer without a placeholder payload cannot be priced into
@@ -578,7 +577,7 @@ pub trait TransactionSigner {
 
     async fn sign_tx(
         &self,
-        mut tx: Transaction,
+        tx: Transaction,
         inputs: Vec<Utxo>,
         path_resolver: impl Fn(Address) -> Option<DerivationPath> + Send,
     ) -> Result<Transaction, BuilderError> {
@@ -620,11 +619,7 @@ pub trait TransactionSigner {
             signatures.push(script_sig);
         }
 
-        for (index, script_sig) in signatures.into_iter().enumerate() {
-            tx.input[index].script_sig = script_sig;
-        }
-
-        Ok(tx)
+        Ok(put_signatures(tx, signatures))
     }
 
     async fn sig_and_pubkey(

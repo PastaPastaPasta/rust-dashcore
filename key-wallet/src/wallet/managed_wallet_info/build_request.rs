@@ -115,6 +115,15 @@ impl BuildRequest {
         Ok(())
     }
 
+    /// [`Self::build`] without the coins that other builds hold, as each funding account reports
+    /// them.
+    pub(super) fn build_around(
+        self,
+        held: Vec<HashSet<OutPoint>>,
+    ) -> Result<(Transaction, Vec<Utxo>), BuilderError> {
+        self.build(&all_held(held))
+    }
+
     /// Selects inputs and builds the unsigned transaction, without reserving them. `reserved`
     /// holds the outpoints other builds have reserved in the funding accounts.
     pub(super) fn build(
@@ -492,6 +501,32 @@ pub(super) fn owned_among(selected: &[Utxo], owned: &HashSet<OutPoint>) -> Vec<O
         }
     }
     outpoints
+}
+
+/// What `outputs` leave of `total_input`.
+pub(super) fn left_over(total_input: u64, outputs: &[TxOut]) -> u64 {
+    total_input.saturating_sub(total_output(outputs))
+}
+
+fn all_held(held: Vec<HashSet<OutPoint>>) -> HashSet<OutPoint> {
+    let mut all = HashSet::new();
+    for account in held {
+        all = both(all, account);
+    }
+    all
+}
+
+fn both(mut left: HashSet<OutPoint>, right: HashSet<OutPoint>) -> HashSet<OutPoint> {
+    left.extend(right);
+    left
+}
+
+/// Puts each script at the input of its position.
+pub(super) fn put_signatures(mut tx: Transaction, script_sigs: Vec<ScriptBuf>) -> Transaction {
+    for (index, script_sig) in script_sigs.into_iter().enumerate() {
+        tx.input[index].script_sig = script_sig;
+    }
+    tx
 }
 
 /// What `tx` pays to the network when it spends `inputs`.
