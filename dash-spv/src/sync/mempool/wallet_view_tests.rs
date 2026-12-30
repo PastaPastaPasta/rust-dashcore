@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use dashcore::bls_sig_utils::BLSSignature;
 use dashcore::ephemerealdata::instant_lock::InstantLock;
-use dashcore::hash_types::CycleHash;
 use dashcore::network::message::NetworkMessage;
 use dashcore::network::message_blockdata::Inventory;
 use dashcore::{
@@ -1978,11 +1977,14 @@ async fn claim_and_child(h: &mut Harness, a: &WalletId) -> (Transaction, Transac
 /// Relays `tx`'s lock to an InstantSend manager that holds no quorum to check it, passes on
 /// whatever it emits to the mempool manager, and returns how many locks it keeps pending.
 async fn relay_quorum_pending_lock(h: &mut Harness, tx: &Transaction) -> usize {
-    let engine = TestEngine::empty(Network::Testnet);
+    // 288 starts a DKG cycle on testnet.
+    let cycle = BlockHash::dummy(288);
+    let mut engine = TestEngine::empty(Network::Testnet);
+    engine.feed_block_height(288, cycle);
     let mut instant_send =
         InstantSendManager::<MockHeaderStorage>::new(Arc::new(RwLock::new(engine)));
     let lock = InstantLock {
-        cyclehash: CycleHash::from_byte_array([1; 32]),
+        cyclehash: cycle,
         signature: BLSSignature::from([1; 96]),
         ..lock_for(tx)
     };
