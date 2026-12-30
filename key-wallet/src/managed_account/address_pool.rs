@@ -802,12 +802,20 @@ impl AddressPool {
 
     /// Get all addresses in the pool
     pub fn all_addresses(&self) -> Vec<Address> {
-        self.addresses.values().map(|info| info.address.clone()).collect()
+        let mut addresses = Vec::new();
+        for info in self.addresses.values() {
+            addresses.push(info.address.clone());
+        }
+        addresses
     }
 
     /// Get the scriptPubKeys of every address in the pool.
     pub(crate) fn all_script_pubkeys(&self) -> Vec<ScriptBuf> {
-        self.addresses.values().map(|info| info.address.script_pubkey()).collect()
+        let mut scripts = Vec::new();
+        for info in self.addresses.values() {
+            scripts.push(info.address.script_pubkey());
+        }
+        scripts
     }
 
     /// Get only available addresses (neither used nor reserved)

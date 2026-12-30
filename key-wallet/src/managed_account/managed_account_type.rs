@@ -650,12 +650,20 @@ impl ManagedAccountType {
 
     /// Get all addresses from all pools
     pub fn all_addresses(&self) -> Vec<crate::Address> {
-        self.address_pools().iter().flat_map(|pool| pool.all_addresses()).collect()
+        let mut addresses = self.first_pool().all_addresses();
+        if let Some(pool) = self.second_pool() {
+            addresses.extend(pool.all_addresses());
+        }
+        addresses
     }
 
     /// Get cached scriptPubKey bytes for every address across all pools.
     pub fn all_script_pubkeys(&self) -> Vec<ScriptBuf> {
-        self.address_pools().iter().flat_map(|pool| pool.all_script_pubkeys()).collect()
+        let mut scripts = self.first_pool().all_script_pubkeys();
+        if let Some(pool) = self.second_pool() {
+            scripts.extend(pool.all_script_pubkeys());
+        }
+        scripts
     }
 
     /// Is this account a chain owned by a DashPay contact rather than by

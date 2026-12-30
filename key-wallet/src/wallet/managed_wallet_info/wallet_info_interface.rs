@@ -376,19 +376,11 @@ impl WalletInfoInterface for ManagedWalletInfo {
     }
 
     fn monitored_addresses(&self) -> Vec<DashAddress> {
-        let mut addresses = Vec::new();
-        for account in self.accounts.all_accounts() {
-            addresses.extend(account.all_addresses());
-        }
-        addresses
+        self.accounts.watched_addresses()
     }
 
     fn monitored_script_pubkeys(&self) -> Vec<ScriptBuf> {
-        let mut scripts = Vec::new();
-        for account in self.accounts.all_accounts() {
-            scripts.extend(account.all_script_pubkeys());
-        }
-        scripts
+        self.accounts.watched_scripts()
     }
 
     fn monitored_filter_elements(&self) -> Vec<Vec<u8>> {

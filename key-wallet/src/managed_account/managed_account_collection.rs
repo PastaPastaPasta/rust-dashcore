@@ -1005,6 +1005,24 @@ impl ManagedAccountCollection {
         accounts
     }
 
+    /// Every address of every account in [`Self::all_accounts`].
+    pub(crate) fn watched_addresses(&self) -> Vec<crate::Address> {
+        let mut addresses = Vec::new();
+        for account in self.all_accounts() {
+            addresses.extend(account.managed_account_type().all_addresses());
+        }
+        addresses
+    }
+
+    /// The scriptPubKey of every address of every account in [`Self::all_accounts`].
+    pub(crate) fn watched_scripts(&self) -> Vec<dashcore::ScriptBuf> {
+        let mut scripts = Vec::new();
+        for account in self.all_accounts() {
+            scripts.extend(account.managed_account_type().all_script_pubkeys());
+        }
+        scripts
+    }
+
     /// Get the accounts whose funds belong to **this** wallet (Standard
     /// BIP44/32, CoinJoin, DashPay receival).
     ///
