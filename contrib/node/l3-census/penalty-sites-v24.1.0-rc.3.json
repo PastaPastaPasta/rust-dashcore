@@ -1,0 +1,558 @@
+{
+ "provenance": {
+  "tag": "v24.1.0-rc.3",
+  "note": "l3-census.py o10-check: each result class's scores in net_processing.cpp's switches, and the calls between a message and a score"
+ },
+ "classes": {
+  "BLOCK_RESULT_UNSET": {
+   "line": 45,
+   "scores": []
+  },
+  "BLOCK_CONSENSUS": {
+   "line": 46,
+   "scores": [
+    [
+     "!via_compact_block",
+     100
+    ]
+   ]
+  },
+  "BLOCK_RECENT_CONSENSUS_CHANGE": {
+   "line": 54,
+   "scores": [],
+   "given": false
+  },
+  "BLOCK_CACHED_INVALID": {
+   "line": 55,
+   "scores": [
+    [
+     "!via_compact_block && !node_state->m_is_inbound",
+     100
+    ]
+   ]
+  },
+  "BLOCK_INVALID_HEADER": {
+   "line": 56,
+   "scores": [
+    [
+     "",
+     100
+    ]
+   ]
+  },
+  "BLOCK_MUTATED": {
+   "line": 57,
+   "scores": [
+    [
+     "!via_compact_block",
+     100
+    ]
+   ]
+  },
+  "BLOCK_MISSING_PREV": {
+   "line": 58,
+   "scores": [
+    [
+     "",
+     10
+    ]
+   ]
+  },
+  "BLOCK_INVALID_PREV": {
+   "line": 59,
+   "scores": [
+    [
+     "",
+     100
+    ]
+   ]
+  },
+  "BLOCK_TIME_FUTURE": {
+   "line": 60,
+   "scores": []
+  },
+  "BLOCK_CHECKPOINT": {
+   "line": 61,
+   "scores": [
+    [
+     "",
+     100
+    ]
+   ]
+  },
+  "BLOCK_CHAINLOCK": {
+   "line": 62,
+   "scores": [
+    [
+     "",
+     10
+    ]
+   ]
+  },
+  "TX_RESULT_UNSET": {
+   "line": 15,
+   "scores": [],
+   "given": false
+  },
+  "TX_CONSENSUS": {
+   "line": 16,
+   "scores": [
+    [
+     "",
+     100
+    ]
+   ]
+  },
+  "TX_RECENT_CONSENSUS_CHANGE": {
+   "line": 21,
+   "scores": [],
+   "given": false
+  },
+  "TX_INPUTS_NOT_STANDARD": {
+   "line": 22,
+   "scores": []
+  },
+  "TX_NOT_STANDARD": {
+   "line": 23,
+   "scores": []
+  },
+  "TX_MISSING_INPUTS": {
+   "line": 24,
+   "scores": []
+  },
+  "TX_PREMATURE_SPEND": {
+   "line": 25,
+   "scores": []
+  },
+  "TX_BAD_SPECIAL": {
+   "line": 26,
+   "scores": []
+  },
+  "TX_CONFLICT": {
+   "line": 31,
+   "scores": []
+  },
+  "TX_CONFLICT_LOCK": {
+   "line": 32,
+   "scores": []
+  },
+  "TX_MEMPOOL_POLICY": {
+   "line": 33,
+   "scores": []
+  },
+  "TX_NO_MEMPOOL": {
+   "line": 34,
+   "scores": []
+  },
+  "TX_RECONSIDERABLE": {
+   "line": 35,
+   "scores": []
+  },
+  "TX_UNKNOWN": {
+   "line": 36,
+   "scores": [],
+   "given": false
+  }
+ },
+ "calls": {
+  "MaybePunishNodeForBlock": [
+   {
+    "site": "BlockChecked#1",
+    "line": 2531,
+    "args": [
+     "state",
+     "!it->second.second"
+    ]
+   },
+   {
+    "site": "ProcessHeadersMessage#1",
+    "line": 3573,
+    "args": [
+     "state",
+     "via_compact_block",
+     "\"invalid header received\""
+    ]
+   },
+   {
+    "site": "ProcessMessage#1",
+    "line": 5327,
+    "args": [
+     "state",
+     "true",
+     "\"invalid header via cmpctblock\""
+    ]
+   }
+  ],
+  "MaybePunishNodeForTx": [
+   {
+    "site": "ProcessOrphanTx#1",
+    "line": 3630,
+    "args": [
+     "state"
+    ]
+   },
+   {
+    "site": "ProcessMessage#1",
+    "line": 5284,
+    "args": [
+     "state"
+    ]
+   }
+  ],
+  "ProcessHeadersMessage": [
+   {
+    "site": "ProcessMessage#1",
+    "line": 5503,
+    "args": [
+     "*peer",
+     "{cmpctblock.header}",
+     "true",
+     "{blockhash}"
+    ]
+   },
+   {
+    "site": "ProcessMessage#2",
+    "line": 5587,
+    "args": [
+     "*peer",
+     "headers",
+     "false",
+     "std::move(hashes)"
+    ]
+   }
+  ],
+  "ProcessCompactBlockTxns": [
+   {
+    "site": "ProcessMessage#1",
+    "line": 5494,
+    "args": [
+     "*peer",
+     "txn"
+    ]
+   },
+   {
+    "site": "ProcessMessage#2",
+    "line": 5546,
+    "args": [
+     "*peer",
+     "resp"
+    ]
+   }
+  ],
+  "SendBlockTransactions": [
+   {
+    "site": "ProcessMessage#1",
+    "line": 4959,
+    "args": [
+     "*peer",
+     "*recent_block",
+     "req"
+    ]
+   },
+   {
+    "site": "ProcessMessage#2",
+    "line": 4985,
+    "args": [
+     "*peer",
+     "block",
+     "req"
+    ]
+   }
+  ],
+  "HandleFewUnconnectingHeaders": [
+   {
+    "site": "ProcessHeadersMessage#1",
+    "line": 3546,
+    "args": [
+     "peer",
+     "headers"
+    ]
+   }
+  ],
+  "mapBlockSource.emplace": [
+   {
+    "site": "ProcessCompactBlockTxns#1",
+    "line": 4016,
+    "args": [
+     "std::make_pair(pfrom.GetId(), false)"
+    ]
+   },
+   {
+    "site": "ProcessMessage#1",
+    "line": 5511,
+    "args": [
+     "std::make_pair(pfrom.GetId(), false)"
+    ]
+   },
+   {
+    "site": "ProcessMessage#2",
+    "line": 5625,
+    "args": [
+     "std::make_pair(pfrom.GetId(), true)"
+    ]
+   }
+  ],
+  "Misbehaving": [
+   {
+    "site": "the class body#1",
+    "line": 646,
+    "args": [
+     "howmuch",
+     "\"\""
+    ]
+   },
+   {
+    "site": "SendBlockTransactions#1",
+    "line": 3322,
+    "args": [
+     "100",
+     "\"getblocktxn with out-of-bounds tx indices\""
+    ]
+   },
+   {
+    "site": "HandleFewUnconnectingHeaders#1",
+    "line": 3366,
+    "args": [
+     "20",
+     "strprintf(\"%d non-connecting headers\", peer.m_num_unconnecting_headers_msgs)"
+    ]
+   },
+   {
+    "site": "ProcessHeadersMessage#1",
+    "line": 3548,
+    "args": [
+     "10",
+     "\"invalid header received\""
+    ]
+   },
+   {
+    "site": "ProcessHeadersMessage#2",
+    "line": 3562,
+    "args": [
+     "20",
+     "\"non-continuous headers sequence\""
+    ]
+   },
+   {
+    "site": "ProcessCompactBlockTxns#1",
+    "line": 3982,
+    "args": [
+     "100",
+     "\"previous compact block reconstruction attempt failed\""
+    ]
+   },
+   {
+    "site": "ProcessCompactBlockTxns#2",
+    "line": 3990,
+    "args": [
+     "100",
+     "\"invalid compact block/non-matching block transactions\""
+    ]
+   },
+   {
+    "site": "PostProcessMessage#1",
+    "line": 4035,
+    "args": [
+     "result.m_error->score",
+     "result.m_error->message"
+    ]
+   },
+   {
+    "site": "ProcessMessage#1",
+    "line": 4265,
+    "args": [
+     "100",
+     "\"wrong-devnet-name\""
+    ]
+   },
+   {
+    "site": "ProcessMessage#2",
+    "line": 4267,
+    "args": [
+     "1",
+     "\"wrong-devnet-name\""
+    ]
+   },
+   {
+    "site": "ProcessMessage#3",
+    "line": 4641,
+    "args": [
+     "20",
+     "strprintf(\"%s message size = %u\", msg_type, vAddr.size())"
+    ]
+   },
+   {
+    "site": "ProcessMessage#4",
+    "line": 4745,
+    "args": [
+     "20",
+     "strprintf(\"inv message size = %u\", vInv.size())"
+    ]
+   },
+   {
+    "site": "ProcessMessage#5",
+    "line": 4861,
+    "args": [
+     "20",
+     "strprintf(\"getdata message size = %u\", vInv.size())"
+    ]
+   },
+   {
+    "site": "ProcessMessage#6",
+    "line": 5160,
+    "args": [
+     "static_cast<int>(result.score)",
+     "\"invalid dstx\""
+    ]
+   },
+   {
+    "site": "ProcessMessage#7",
+    "line": 5417,
+    "args": [
+     "100",
+     "\"invalid compact block\""
+    ]
+   },
+   {
+    "site": "ProcessMessage#8",
+    "line": 5566,
+    "args": [
+     "20",
+     "strprintf(\"headers message size = %u\", nCount)"
+    ]
+   },
+   {
+    "site": "ProcessMessage#9",
+    "line": 5609,
+    "args": [
+     "100",
+     "\"mutated block\""
+    ]
+   },
+   {
+    "site": "ProcessMessage#10",
+    "line": 5781,
+    "args": [
+     "100",
+     "strprintf(\"misformatted bloom filter. peer=%d error=%s\", pfrom.GetId(), e.what())"
+    ]
+   },
+   {
+    "site": "ProcessMessage#11",
+    "line": 5788,
+    "args": [
+     "100",
+     "\"too-large bloom filter\""
+    ]
+   },
+   {
+    "site": "ProcessMessage#12",
+    "line": 5814,
+    "args": [
+     "100",
+     "strprintf(\"bad filteradd message. peer=%d error=%s\", pfrom.GetId(), e.what())"
+    ]
+   },
+   {
+    "site": "ProcessMessage#13",
+    "line": 5828,
+    "args": [
+     "100",
+     "\"bad filteradd message\""
+    ]
+   },
+   {
+    "site": "ProcessMessage#14",
+    "line": 5884,
+    "args": [
+     "1",
+     "strError"
+    ]
+   },
+   {
+    "site": "ProcessMessage#15",
+    "line": 5908,
+    "args": [
+     "100",
+     "strprintf(\"received not-requested mnlistdiff. peer=%d\", pfrom.GetId())"
+    ]
+   },
+   {
+    "site": "ProcessMessage#16",
+    "line": 5919,
+    "args": [
+     "100",
+     "strprintf(\"malformed getqrinfo received. peer=%d error=%s\", pfrom.GetId(), e.what())"
+    ]
+   },
+   {
+    "site": "ProcessMessage#17",
+    "line": 5958,
+    "args": [
+     "1",
+     "strError"
+    ]
+   },
+   {
+    "site": "ProcessMessage#18",
+    "line": 5972,
+    "args": [
+     "100",
+     "strprintf(\"malformed spork received. peer=%d error=%s\", pfrom.GetId(), e.what())"
+    ]
+   },
+   {
+    "site": "ProcessMessage#19",
+    "line": 5980,
+    "args": [
+     "100",
+     "strprintf(\"invalid spork received. peer=%d\", pfrom.GetId())"
+    ]
+   },
+   {
+    "site": "ProcessMessage#20",
+    "line": 6020,
+    "args": [
+     "100",
+     "strprintf(\"received not-requested quorumrotationinfo. peer=%d\", pfrom.GetId())"
+    ]
+   },
+   {
+    "site": "ProcessMessage#21",
+    "line": 6032,
+    "args": [
+     "20",
+     "strprintf(\"notfound message size = %u\", vInv.size())"
+    ]
+   },
+   {
+    "site": "ProcessMessage#22",
+    "line": 6090,
+    "args": [
+     "UNREQUESTED_OBJECT_MISBEHAVIOR_SCORE",
+     "\"unrequested clsig\""
+    ]
+   },
+   {
+    "site": "PeerMisbehaving#1",
+    "line": 7246,
+    "args": [
+     "howmuch",
+     "message"
+    ]
+   }
+  ]
+ },
+ "read": {
+  "Misbehaving": "14d9312e1a3dc423",
+  "MaybePunishNodeForBlock": "e75970e593a06a0c",
+  "MaybePunishNodeForTx": "2a0077ac28201793",
+  "BlockChecked": "015263fc07c4a57a",
+  "ProcessBlock": "9ed79c0a3800c3d3"
+ },
+ "touches": [
+  "find BlockChecked#1",
+  "erase BlockChecked#1",
+  "erase ProcessBlock#1"
+ ]
+}
