@@ -37,6 +37,7 @@ use key_wallet::wallet::managed_wallet_info::transaction_building::AccountTypePr
 use key_wallet::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
 use key_wallet::wallet::managed_wallet_info::AbandonOutcome;
 use key_wallet::wallet::managed_wallet_info::ManagedWalletInfo;
+use key_wallet::ChildIndex;
 use key_wallet::{AccountType, Address, ExtendedPrivKey, Mnemonic, Network, Wallet};
 use key_wallet::{ExtendedPubKey, WalletCoreBalance};
 use std::collections::{BTreeMap, BTreeSet};
@@ -802,21 +803,27 @@ impl<T: WalletInfoInterface + Send + Sync + 'static> WalletManager<T> {
         result
     }
 
-    /// Create an account in a specific wallet
-    /// Note: The index parameter is kept for convenience, even though AccountType contains it
+    /// Adds an account to a wallet and registers it with the wallet's info.
+    /// Registering a core account rewinds the sync checkpoint, so its history gets scanned.
     pub fn create_account(
         &mut self,
         wallet_id: &WalletId,
         account_type: AccountType,
         account_xpub: Option<ExtendedPubKey>,
     ) -> Result<(), WalletError> {
-        let wallet =
-            self.wallets.get_mut(wallet_id).ok_or(WalletError::WalletNotFound(*wallet_id))?;
+        let (wallet, info) = self
+            .get_wallet_mut_and_info_mut(wallet_id)
+            .ok_or(WalletError::WalletNotFound(*wallet_id))?;
 
-        wallet
+        // `Wallet` cannot remove an account, so add it to a copy and keep the copy only
+        // once the info has registered it.
+        let mut updated = wallet.clone();
+        updated
             .add_account(account_type, account_xpub)
             .map_err(|e| WalletError::AccountCreation(e.to_string()))?;
-
+        info.add_managed_account(&updated, account_type)
+            .map_err(|e| WalletError::AccountCreation(e.to_string()))?;
+        *wallet = updated;
         Ok(())
     }
 }
@@ -886,7 +893,7 @@ impl WalletManager<ManagedWalletInfo> {
     pub fn next_receive_address(
         &mut self,
         wallet_id: &WalletId,
-        account_index: u32,
+        account_index: ChildIndex,
         account_type_pref: AccountTypePreference,
         mark_as_used: bool,
     ) -> Option<Address> {
@@ -900,7 +907,7 @@ impl WalletManager<ManagedWalletInfo> {
     pub fn next_change_address(
         &mut self,
         wallet_id: &WalletId,
-        account_index: u32,
+        account_index: ChildIndex,
         account_type_pref: AccountTypePreference,
         mark_as_used: bool,
     ) -> Option<Address> {
@@ -914,7 +921,7 @@ impl WalletManager<ManagedWalletInfo> {
         &mut self,
         wallet_id: &WalletId,
         sources: &[AccountTypePreference],
-        source_index: u32,
+        source_index: ChildIndex,
         outputs: Vec<(Address<NetworkUnchecked>, u64)>,
         fee_rate: FeeRate,
         strategy: SelectionStrategy,

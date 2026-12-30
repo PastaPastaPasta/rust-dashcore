@@ -9,7 +9,7 @@ use std::iter;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::RpcApi;
 use crate::json::MasternodeState;
@@ -21,9 +21,13 @@ use tempfile::TempDir;
 use tokio::time;
 use tracing::{debug, info, warn};
 
-use super::fs_helpers::copy_dir;
+use super::fs_helpers::{RetainedTempDir, copy_dir};
 use super::node::{DashCoreConfig, find_available_port};
-use super::{DashCoreNode, WalletFile, retain_test_dir};
+use super::{DashCoreNode, WalletFile};
+
+// With SPORK_21 off, each regtest quorum member connects to two peers.
+const EXPECTED_QUORUM_CONNECTIONS: usize = 2;
+const WAIT_FOR_ISLOCK_SECONDS: u64 = 600;
 
 /// Metadata for a pre-generated masternode network, deserialized from network.json.
 #[derive(Debug, Deserialize)]
@@ -80,6 +84,8 @@ pub struct MasternodeTestContext {
     pub expected_height: u32,
     /// Current mock time used for DKG phase orchestration.
     mocktime: u64,
+    /// The nodes' datadirs, retained and removed after the nodes above have stopped.
+    datadirs: Vec<RetainedTempDir>,
 }
 
 impl MasternodeTestContext {
@@ -133,9 +139,12 @@ impl MasternodeTestContext {
         shared_args.push("-debuglogfile=debug.log".to_string());
 
         let controller_temp = TempDir::new().expect("failed to create controller temp dir");
+        // Declared before the nodes, so a node stops before its datadir is retained and removed,
+        // also after a panic during setup.
+        let mut datadirs = Vec::new();
         copy_dir(&mn_datadir.join(&metadata.controller.datadir), controller_temp.path())
             .expect("failed to copy controller datadir");
-        let controller_config = DashCoreConfig {
+        let mut controller_config = DashCoreConfig {
             dashd_path: dashd_path.clone(),
             datadir: controller_temp.path().to_path_buf(),
             wallet: metadata.controller.wallet.clone(),
@@ -143,8 +152,13 @@ impl MasternodeTestContext {
             rpc_port: find_available_port(),
             extra_args: shared_args.clone(),
         };
+        if !controller_only {
+            // The wallet resubmits pending transactions before the first RPC can set their age.
+            controller_config.extra_args.push(format!("-mocktime={}", setup_transaction_time()));
+        }
         let mut controller = DashCoreNode::with_config(controller_config);
         let controller_addr = controller.start().await;
+        datadirs.push(RetainedTempDir::new(controller_temp, "controller".to_string()));
 
         // Every masternode test path mines blocks (DKG cycles, ISLOCK, mocktime
         // bumps), so a dashd binary without the RPC miner cannot run any of
@@ -156,17 +170,11 @@ impl MasternodeTestContext {
             return None;
         }
 
-        // Keep the temp dir so debug.log is accessible after the test.
-        let controller_path = controller_temp.keep();
-        info!(
-            "Controller started at {} | debug.log: {}/regtest/debug.log",
-            controller_addr,
-            controller_path.display()
-        );
+        info!("Controller started at {}", controller_addr);
 
         let mut masternodes = Vec::new();
         if !controller_only {
-            for mn_info in &metadata.masternodes {
+            for (idx, mn_info) in metadata.masternodes.iter().enumerate() {
                 let mn_temp = TempDir::new().expect("failed to create mn temp dir");
                 copy_dir(&mn_datadir.join(&mn_info.datadir), mn_temp.path())
                     .expect("failed to copy masternode datadir");
@@ -177,7 +185,7 @@ impl MasternodeTestContext {
 
                 let mn_config = DashCoreConfig {
                     dashd_path: dashd_path.clone(),
-                    datadir: mn_temp.keep(),
+                    datadir: mn_temp.path().to_path_buf(),
                     wallet: "".to_string(),
                     p2p_port: find_available_port(),
                     rpc_port: find_available_port(),
@@ -185,18 +193,23 @@ impl MasternodeTestContext {
                 };
                 let mut node = DashCoreNode::with_config(mn_config);
                 let addr = node.start().await;
-                info!(
-                    "Masternode {} started at {} | debug.log: {}/regtest/debug.log",
-                    mn_info.datadir,
-                    addr,
-                    node.datadir().display()
-                );
+                // A peer that connects before its service update cannot send MNAUTH on that connection.
+                set_mn_thread_active(&node, false);
+                info!("Masternode {} started at {}", mn_info.datadir, addr);
 
+                let label = format!("masternode-{}-{}", idx, node.rpc_port());
+                datadirs.push(RetainedTempDir::new(mn_temp, label));
                 masternodes.push(node);
             }
 
+            // Backdated handshakes could hit the peer idle timeout when signing starts.
+            controller.set_mocktime(0);
             connect_all_nodes(&controller, &masternodes).await;
+        }
 
+        // Only synced masternodes record when they first see transactions in a block.
+        Self::force_finish_mnsync(&controller, &masternodes);
+        if !controller_only {
             // Update each masternode's service address to match its actual P2P port.
             // The proTx entries from generation reference the original ports, but the
             // nodes now run on different ports. Without this update, quorum connections
@@ -239,24 +252,19 @@ impl MasternodeTestContext {
             .and_then(|v| v.as_u64())
             .expect("getblockcount on controller") as u32;
 
-        // DKG orchestration requires initializing mocktime to the latest block timestamp.
-        let mocktime = {
+        let mut mocktime = {
             let hash = controller.get_best_block_hash().to_string();
             let block_info = controller
                 .try_rpc_call("getblock", &[hash.into()])
                 .expect("getblock on controller");
             block_info["time"].as_u64().expect("block time") + 1
         };
-
-        // Set mocktime on all nodes so DKG timing is consistent with the
-        // pre-generated data. Without this, nodes use real system time which
-        // is far ahead of the block timestamps from generation.
-        controller.set_mocktime(mocktime);
-        for mn in &masternodes {
-            mn.set_mocktime(mocktime);
+        if !controller_only {
+            // A signer reading service updates from disk uses the block timestamp
+            // as their first-seen time, even if its clock was behind when they arrived.
+            mocktime += WAIT_FOR_ISLOCK_SECONDS;
         }
 
-        // Built before the waits because `Drop` retains the test data when one of them panics.
         let ctx = MasternodeTestContext {
             controller,
             masternodes,
@@ -265,10 +273,23 @@ impl MasternodeTestContext {
             wallet,
             expected_height,
             mocktime,
+            datadirs,
         };
         ctx.wait_for_sync();
         ctx.wait_for_masternodes_ready().await;
-        ctx.force_finish_mnsync();
+        for mn in &ctx.masternodes {
+            set_mn_thread_active(mn, true);
+        }
+        for mn in &ctx.masternodes {
+            wait_for_peers(mn, EXPECTED_QUORUM_CONNECTIONS, |peer| {
+                peer["verified_proregtx_hash"].is_string()
+            })
+            .await;
+        }
+        // Let the masternodes see the service updates before advancing their clocks.
+        for node in iter::once(&ctx.controller).chain(&ctx.masternodes) {
+            node.set_mocktime(mocktime);
+        }
 
         info!("Network ready: controller at height {}, mocktime={}", expected_height, mocktime);
 
@@ -318,7 +339,7 @@ impl MasternodeTestContext {
         }
     }
 
-    /// Wait for every masternode to report the `READY` state.
+    /// Waits for every masternode to report `READY`.
     ///
     /// dashd updates the state asynchronously after connecting a block, so a synced masternode
     /// can still reject its own service address.
@@ -349,10 +370,10 @@ impl MasternodeTestContext {
     ///
     /// Masternodes sign ChainLocks only after the blockchain sync step. dashd ends that step
     /// only after a quiet period without new blocks, and the tests mine too often for one.
-    fn force_finish_mnsync(&self) {
+    fn force_finish_mnsync(controller: &DashCoreNode, masternodes: &[DashCoreNode]) {
         // `BLOCKCHAIN` and `GOVERNANCE` are the only steps before `FINISHED`.
         const MAX_SWITCHES: usize = 2;
-        for node in iter::once(&self.controller).chain(&self.masternodes) {
+        for node in iter::once(controller).chain(masternodes) {
             let client = node.rpc_client_for_wallet("");
             let read_status = || {
                 client.mnsync_status().unwrap_or_else(|e| {
@@ -811,16 +832,13 @@ impl MasternodeTestContext {
         //   - `LLMQ_TEST` is non-rotating, size 3 on regtest, so 3 members.
         //   - `LLMQ_TEST_DIP0024` is rotating, size 4 on regtest, so 4 members
         //     for each of the 2 rotating quorum indices (q_0 and q_1).
-        // With SPORK_21 OFF, each member establishes the power-of-2-gap count
-        // of outbound quorum connections (2 per member).
-        let expected_connections = 2;
         let expected_members_test = 3;
         let expected_members_dip24 = 4;
 
         if !self.wait_for_quorum_connections(
             "llmq_test",
             &quorum_hash_str,
-            expected_connections,
+            EXPECTED_QUORUM_CONNECTIONS,
             expected_members_test,
             60,
         ) {
@@ -830,7 +848,7 @@ impl MasternodeTestContext {
         if !self.wait_for_quorum_connections(
             "llmq_test_dip0024",
             &quorum_hash_str,
-            expected_connections,
+            EXPECTED_QUORUM_CONNECTIONS,
             expected_members_dip24,
             60,
         ) {
@@ -893,7 +911,7 @@ impl MasternodeTestContext {
         if !self.wait_for_quorum_connections(
             "llmq_test_dip0024",
             &q1_hash_str,
-            expected_connections,
+            EXPECTED_QUORUM_CONNECTIONS,
             expected_members_dip24,
             30,
         ) {
@@ -1120,16 +1138,6 @@ impl MasternodeTestContext {
     }
 }
 
-impl Drop for MasternodeTestContext {
-    fn drop(&mut self) {
-        retain_test_dir(self.controller.datadir(), "controller");
-        for (idx, masternode) in self.masternodes.iter().enumerate() {
-            let label = format!("masternode-{}-{}", idx, masternode.rpc_port());
-            retain_test_dir(masternode.datadir(), &label);
-        }
-    }
-}
-
 /// Connect each masternode to the controller only. Intra-quorum (MN↔MN)
 /// connections are established by dashd's own `EnsureQuorumConnections` logic
 /// after quorum formation, matching Dash Core's functional test framework
@@ -1149,28 +1157,49 @@ async fn connect_all_nodes(controller: &DashCoreNode, masternodes: &[DashCoreNod
         mn.try_rpc_call("addnode", &[controller_p2p.clone(), "add".into()]);
     }
 
-    let expected_peers = masternodes.len();
-    for _ in 0..15 {
-        time::sleep(Duration::from_secs(2)).await;
-        let count = controller
-            .try_rpc_call("getpeerinfo", &[])
-            .and_then(|v| v.as_array().map(|a| a.len()))
-            .unwrap_or(0);
-        if count >= expected_peers {
-            info!("Controller has {} peers connected", count);
+    // A socket can appear before verack. Advancing mocktime then expires the handshake.
+    wait_for_peers(controller, masternodes.len(), |peer| {
+        peer["bytesrecv_per_msg"]["pong"].as_u64().is_some_and(|bytes| bytes > 0)
+    })
+    .await;
+}
+
+fn set_mn_thread_active(node: &DashCoreNode, active: bool) {
+    let client = node.rpc_client_for_wallet("");
+    let actual: bool = client.call("setmnthreadactive", &[active.into()]).unwrap_or_else(|e| {
+        panic!("setmnthreadactive failed on {}: {e}", node.datadir().display())
+    });
+    assert_eq!(
+        actual,
+        active,
+        "setmnthreadactive returned the wrong state on {}",
+        node.datadir().display()
+    );
+}
+
+async fn wait_for_peers(node: &DashCoreNode, expected: usize, ready: impl Fn(&Value) -> bool) {
+    let client = node.rpc_client_for_wallet("");
+    let start = Instant::now();
+    loop {
+        let peers: Vec<Value> = client
+            .call("getpeerinfo", &[])
+            .unwrap_or_else(|e| panic!("getpeerinfo failed on {}: {e}", node.datadir().display()));
+        let count = peers.iter().filter(|peer| ready(peer)).count();
+        if count >= expected {
             return;
         }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "{} has {count} ready peers, expected {expected}",
+            node.datadir().display()
+        );
+        time::sleep(Duration::from_millis(100)).await;
     }
-    let count = controller
-        .try_rpc_call("getpeerinfo", &[])
-        .and_then(|v| v.as_array().map(|a| a.len()))
-        .unwrap_or(0);
-    panic!(
-        "connect_all_nodes: controller has {} peer(s) after waiting, expected {}. \
-         Tests downstream assume the controller is connected to every masternode \
-         and would silently flake if we proceeded with a partial mesh.",
-        count, expected_peers
-    );
+}
+
+fn setup_transaction_time() -> u64 {
+    let now = UNIX_EPOCH.elapsed().unwrap_or_default().as_secs();
+    now.saturating_sub(WAIT_FOR_ISLOCK_SECONDS + 1)
 }
 
 /// Update each masternode's registered service address to match its actual P2P port.
@@ -1185,6 +1214,9 @@ fn update_mn_service_addresses(
 ) {
     // Wallet-aware client needed because protx update_service sends a transaction
     let client = controller.rpc_client_for_wallet(&metadata.controller.wallet);
+
+    // Backdate the updates so they can be mined at wall time.
+    controller.set_mocktime(setup_transaction_time());
 
     let mut failures = Vec::new();
     for (mn, mn_info) in masternodes.iter().zip(metadata.masternodes.iter()) {
@@ -1211,7 +1243,7 @@ fn update_mn_service_addresses(
         failures
     );
 
-    // Mine a block to confirm the update transactions
+    controller.set_mocktime(0);
     let addr = controller.get_new_address();
     controller.generate_blocks(1, &addr);
     info!("Service addresses updated and confirmed");

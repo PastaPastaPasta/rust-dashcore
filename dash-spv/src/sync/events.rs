@@ -89,28 +89,23 @@ pub enum SyncEvent {
     /// Emitted by: `FiltersManager`
     /// Consumed by: `BlocksManager`
     BlocksNeeded {
-        /// The scan the blocks are for. A scan that starts over has a higher number.
-        scan: u64,
         /// Blocks to download (height-ordered by `FilterMatchKey`), each
         /// associated with the wallet ids that need it.
         blocks: BTreeMap<FilterMatchKey, BTreeSet<WalletId>>,
     },
 
     /// Block downloaded and processed through wallet. Also emitted for each
-    /// re-application of a stored block, with the one wallet it was re-applied for.
+    /// re-application of a stored block, with empty `wallets`.
     ///
     /// Emitted by: `BlocksManager`
     /// Consumed by: `FiltersManager` (for gap limit rescanning),
     ///              `MempoolManager` (to remove confirmed txs)
     BlockProcessed {
-        /// The newest scan that had asked for the block when it was applied. `None` if none had, and
-        /// for a pass a wallet asked for.
-        scan: Option<u64>,
         /// Hash of the processed block
         block_hash: BlockHash,
         /// Height of the processed block
         height: u32,
-        /// Wallets the block was actually processed for.
+        /// Wallets a scan had asked to process the block for. Empty for a pass a wallet asked for.
         wallets: BTreeSet<WalletId>,
         /// Cached scriptPubKeys for addresses freshly derived via wallet
         /// gap-limit maintenance, attributed to the wallet that produced them.
@@ -132,7 +127,7 @@ pub enum SyncEvent {
         qr_info_result: Option<QRInfoFeedResult>,
     },
 
-    /// A manager encountered a recoverable error.
+    /// A manager encountered an error. A failed write also stops the client.
     ///
     /// Emitted by: Any manager
     /// Consumed by: Coordinator (for logging/monitoring)
@@ -258,7 +253,6 @@ impl fmt::Display for SyncEvent {
             } => write!(f, "FiltersSyncComplete(tip={})", tip_height),
             SyncEvent::BlocksNeeded {
                 blocks,
-                ..
             } => write!(f, "BlocksNeeded(count={})", blocks.len()),
             SyncEvent::BlockProcessed {
                 height,

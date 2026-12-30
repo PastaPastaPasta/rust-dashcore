@@ -9,6 +9,7 @@ use dashcore::blockdata::transaction::special_transaction::provider_update_revoc
 use dashcore::blockdata::transaction::special_transaction::provider_update_service::ProviderUpdateServicePayload;
 use dashcore::blockdata::transaction::special_transaction::TransactionPayload;
 use dashcore::bls_sig_utils::BLSSignature;
+use dashcore::constants::MAX_MONEY;
 use dashcore::ephemerealdata::instant_lock::InstantLock;
 use dashcore::hash_types::InputsHash;
 use dashcore::{
@@ -32,7 +33,7 @@ use crate::wallet::managed_wallet_info::transaction_building::AccountTypePrefere
 use crate::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
 #[cfg(feature = "serde")]
 use crate::wallet::ManagedWalletInfo;
-use crate::Utxo;
+use crate::{ChildIndex, Utxo};
 
 const DASH: u64 = 100_000_000;
 const COLLATERAL: u64 = 1_000 * DASH;
@@ -120,7 +121,7 @@ fn send(
     let (tx, _fee) = ctx.managed_wallet.build_unsigned_transaction(
         &ctx.wallet,
         &[AccountTypePreference::BIP44],
-        0,
+        ChildIndex::ZERO,
         vec![(elsewhere(), amount)],
         FeeRate::normal(),
         strategy,
@@ -239,6 +240,25 @@ async fn a_registration_in_a_block_locks_a_collateral_the_wallet_holds() {
     assert!(ctx.bip44_account().utxos[&collateral].is_locked);
     assert_eq!(ctx.managed_wallet.balance().locked(), COLLATERAL);
     assert!(is_out_of_coins(send(&mut ctx, DASH, SelectionStrategy::LargestFirst)));
+}
+
+/// A registration paying more than `MAX_MONEY` is invalid, so it locks
+/// nothing, not even a collateral of the wallet's.
+#[tokio::test]
+async fn a_registration_beyond_max_money_locks_nothing() {
+    let mut ctx = TestWalletContext::new_random();
+    let collateral = receive(&mut ctx, COLLATERAL, 0x01, 100).await;
+    let oversized = TxOut {
+        value: MAX_MONEY + 1,
+        script_pubkey: elsewhere().assume_checked().script_pubkey(),
+    };
+
+    let registration = registration(collateral, vec![oversized], 0xEE);
+    let result = ctx.check_transaction(&registration, block(101)).await;
+
+    assert!(result.locked_outpoints.is_empty());
+    assert!(ctx.managed_wallet.locked_outpoints().is_empty());
+    assert!(!ctx.bip44_account().utxos[&collateral].is_locked);
 }
 
 /// The registration of a masternode that is not this wallet's leaves no
@@ -752,7 +772,7 @@ async fn the_asset_lock_builder_skips_the_collateral(drain: bool) {
             script_pubkey: elsewhere().assume_checked().script_pubkey(),
         },
         funding_type: AssetLockFundingType::AssetLockAddressTopUp,
-        identity_index: 0,
+        identity_index: ChildIndex::ZERO,
     };
 
     let built = ctx
@@ -760,7 +780,7 @@ async fn the_asset_lock_builder_skips_the_collateral(drain: bool) {
         .build_asset_lock(
             &ctx.wallet,
             &[AccountTypePreference::BIP44],
-            0,
+            ChildIndex::ZERO,
             vec![credit],
             1000,
             drain,
@@ -780,12 +800,19 @@ async fn the_asset_lock_builder_has_nothing_to_lock_from_the_collateral_alone() 
             script_pubkey: elsewhere().assume_checked().script_pubkey(),
         },
         funding_type: AssetLockFundingType::AssetLockAddressTopUp,
-        identity_index: 0,
+        identity_index: ChildIndex::ZERO,
     };
 
     let built = ctx
         .managed_wallet
-        .build_asset_lock(&ctx.wallet, &[AccountTypePreference::BIP44], 0, vec![credit], 1000, true)
+        .build_asset_lock(
+            &ctx.wallet,
+            &[AccountTypePreference::BIP44],
+            ChildIndex::ZERO,
+            vec![credit],
+            1000,
+            true,
+        )
         .await;
 
     assert!(
@@ -827,8 +854,14 @@ fn stale_copy(ctx: &TestWalletContext, collateral: OutPoint) -> Utxo {
 async fn special_transaction_funding_skips_the_collateral_even_when_seeded() {
     let (mut ctx, collateral, spare) = registered_wallet(Some(SPARE)).await;
     let stale = stale_copy(&ctx, collateral);
-    let account = ctx.wallet.accounts.standard_bip44_accounts.get(&0).expect("BIP44").clone();
-    let funds = ctx.managed_wallet.accounts.standard_bip44_accounts.get_mut(&0).expect("BIP44");
+    let account =
+        ctx.wallet.accounts.standard_bip44_accounts.get(&ChildIndex::ZERO).expect("BIP44").clone();
+    let funds = ctx
+        .managed_wallet
+        .accounts
+        .standard_bip44_accounts
+        .get_mut(&ChildIndex::ZERO)
+        .expect("BIP44");
 
     let (tx, _fee, _reservation) = TransactionBuilder::new()
         .set_current_height(TIP)
@@ -849,8 +882,14 @@ async fn special_transaction_funding_skips_the_collateral_even_when_seeded() {
 async fn funding_drops_a_collateral_seeded_after_it() {
     let (mut ctx, collateral, spare) = registered_wallet(Some(SPARE)).await;
     let stale = stale_copy(&ctx, collateral);
-    let account = ctx.wallet.accounts.standard_bip44_accounts.get(&0).expect("BIP44").clone();
-    let funds = ctx.managed_wallet.accounts.standard_bip44_accounts.get_mut(&0).expect("BIP44");
+    let account =
+        ctx.wallet.accounts.standard_bip44_accounts.get(&ChildIndex::ZERO).expect("BIP44").clone();
+    let funds = ctx
+        .managed_wallet
+        .accounts
+        .standard_bip44_accounts
+        .get_mut(&ChildIndex::ZERO)
+        .expect("BIP44");
 
     let (tx, _fee, _reservation) = TransactionBuilder::new()
         .set_current_height(TIP)
@@ -870,8 +909,14 @@ async fn funding_drops_a_collateral_seeded_after_it() {
 async fn reservation_only_funding_drops_a_collateral_seeded_after_it() {
     let (mut ctx, collateral, _) = registered_wallet(None).await;
     let stale = stale_copy(&ctx, collateral);
-    let account = ctx.wallet.accounts.standard_bip44_accounts.get(&0).expect("BIP44").clone();
-    let funds = ctx.managed_wallet.accounts.standard_bip44_accounts.get_mut(&0).expect("BIP44");
+    let account =
+        ctx.wallet.accounts.standard_bip44_accounts.get(&ChildIndex::ZERO).expect("BIP44").clone();
+    let funds = ctx
+        .managed_wallet
+        .accounts
+        .standard_bip44_accounts
+        .get_mut(&ChildIndex::ZERO)
+        .expect("BIP44");
 
     let result = TransactionBuilder::new()
         .set_current_height(TIP)
@@ -884,6 +929,24 @@ async fn reservation_only_funding_drops_a_collateral_seeded_after_it() {
     assert!(matches!(result, Err(BuilderError::CoinSelection(SelectionError::NoUtxosAvailable))));
 }
 
+/// Naming a coin the account holds locked is an error rather than a silent drop.
+#[tokio::test]
+async fn funding_outpoints_refuses_a_locked_collateral() {
+    let (mut ctx, collateral, _) = registered_wallet(None).await;
+    let account =
+        ctx.wallet.accounts.standard_bip44_accounts.get(&ChildIndex::ZERO).expect("BIP44").clone();
+    let funds = ctx
+        .managed_wallet
+        .accounts
+        .standard_bip44_accounts
+        .get_mut(&ChildIndex::ZERO)
+        .expect("BIP44");
+
+    let result = TransactionBuilder::new().add_funding_outpoints(funds, &account, [collateral]);
+
+    assert!(matches!(result, Err(BuilderError::InvalidData(msg)) if msg.contains("locked")));
+}
+
 /// A build that takes only final coins says when coins awaiting finality
 /// would fund it. A copy of the locked collateral that is not final yet is no
 /// such coin.
@@ -892,8 +955,14 @@ async fn a_locked_coin_is_not_reported_as_awaiting_finality() {
     let (mut ctx, collateral, _) = registered_wallet(None).await;
     let mut stale = stale_copy(&ctx, collateral);
     stale.is_confirmed = false;
-    let account = ctx.wallet.accounts.standard_bip44_accounts.get(&0).expect("BIP44").clone();
-    let funds = ctx.managed_wallet.accounts.standard_bip44_accounts.get_mut(&0).expect("BIP44");
+    let account =
+        ctx.wallet.accounts.standard_bip44_accounts.get(&ChildIndex::ZERO).expect("BIP44").clone();
+    let funds = ctx
+        .managed_wallet
+        .accounts
+        .standard_bip44_accounts
+        .get_mut(&ChildIndex::ZERO)
+        .expect("BIP44");
 
     let result = TransactionBuilder::new()
         .set_current_height(TIP)

@@ -1,5 +1,6 @@
 use super::test_helpers::*;
 use super::*;
+use crate::test_utils::coinjoin_external_addresses;
 use crate::wallet_interface::WalletInterface;
 use dashcore::block::{Block, Header, Version};
 use dashcore::blockdata::script::Builder;
@@ -91,7 +92,7 @@ async fn test_mempool_tx_emits_single_event_with_balance() {
             assert!(matches!(
                 record.account_type,
                 AccountType::Standard {
-                    index: 0,
+                    index: ChildIndex::ZERO,
                     standard_account_type: StandardAccountType::BIP44Account
                 }
             ));
@@ -106,7 +107,7 @@ async fn test_mempool_tx_emits_single_event_with_balance() {
                 account_balances
             );
             let receiving = AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             };
             let acct_balance = account_balances
@@ -164,7 +165,7 @@ async fn test_mempool_tx_with_instant_lock_emits_detected_event_with_locked_bala
             assert_eq!(balance.unconfirmed(), 0);
             assert_eq!(account_balances.len(), 1, "only the receiving account should appear");
             let receiving = AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             };
             let acct_balance = account_balances
@@ -267,7 +268,7 @@ async fn test_instant_send_lock_on_known_mempool_tx_emits_instant_locked_event(w
                 account_balances
             );
             let receiving = AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             };
             let acct_balance = account_balances
@@ -393,7 +394,7 @@ async fn test_block_with_new_tx_emits_inserted_record() {
             assert!(matches!(
                 inserted[0].account_type,
                 AccountType::Standard {
-                    index: 0,
+                    index: ChildIndex::ZERO,
                     standard_account_type: StandardAccountType::BIP44Account
                 }
             ));
@@ -412,7 +413,7 @@ async fn test_block_with_new_tx_emits_inserted_record() {
                 account_balances
             );
             let receiving = AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             };
             let acct_balance = account_balances
@@ -465,7 +466,7 @@ async fn test_block_confirming_known_mempool_tx_emits_updated_record() {
             // The receiving account moved from unconfirmed -> confirmed,
             // so it must appear in the diff.
             let receiving = AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             };
             let acct_balance = account_balances
@@ -497,7 +498,8 @@ async fn setup_known_mempool_spend_only_asset_lock(
 
     let funding_address = {
         let info = manager.get_wallet_info(&wallet_id).expect("wallet info");
-        let account = info.accounts.standard_bip44_accounts.get(&0).expect("BIP44 account 0");
+        let account =
+            info.accounts.standard_bip44_accounts.get(&ChildIndex::ZERO).expect("BIP44 account 0");
         match account.managed_account_type() {
             ManagedAccountType::Standard {
                 external_addresses,
@@ -521,7 +523,7 @@ async fn setup_known_mempool_spend_only_asset_lock(
         .expect("wallet info")
         .accounts
         .standard_bip44_accounts
-        .get(&0)
+        .get(&ChildIndex::ZERO)
         .expect("BIP44 account 0");
     assert!(
         funded_account.utxos.contains_key(&funding_outpoint),
@@ -598,7 +600,7 @@ async fn setup_known_mempool_spend_only_asset_lock(
         .expect("wallet info")
         .accounts
         .standard_bip44_accounts
-        .get(&0)
+        .get(&ChildIndex::ZERO)
         .expect("BIP44 account 0");
     assert_eq!(
         account_after_mempool
@@ -646,7 +648,7 @@ async fn test_block_promotes_known_mempool_asset_lock_spending_wallet_utxo(
         .expect("wallet info")
         .accounts
         .standard_bip44_accounts
-        .get(&0)
+        .get(&ChildIndex::ZERO)
         .expect("BIP44 account 0")
         .transactions()
         .get(&asset_lock_tx.txid())
@@ -668,7 +670,7 @@ async fn test_block_promotes_known_mempool_asset_lock_spending_wallet_utxo(
         .expect("wallet info")
         .accounts
         .standard_bip44_accounts
-        .get(&0)
+        .get(&ChildIndex::ZERO)
         .expect("BIP44 account 0");
     let stored_context = &account_after_block
         .transactions()
@@ -743,7 +745,7 @@ async fn test_chainlocked_block_promotes_known_mempool_spend_only_transaction(
         .expect("wallet info")
         .accounts
         .standard_bip44_accounts
-        .get(&0)
+        .get(&ChildIndex::ZERO)
         .expect("BIP44 account 0");
     assert!(account.transaction_is_finalized(&asset_lock_tx.txid()));
     #[cfg(feature = "keep-finalized-transactions")]
@@ -788,7 +790,7 @@ async fn test_spend_only_promotion_never_demotes_chainlocked_context() {
         .expect("wallet info")
         .accounts
         .standard_bip44_accounts
-        .get(&0)
+        .get(&ChildIndex::ZERO)
         .expect("BIP44 account 0");
     assert!(account.transaction_is_finalized(&asset_lock_tx.txid()));
     #[cfg(feature = "keep-finalized-transactions")]
@@ -1397,6 +1399,69 @@ async fn test_an_abandon_is_sent_at_once_and_forgotten_once_mined() {
     assert!(at + 1 < events.len(), "sent alone at the end: {:?}", events);
 }
 
+/// A mirror that applies `account_balances` of each event in order holds the wallet's balances,
+/// also for an account that only the sweep changed.
+#[test_case(true, true; "mined winner that pays us")]
+#[test_case(true, false; "mined winner that pays others")]
+#[test_case(false, true; "locked winner that pays us")]
+#[test_case(false, false; "locked winner that pays others")]
+#[tokio::test]
+async fn events_report_every_account_a_sweep_changed(mined: bool, pays_us: bool) {
+    let (mut manager, wallet_id, addr) = setup_manager_with_wallet();
+    let coinjoin_addr = coinjoin_external_addresses(&manager, &wallet_id, 1).remove(0);
+    let wallets = BTreeSet::from([wallet_id]);
+    let funding = create_tx_paying_to(&addr, 0x6a);
+    let block = make_block(vec![funding.clone()], 0x6a, 2000);
+    manager.process_block_for_wallets(&block, block.block_hash(), 100, &wallets).await;
+
+    let mut loser = create_tx_paying(&[addr.clone(), coinjoin_addr], 0);
+    loser.input[0].previous_output = OutPoint::new(funding.txid(), 0);
+    manager.process_mempool_transaction(&loser, None).await;
+    let account_balances = |manager: &WalletManager<ManagedWalletInfo>| {
+        manager.get_wallet_info(&wallet_id).unwrap().account_balances()
+    };
+    let mut mirror = account_balances(&manager);
+    let mut rx = manager.subscribe_events();
+
+    let payee = if pays_us {
+        addr
+    } else {
+        Address::dummy(Network::Testnet, 1)
+    };
+    let mut winner = create_tx_paying_to(&payee, 0);
+    winner.input = loser.input.clone();
+    if mined {
+        let block = make_block(vec![winner], 0x6b, 2100);
+        manager.process_block_for_wallets(&block, block.block_hash(), 101, &wallets).await;
+    } else {
+        let lock = dummy_instant_lock(winner.txid());
+        manager.process_mempool_transaction(&winner, Some(lock)).await;
+    }
+
+    for event in drain_events(&mut rx) {
+        match event {
+            WalletEvent::TransactionsSwept {
+                account_balances,
+                ..
+            }
+            | WalletEvent::TransactionDetected {
+                account_balances,
+                ..
+            }
+            | WalletEvent::TransactionInstantLocked {
+                account_balances,
+                ..
+            }
+            | WalletEvent::BlockProcessed {
+                account_balances,
+                ..
+            } => mirror.extend(account_balances),
+            _ => {}
+        }
+    }
+    assert_eq!(mirror, account_balances(&manager));
+}
+
 #[tokio::test]
 async fn test_empty_block_for_idle_wallet_emits_nothing() {
     let (mut manager, wallet_id, _addr) = setup_manager_with_wallet();
@@ -1707,7 +1772,7 @@ fn masternode_registration(collateral: OutPoint, outputs: Vec<TxOut>, seed: u8) 
 
 fn bip44_account_0() -> AccountType {
     AccountType::Standard {
-        index: 0,
+        index: ChildIndex::ZERO,
         standard_account_type: StandardAccountType::BIP44Account,
     }
 }
@@ -1947,7 +2012,7 @@ fn pool_state(
     let acct = info
         .accounts
         .standard_bip44_accounts
-        .get(&0)
+        .get(&ChildIndex::ZERO)
         .expect("BIP44 account 0 should exist on the default test wallet");
     let pool = match (acct.managed_account_type(), pool_type) {
         (
@@ -2031,7 +2096,7 @@ async fn test_mempool_tx_to_highest_external_carries_addresses_derived() {
         addresses_derived.len()
     );
     let expected_account = AccountType::Standard {
-        index: 0,
+        index: ChildIndex::ZERO,
         standard_account_type: StandardAccountType::BIP44Account,
     };
 
@@ -2042,7 +2107,8 @@ async fn test_mempool_tx_to_highest_external_carries_addresses_derived() {
     // `AddressInfo` for the same `(account, pool, index)` — drift
     // here would silently corrupt downstream `CoreAddress` rows.
     let info_after = manager.get_wallet_info(&wallet_id).expect("wallet info");
-    let acct_after = info_after.accounts.standard_bip44_accounts.get(&0).expect("BIP44 0");
+    let acct_after =
+        info_after.accounts.standard_bip44_accounts.get(&ChildIndex::ZERO).expect("BIP44 0");
     let external_pool_after = match acct_after.managed_account_type() {
         ManagedAccountType::Standard {
             external_addresses,
@@ -2103,7 +2169,7 @@ async fn test_mempool_tx_to_already_buffered_external_carries_no_addresses_deriv
     // buffer (e.g. index 0). The pool is already at highest_before +
     // gap_limit; using a lower index does not push it further.
     let info = manager.get_wallet_info(&wallet_id).expect("wallet info");
-    let acct = info.accounts.standard_bip44_accounts.get(&0).expect("BIP44 0");
+    let acct = info.accounts.standard_bip44_accounts.get(&ChildIndex::ZERO).expect("BIP44 0");
     let buffered_addr = match acct.managed_account_type() {
         ManagedAccountType::Standard {
             external_addresses,
@@ -2324,7 +2390,7 @@ async fn test_apply_chain_lock_promotes_in_block_record_and_emits_event() {
             assert_eq!(*wid, wallet_id);
             assert_eq!(chain_lock.block_height, 100);
             let receiving = AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             };
             let txids = locked_transactions
@@ -2371,7 +2437,7 @@ async fn test_apply_chain_lock_with_no_records_emits_chain_lock_processed_and_ad
 
     // Subsequent block below the new finality boundary must be born chainlocked.
     let addr = manager
-        .next_receive_address(&wallet_id, 0, AccountTypePreference::BIP44, true)
+        .next_receive_address(&wallet_id, ChildIndex::ZERO, AccountTypePreference::BIP44, true)
         .expect("address generation");
     let tx = create_tx_paying_to(&addr, 0xa2);
     let block = make_block(vec![tx.clone()], 0xa2, 1100);
@@ -2499,7 +2565,7 @@ async fn test_block_processed_chainlocked_flag_matches_record_context() {
 
     // Above the finality boundary: chain_lock=None, records InBlock.
     let addr2 = manager
-        .next_receive_address(&wallet_id, 0, AccountTypePreference::BIP44, true)
+        .next_receive_address(&wallet_id, ChildIndex::ZERO, AccountTypePreference::BIP44, true)
         .expect("address generation");
     let tx_above = create_tx_paying_to(&addr2, 0xa5);
     let block_above = make_block(vec![tx_above.clone()], 0xa5, 1400);

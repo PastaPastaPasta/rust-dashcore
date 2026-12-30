@@ -1329,7 +1329,12 @@ impl ManagedCoreFundsAccount {
         promoted
     }
 
-    /// Update the account balance.
+    /// Recomputes `balance` with [`Self::computed_balance`].
+    pub fn update_balance(&mut self, last_processed_height: u32) {
+        self.balance = self.computed_balance(last_processed_height);
+    }
+
+    /// Returns the account balance at `last_processed_height` without storing it.
     ///
     /// Mature, non-locked UTXOs land in either the `confirmed` bucket
     /// (in a block, InstantSend-locked, or trusted mempool change) or
@@ -1338,7 +1343,7 @@ impl ManagedCoreFundsAccount {
     /// previously-tracked funds returning, see [`Utxo::is_trusted`].
     /// Both buckets are spendable per [`Utxo::is_spendable`]. The split
     /// is only for display.
-    pub fn update_balance(&mut self, last_processed_height: u32) {
+    pub fn computed_balance(&self, last_processed_height: u32) -> WalletCoreBalance {
         let mut confirmed = 0;
         let mut unconfirmed = 0;
         let mut immature = 0;
@@ -1355,7 +1360,7 @@ impl ManagedCoreFundsAccount {
                 unconfirmed += value;
             }
         }
-        self.balance = WalletCoreBalance::new(confirmed, unconfirmed, immature, locked);
+        WalletCoreBalance::new(confirmed, unconfirmed, immature, locked)
     }
 
     /// Generate the next receive address using the optionally provided extended public key
@@ -1659,6 +1664,7 @@ mod conflict_sweep_walk_tests {
     use crate::account::StandardAccountType;
     use crate::managed_account::transaction_record::TransactionDirection;
     use crate::test_utils::in_block;
+    use crate::ChildIndex;
     use dashcore::ephemerealdata::instant_lock::InstantLock;
     use dashcore::ScriptBuf;
     use dashcore::{TxIn, TxOut, Witness};
@@ -1710,7 +1716,7 @@ mod conflict_sweep_walk_tests {
         let record = TransactionRecord::new(
             tx.clone(),
             AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             },
             context,

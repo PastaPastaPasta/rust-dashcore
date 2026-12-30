@@ -10,6 +10,7 @@ use crate::managed_account::managed_platform_account::ManagedPlatformAccount;
 use crate::managed_account::ManagedCoreKeysAccount;
 use crate::transaction_checking::{verify_input_authorization, TransactionContext};
 use crate::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
+use crate::ChildIndex;
 use crate::Utxo;
 use dashcore::blockdata::constants::MAX_SCRIPT_SIZE;
 use dashcore::blockdata::script::Instruction;
@@ -241,8 +242,8 @@ impl ManagedWalletInfo {
     }
 
     /// Credits again each coin in `taken`, one list per funds account in order, that `released`
-    /// names, while an account still holds the transaction that made it. Its confirmation and
-    /// lock come from that transaction as it is now.
+    /// names, while an account holds its funding as confirmed, InstantSend-locked or finalized.
+    /// Its confirmation and lock come from that funding as it is now.
     fn give_back(&mut self, taken: Vec<Vec<Utxo>>, released: &[OutPoint]) {
         let mut funding: BTreeMap<Txid, Option<(bool, Option<u32>)>> = BTreeMap::new();
         for txid in taken.iter().flatten().map(|utxo| utxo.outpoint.txid) {
@@ -259,7 +260,10 @@ impl ManagedWalletInfo {
             })
             .collect();
         debug_assert_eq!(funds.len(), taken.len());
-        for (funds, taken) in funds.into_iter().zip(taken) {
+        for (funds, mut taken) in funds.into_iter().zip(taken) {
+            // A funding processed again after its coin was taken left a newer copy under one of
+            // the coin's spenders. The highest copy goes in last, so it is the one kept.
+            taken.sort_by_key(|utxo| utxo.height);
             for mut utxo in taken {
                 if released.binary_search(&utxo.outpoint).is_err() {
                     continue;
@@ -286,12 +290,14 @@ impl ManagedWalletInfo {
         }
     }
 
-    /// Returns whether `txid` is confirmed and its height, if an account holds it as a record or
-    /// finalized.
+    /// Returns whether `txid` is confirmed and its height, if an account holds it confirmed,
+    /// InstantSend-locked or finalized. A finalized transaction keeps no height. A coin of an
+    /// unconfirmed, unlocked funding is credited when that funding is mined, if it ever is.
     fn funding_state(&self, txid: &Txid) -> Option<(bool, Option<u32>)> {
         let accounts = self.accounts.all_accounts();
         if let Some(record) = accounts.iter().find_map(|account| account.transactions().get(txid)) {
-            return Some((record.is_confirmed(), record.height()));
+            let settled = record.is_confirmed() || self.instant_send_locks.contains(txid);
+            return settled.then(|| (record.is_confirmed(), Some(record.height().unwrap_or(0))));
         }
         accounts.into_iter().any(|account| account.has_transaction(txid)).then_some((true, None))
     }
@@ -639,23 +645,26 @@ impl ManagedWalletInfo {
 
     /// Get the first BIP44 managed account
     pub fn first_bip44_managed_account(&self) -> Option<&ManagedCoreFundsAccount> {
-        self.bip44_managed_account_at_index(0)
+        self.bip44_managed_account_at_index(ChildIndex::ZERO)
     }
 
     /// Get the first BIP44 managed account (mutable)
     pub fn first_bip44_managed_account_mut(&mut self) -> Option<&mut ManagedCoreFundsAccount> {
-        self.bip44_managed_account_at_index_mut(0)
+        self.bip44_managed_account_at_index_mut(ChildIndex::ZERO)
     }
 
     /// Get a BIP44 managed account at a specific index
-    pub fn bip44_managed_account_at_index(&self, index: u32) -> Option<&ManagedCoreFundsAccount> {
+    pub fn bip44_managed_account_at_index(
+        &self,
+        index: ChildIndex,
+    ) -> Option<&ManagedCoreFundsAccount> {
         self.accounts.standard_bip44_accounts.get(&index)
     }
 
     /// Get a BIP44 managed account at a specific index (mutable)
     pub fn bip44_managed_account_at_index_mut(
         &mut self,
-        index: u32,
+        index: ChildIndex,
     ) -> Option<&mut ManagedCoreFundsAccount> {
         self.accounts.standard_bip44_accounts.get_mut(&index)
     }
@@ -664,23 +673,26 @@ impl ManagedWalletInfo {
 
     /// Get the first BIP32 managed account
     pub fn first_bip32_managed_account(&self) -> Option<&ManagedCoreFundsAccount> {
-        self.bip32_managed_account_at_index(0)
+        self.bip32_managed_account_at_index(ChildIndex::ZERO)
     }
 
     /// Get the first BIP32 managed account (mutable)
     pub fn first_bip32_managed_account_mut(&mut self) -> Option<&mut ManagedCoreFundsAccount> {
-        self.bip32_managed_account_at_index_mut(0)
+        self.bip32_managed_account_at_index_mut(ChildIndex::ZERO)
     }
 
     /// Get a BIP32 managed account at a specific index
-    pub fn bip32_managed_account_at_index(&self, index: u32) -> Option<&ManagedCoreFundsAccount> {
+    pub fn bip32_managed_account_at_index(
+        &self,
+        index: ChildIndex,
+    ) -> Option<&ManagedCoreFundsAccount> {
         self.accounts.standard_bip32_accounts.get(&index)
     }
 
     /// Get a BIP32 managed account at a specific index (mutable)
     pub fn bip32_managed_account_at_index_mut(
         &mut self,
-        index: u32,
+        index: ChildIndex,
     ) -> Option<&mut ManagedCoreFundsAccount> {
         self.accounts.standard_bip32_accounts.get_mut(&index)
     }
@@ -689,18 +701,18 @@ impl ManagedWalletInfo {
 
     /// Get the first CoinJoin managed account
     pub fn first_coinjoin_managed_account(&self) -> Option<&ManagedCoreFundsAccount> {
-        self.coinjoin_managed_account_at_index(0)
+        self.coinjoin_managed_account_at_index(ChildIndex::ZERO)
     }
 
     /// Get the first CoinJoin managed account (mutable)
     pub fn first_coinjoin_managed_account_mut(&mut self) -> Option<&mut ManagedCoreFundsAccount> {
-        self.coinjoin_managed_account_at_index_mut(0)
+        self.coinjoin_managed_account_at_index_mut(ChildIndex::ZERO)
     }
 
     /// Get a CoinJoin managed account at a specific index
     pub fn coinjoin_managed_account_at_index(
         &self,
-        index: u32,
+        index: ChildIndex,
     ) -> Option<&ManagedCoreFundsAccount> {
         self.accounts.coinjoin_accounts.get(&index)
     }
@@ -708,7 +720,7 @@ impl ManagedWalletInfo {
     /// Get a CoinJoin managed account at a specific index (mutable)
     pub fn coinjoin_managed_account_at_index_mut(
         &mut self,
-        index: u32,
+        index: ChildIndex,
     ) -> Option<&mut ManagedCoreFundsAccount> {
         self.accounts.coinjoin_accounts.get_mut(&index)
     }
@@ -728,7 +740,7 @@ impl ManagedWalletInfo {
     /// Get a TopUp managed account at a specific registration index
     pub fn topup_managed_account_at_registration_index(
         &self,
-        registration_index: u32,
+        registration_index: ChildIndex,
     ) -> Option<&ManagedCoreKeysAccount> {
         self.accounts.identity_topup.get(&registration_index)
     }
@@ -736,7 +748,7 @@ impl ManagedWalletInfo {
     /// Get a TopUp managed account at a specific registration index (mutable)
     pub fn topup_managed_account_at_registration_index_mut(
         &mut self,
-        registration_index: u32,
+        registration_index: ChildIndex,
     ) -> Option<&mut ManagedCoreKeysAccount> {
         self.accounts.identity_topup.get_mut(&registration_index)
     }
@@ -845,7 +857,7 @@ impl ManagedWalletInfo {
     ///
     /// Returns the platform payment account with the lowest account index and key_class 0.
     pub fn first_platform_payment_managed_account(&self) -> Option<&ManagedPlatformAccount> {
-        self.platform_payment_managed_account(0, 0)
+        self.platform_payment_managed_account(ChildIndex::ZERO, ChildIndex::ZERO)
     }
 
     /// Get the first platform payment managed account (mutable)
@@ -854,30 +866,30 @@ impl ManagedWalletInfo {
     pub fn first_platform_payment_managed_account_mut(
         &mut self,
     ) -> Option<&mut ManagedPlatformAccount> {
-        self.platform_payment_managed_account_mut(0, 0)
+        self.platform_payment_managed_account_mut(ChildIndex::ZERO, ChildIndex::ZERO)
     }
 
     /// Get a platform payment managed account by account index (with default key_class 0)
     pub fn platform_payment_managed_account_at_index(
         &self,
-        account_index: u32,
+        account_index: ChildIndex,
     ) -> Option<&ManagedPlatformAccount> {
-        self.platform_payment_managed_account(account_index, 0)
+        self.platform_payment_managed_account(account_index, ChildIndex::ZERO)
     }
 
     /// Get a platform payment managed account by account index (mutable, with default key_class 0)
     pub fn platform_payment_managed_account_at_index_mut(
         &mut self,
-        account_index: u32,
+        account_index: ChildIndex,
     ) -> Option<&mut ManagedPlatformAccount> {
-        self.platform_payment_managed_account_mut(account_index, 0)
+        self.platform_payment_managed_account_mut(account_index, ChildIndex::ZERO)
     }
 
     /// Get a platform payment managed account by account index and key class
     pub fn platform_payment_managed_account(
         &self,
-        account_index: u32,
-        key_class: u32,
+        account_index: ChildIndex,
+        key_class: ChildIndex,
     ) -> Option<&ManagedPlatformAccount> {
         let key = PlatformPaymentAccountKey {
             account: account_index,
@@ -889,8 +901,8 @@ impl ManagedWalletInfo {
     /// Get a platform payment managed account by account index and key class (mutable)
     pub fn platform_payment_managed_account_mut(
         &mut self,
-        account_index: u32,
-        key_class: u32,
+        account_index: ChildIndex,
+        key_class: ChildIndex,
     ) -> Option<&mut ManagedPlatformAccount> {
         let key = PlatformPaymentAccountKey {
             account: account_index,
@@ -917,7 +929,11 @@ impl ManagedWalletInfo {
     }
 
     /// Check if a platform payment account exists
-    pub fn has_platform_payment_account(&self, account_index: u32, key_class: u32) -> bool {
+    pub fn has_platform_payment_account(
+        &self,
+        account_index: ChildIndex,
+        key_class: ChildIndex,
+    ) -> bool {
         let key = PlatformPaymentAccountKey {
             account: account_index,
             key_class,
@@ -998,7 +1014,7 @@ mod retain_unclaimed_tests {
         let mut record = TransactionRecord::new(
             tx,
             AccountType::Standard {
-                index: 0,
+                index: ChildIndex::ZERO,
                 standard_account_type: StandardAccountType::BIP44Account,
             },
             TransactionContext::Mempool,
@@ -1041,7 +1057,7 @@ mod retain_unclaimed_tests {
         }
         let mut accounts =
             crate::managed_account::managed_account_collection::ManagedAccountCollection::new();
-        accounts.standard_bip44_accounts.insert(0, account);
+        accounts.standard_bip44_accounts.insert(ChildIndex::ZERO, account);
 
         // Candidates: the claimed half, plus an equal number nothing spends.
         let mut sweep = WalletConflictSweep {

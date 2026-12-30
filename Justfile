@@ -8,6 +8,12 @@ mod dash-spv
 mod dash-spv-bench
 mod masternode-seeds-fetcher
 
+setup_dashd := quote(root / "contrib" / "setup-dashd.py")
+
+export DASHD_TEST_RETAIN_DIR := env("DASHD_TEST_RETAIN_DIR", root / "target" / "dashd-test-logs")
+
+all_packages := "--workspace " + prepend("--exclude ", untested_crates)
+
 rust_version := replace_regex(read(root / "Cargo.toml"), '(?s).*\nrust-version = "(\d+\.\d+)[^"]*".*', '$1')
 
 # List every recipe
@@ -46,18 +52,23 @@ msrv: msrv-toolchain
 
 # Audit dependencies with cargo-deny
 deny:
-    cargo deny check
+    cargo deny --all-features check
 
-# Run test groups from `.github/ci-groups.yml`, or all when none are given
-test *groups:
-    {{ python }} .github/scripts/ci_config.py run-group {{ groups }}
+# Run the tests of the given crates, or of every tested crate
+test *crates: (_cargo "test" crates)
 
 # CI skips the summary, as its next step writes the lcov report
-# Run test groups under cargo-llvm-cov and print a coverage summary
-coverage *groups:
-    cargo llvm-cov clean --workspace
-    {{ python }} .github/scripts/ci_config.py run-group --coverage {{ groups }}
+# Run the tests of the given crates, or of every tested crate, under cargo-llvm-cov and print a coverage summary
+coverage *crates: _coverage-clean (_cargo "llvm-cov --no-report" crates)
     {{ if env("GITHUB_ACTIONS", "") == "true" { "" } else { "cargo llvm-cov report --summary-only" } }}
+
+_coverage-clean:
+    cargo llvm-cov clean --workspace
+
+# `--all-features` turns on `keep-finalized-transactions`, so key-wallet-manager also runs with its defaults
+_cargo command crates:
+    {{ python }} {{ setup_dashd }} -- cargo {{ command }} {{ if crates == "" { all_packages } else { prepend("-p ", crates) } }} --all-features --no-fail-fast
+    {{ if crates =~ '^$|(^| )key-wallet-manager( |$)' { "cargo " + command + " -p key-wallet-manager --no-fail-fast" } else { "" } }}
 
 # Defaults to the core crypto crates for their unsafe code
 # Run crates' tests under AddressSanitizer on nightly

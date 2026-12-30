@@ -3,8 +3,10 @@
 use crate::{
     current_timestamp, WalletCoreBalance, WalletError, WalletEvent, WalletId, WalletManager,
 };
+use key_wallet::account::AccountType;
 use key_wallet::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
 use key_wallet::wallet::managed_wallet_info::TransactionRecord;
+use key_wallet::ChildIndex;
 use key_wallet::{Account, Address, Network, Utxo, Wallet};
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::sync::{broadcast, mpsc};
@@ -111,7 +113,7 @@ impl<T: WalletInfoInterface + Send + Sync + 'static> WalletManager<T> {
     pub fn get_account(
         &self,
         wallet_id: &WalletId,
-        index: u32,
+        index: ChildIndex,
     ) -> Result<Option<&Account>, WalletError> {
         let wallet = self.wallets.get(wallet_id).ok_or(WalletError::WalletNotFound(*wallet_id))?;
         Ok(wallet.get_bip44_account(index))
@@ -247,6 +249,13 @@ impl<T: WalletInfoInterface + Send + Sync + 'static> WalletManager<T> {
     /// Snapshot the current balance of every managed wallet.
     pub(crate) fn snapshot_balances(&self) -> BTreeMap<WalletId, WalletCoreBalance> {
         self.wallet_infos.iter().map(|(id, info)| (*id, info.balance())).collect()
+    }
+
+    /// Snapshot the current balance of every account of every managed wallet.
+    pub(crate) fn snapshot_account_balances(
+        &self,
+    ) -> BTreeMap<WalletId, BTreeMap<AccountType, WalletCoreBalance>> {
+        self.wallet_infos.iter().map(|(id, info)| (*id, info.account_balances())).collect()
     }
 
     /// Get all outpoints from wallet UTXOs across all managed wallets.

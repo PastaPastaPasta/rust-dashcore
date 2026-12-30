@@ -65,6 +65,21 @@ fn test_spv_error_from_sync_error() {
 }
 
 #[test]
+fn test_spv_error_from_masternode_list_error() {
+    fn propagate(result: MasternodeListResult<()>) -> Result<()> {
+        result?;
+        Ok(())
+    }
+
+    let error = propagate(Err(MasternodeListNotCurrentError::NotRunning)).unwrap_err();
+    assert!(matches!(
+        error,
+        SpvError::MasternodeListNotCurrent(MasternodeListNotCurrentError::NotRunning)
+    ));
+    assert_eq!(error.to_string(), "Masternode list not current: The client is not running");
+}
+
+#[test]
 fn test_network_error_variants() {
     let errors = vec![
         (
@@ -112,29 +127,6 @@ fn test_storage_error_variants() {
 }
 
 #[test]
-fn test_validation_error_variants() {
-    let errors = vec![
-        (ValidationError::InvalidProofOfWork, "Invalid proof of work"),
-        (
-            ValidationError::InvalidHeaderChain("Height 5000: timestamp regression".to_string()),
-            "Invalid header chain: Height 5000: timestamp regression",
-        ),
-        (
-            ValidationError::InvalidInstantLock("Quorum not found".to_string()),
-            "Invalid InstantLock: Quorum not found",
-        ),
-        (
-            ValidationError::InvalidFilterHeaderChain("Hash mismatch at height 3000".to_string()),
-            "Invalid filter header chain: Hash mismatch at height 3000",
-        ),
-    ];
-
-    for (error, expected_msg) in errors {
-        assert_eq!(error.to_string(), expected_msg);
-    }
-}
-
-#[test]
 fn test_sync_error_variants_and_categories() {
     let test_cases = vec![
         (SyncError::SyncInProgress(ManagerIdentifier::BlockHeader), "BlockHeader already started"),
@@ -147,10 +139,6 @@ fn test_sync_error_variants_and_categories() {
             "Missing dependency: Previous block not found",
         ),
         (SyncError::Network("Connection lost".to_string()), "Network error: Connection lost"),
-        (
-            SyncError::Validation("Invalid block header".to_string()),
-            "Validation error: Invalid block header",
-        ),
     ];
 
     for (error, expected_msg) in test_cases {
@@ -169,17 +157,12 @@ fn test_result_type_aliases() {
         Err(StorageError::ReadFailed("test".to_string()))
     }
 
-    fn validation_operation() -> ValidationResult<bool> {
-        Err(ValidationError::InvalidProofOfWork)
-    }
-
     fn sync_operation() -> SyncResult<()> {
         Err(SyncError::SyncInProgress(ManagerIdentifier::BlockHeader))
     }
 
     assert!(network_operation().is_err());
     assert!(storage_operation().is_err());
-    assert!(validation_operation().is_err());
     assert!(sync_operation().is_err());
 }
 
@@ -193,10 +176,6 @@ fn test_error_display_formatting() {
         )),
         Box::new(StorageError::WriteFailed(
             "Cannot write to /var/lib/dash-spv/headers.dat: No space left on device (28)"
-                .to_string(),
-        )),
-        Box::new(ValidationError::InvalidHeaderChain(
-            "Block 523412: Previous block hash mismatch. Expected: 0x1234..., Got: 0x5678..."
                 .to_string(),
         )),
     ];

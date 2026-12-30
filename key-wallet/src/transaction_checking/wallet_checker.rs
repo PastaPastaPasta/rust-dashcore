@@ -17,6 +17,7 @@ use crate::wallet::managed_wallet_info::ManagedWalletInfo;
 use crate::{KeySource, Wallet};
 use async_trait::async_trait;
 use dashcore::blockdata::transaction::Transaction;
+use dashcore::constants::MAX_MONEY;
 use dashcore::{Address, Amount, OutPoint, SignedAmount, Txid};
 use std::collections::HashMap;
 
@@ -107,6 +108,10 @@ impl ManagedWalletInfo {
                     let Some(record) = funds.transactions_mut().get_mut(&spender_txid) else {
                         continue;
                     };
+                    let spent = record.input_details.iter().map(|d| d.value);
+                    if !within_money_range(spender_txid, spent.chain([output.value])) {
+                        continue;
+                    }
                     record.input_details.push(InputDetail {
                         index,
                         value: output.value,
@@ -347,7 +352,8 @@ impl WalletTransactionChecker for ManagedWalletInfo {
         if !update_state {
             return self
                 .check_core_transaction_inner(tx, context, wallet, update_state, update_balance)
-                .await;
+                .await
+                .unwrap_or_default();
         }
 
         // A transaction dropped as dead (a swept loser, an abandoned one), or a
@@ -366,9 +372,12 @@ impl WalletTransactionChecker for ManagedWalletInfo {
         let held_before = collateral.is_some_and(|collateral| self.holds_coin(&collateral));
         let confirmed = context.confirmed();
 
-        let mut result = self
+        let Some(mut result) = self
             .check_core_transaction_inner(tx, context, wallet, update_state, update_balance)
-            .await;
+            .await
+        else {
+            return TransactionCheckResult::default();
+        };
 
         // After the accounts recorded `tx`: whether its collateral is this
         // wallet's depends on what the check found.
@@ -402,7 +411,8 @@ impl WalletTransactionChecker for ManagedWalletInfo {
 impl ManagedWalletInfo {
     /// Everything [`WalletTransactionChecker::check_core_transaction`] does
     /// except keeping coin locks: the caller locks a ProRegTx's collateral and
-    /// refreshes the lock flags around it.
+    /// refreshes the lock flags around it. Returns `None` for a transaction whose
+    /// outputs, or whose coins spent from one account, add up past `MAX_MONEY`.
     async fn check_core_transaction_inner(
         &mut self,
         tx: &Transaction,
@@ -410,7 +420,12 @@ impl ManagedWalletInfo {
         wallet: &mut Wallet,
         update_state: bool,
         update_balance: bool,
-    ) -> TransactionCheckResult {
+    ) -> Option<TransactionCheckResult> {
+        let txid = tx.txid();
+        if !within_money_range(txid, tx.output.iter().map(|output| output.value)) {
+            return None;
+        }
+
         // Classify the transaction
         let tx_type = TransactionRouter::classify_transaction(tx);
 
@@ -419,6 +434,9 @@ impl ManagedWalletInfo {
 
         // Check only relevant account types
         let mut result = self.accounts.check_transaction(tx, &relevant_types);
+        if !result.affected_accounts.iter().all(|m| within_money_range(txid, [m.sent])) {
+            return None;
+        }
 
         // #649: remember every spend seen in a block, independent of the
         // spending tx's classification or whether the wallet can attribute it.
@@ -450,7 +468,7 @@ impl ManagedWalletInfo {
         }
 
         if !update_state {
-            return result;
+            return Some(result);
         }
         if !result.is_relevant {
             if context.confirmed() {
@@ -461,7 +479,7 @@ impl ManagedWalletInfo {
                     &mut result,
                 );
             }
-            return result;
+            return Some(result);
         }
 
         let txid = tx.txid();
@@ -470,20 +488,21 @@ impl ManagedWalletInfo {
 
         // A pending spend carries only a peer's word until it's locked or mined, so one that
         // provably lacks the owner's signature for a coin this wallet holds is not taken.
-        if is_new
+        if cfg!(feature = "signed-pending-spends")
+            && is_new
             && !context.confirmed()
             && !context.is_instant_send()
             && !self.instant_send_locks.contains(&txid)
         {
             if let Some(outpoint) = self.unauthorized_spend_of_held_coin(tx) {
                 tracing::info!(%txid, %outpoint, "Ignored a pending spend its coin's owner did not sign");
-                return TransactionCheckResult::default();
+                return Some(TransactionCheckResult::default());
             }
         }
 
         // The outputs of a new transaction were unknown until now, so a spend of them
         // already recorded was taken at a peer's word.
-        if is_new {
+        if cfg!(feature = "signed-pending-spends") && is_new {
             let dropped = self.drop_unauthorized_spends_of(tx);
             if !dropped.is_empty() {
                 result.swept_transactions.extend(dropped.txids);
@@ -508,7 +527,7 @@ impl ManagedWalletInfo {
             // IS lock on a transaction that is already confirmed is stale — ignore
             if context.is_instant_send() {
                 if self.instant_send_locks.contains(&txid) {
-                    return result;
+                    return Some(result);
                 }
                 // Only accept IS transitions for unconfirmed transactions.
                 // A chainlocked tx may have had its full record dropped
@@ -521,7 +540,7 @@ impl ManagedWalletInfo {
                         || account.transactions().get(&txid).is_some_and(|r| r.is_confirmed())
                 });
                 if already_confirmed {
-                    return result;
+                    return Some(result);
                 }
                 // A stale full delivery must leave the lock-only UTXO notification available.
                 self.instant_send_locks.insert(txid);
@@ -565,11 +584,11 @@ impl ManagedWalletInfo {
                 if update_balance {
                     self.update_balance();
                 }
-                return result;
+                return Some(result);
             }
             // Only proceed if the new context is a block confirmation
             if !context.confirmed() {
-                return result;
+                return Some(result);
             }
         }
 
@@ -642,8 +661,20 @@ impl ManagedWalletInfo {
             self.update_balance();
         }
 
-        result
+        Some(result)
     }
+}
+
+/// Whether `amounts` add up to at most `MAX_MONEY`, warning for `txid` when not.
+/// Core's `CheckTransaction` and `CheckTxInputs` apply the same bound, so the
+/// amounts of a valid transaction fit an `i64`.
+fn within_money_range(txid: Txid, amounts: impl IntoIterator<Item = u64>) -> bool {
+    let sum = amounts.into_iter().try_fold(0, u64::checked_add);
+    let within = sum.is_some_and(|sum| sum <= MAX_MONEY);
+    if !within {
+        tracing::warn!(%txid, "Ignoring transaction amounts beyond MAX_MONEY");
+    }
+    within
 }
 
 #[cfg(test)]
@@ -665,8 +696,10 @@ mod tests {
     use crate::transaction_checking::TransactionType;
     use crate::utxo::Utxo;
     use crate::wallet::initialization::WalletAccountCreationOptions;
+    use crate::wallet::managed_wallet_info::managed_account_operations::ManagedAccountOperations;
     use crate::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
     use crate::wallet::{ManagedWalletInfo, Wallet};
+    use crate::ChildIndex;
     use crate::{AccountType, Network};
     use dashcore::blockdata::script::ScriptBuf;
     use dashcore::blockdata::transaction::special_transaction::asset_lock::AssetLockPayload;
@@ -729,7 +762,7 @@ mod tests {
         wallet
             .add_account(
                 AccountType::Standard {
-                    index: 0,
+                    index: ChildIndex::ZERO,
                     standard_account_type: StandardAccountType::BIP32Account,
                 },
                 None,
@@ -740,7 +773,7 @@ mod tests {
         wallet
             .add_account(
                 AccountType::CoinJoin {
-                    index: 0,
+                    index: ChildIndex::ZERO,
                 },
                 None,
             )
@@ -756,7 +789,9 @@ mod tests {
 
         // Get BIP32 account address - scope the immutable borrow
         let (bip32_xpub, bip32_address) = {
-            if let Some(bip32_account) = wallet.accounts.standard_bip32_accounts.get(&0) {
+            if let Some(bip32_account) =
+                wallet.accounts.standard_bip32_accounts.get(&ChildIndex::ZERO)
+            {
                 let xpub = bip32_account.account_xpub;
                 if let Some(managed_account) = managed_wallet.first_bip32_managed_account_mut() {
                     let address = managed_account
@@ -791,7 +826,8 @@ mod tests {
 
         // Get CoinJoin account address - scope the immutable borrow
         let (coinjoin_xpub, coinjoin_address) = {
-            if let Some(coinjoin_account) = wallet.accounts.coinjoin_accounts.get(&0) {
+            if let Some(coinjoin_account) = wallet.accounts.coinjoin_accounts.get(&ChildIndex::ZERO)
+            {
                 let xpub = coinjoin_account.account_xpub;
                 if let Some(managed_account) = managed_wallet.first_coinjoin_managed_account_mut() {
                     let address = managed_account
@@ -975,7 +1011,7 @@ mod tests {
         let account = managed_wallet
             .accounts
             .standard_bip44_accounts
-            .get(&0)
+            .get(&ChildIndex::ZERO)
             .expect("Should have managed BIP44 account");
 
         assert!(account.utxos.is_empty(), "Spent UTXO should be removed");
@@ -1014,7 +1050,7 @@ mod tests {
         wallet
             .add_account(
                 AccountType::Standard {
-                    index: 0,
+                    index: ChildIndex::ZERO,
                     standard_account_type: StandardAccountType::BIP44Account,
                 },
                 None,
@@ -1023,7 +1059,7 @@ mod tests {
         wallet
             .add_account(
                 AccountType::CoinJoin {
-                    index: 0,
+                    index: ChildIndex::ZERO,
                 },
                 None,
             )
@@ -1033,8 +1069,12 @@ mod tests {
             ManagedWalletInfo::from_wallet_with_name(&wallet, "Test".to_string(), 0);
 
         // Derive a CoinJoin external address and a BIP44 change address.
-        let coinjoin_xpub =
-            wallet.accounts.coinjoin_accounts.get(&0).expect("coinjoin account").account_xpub;
+        let coinjoin_xpub = wallet
+            .accounts
+            .coinjoin_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("coinjoin account")
+            .account_xpub;
         let coinjoin_address = {
             let managed_account =
                 managed_wallet.first_coinjoin_managed_account_mut().expect("managed coinjoin");
@@ -1050,8 +1090,12 @@ mod tests {
                 panic!("Expected CoinJoin account type");
             }
         };
-        let bip44_xpub =
-            wallet.accounts.standard_bip44_accounts.get(&0).expect("bip44 account").account_xpub;
+        let bip44_xpub = wallet
+            .accounts
+            .standard_bip44_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("bip44 account")
+            .account_xpub;
         let change_address = managed_wallet
             .first_bip44_managed_account_mut()
             .expect("managed bip44")
@@ -1619,7 +1663,7 @@ mod tests {
         wallet
             .add_account(
                 AccountType::Standard {
-                    index: 1,
+                    index: ChildIndex::new_const(1),
                     standard_account_type: StandardAccountType::BIP44Account,
                 },
                 None,
@@ -1629,17 +1673,25 @@ mod tests {
         let mut managed_wallet =
             ManagedWalletInfo::from_wallet_with_name(&wallet, "Test".to_string(), 0);
 
-        let xpub0 =
-            wallet.accounts.standard_bip44_accounts.get(&0).expect("account 0").account_xpub;
+        let xpub0 = wallet
+            .accounts
+            .standard_bip44_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("account 0")
+            .account_xpub;
         let address0 = managed_wallet
-            .bip44_managed_account_at_index_mut(0)
+            .bip44_managed_account_at_index_mut(ChildIndex::ZERO)
             .expect("managed account 0")
             .next_receive_address(Some(&xpub0))
             .expect("address for account 0");
-        let xpub1 =
-            wallet.accounts.standard_bip44_accounts.get(&1).expect("account 1").account_xpub;
+        let xpub1 = wallet
+            .accounts
+            .standard_bip44_accounts
+            .get(&ChildIndex::new_const(1))
+            .expect("account 1")
+            .account_xpub;
         let address1 = managed_wallet
-            .bip44_managed_account_at_index_mut(1)
+            .bip44_managed_account_at_index_mut(ChildIndex::new_const(1))
             .expect("managed account 1")
             .next_receive_address(Some(&xpub1))
             .expect("address for account 1");
@@ -1683,14 +1735,14 @@ mod tests {
         assert_eq!(first.affected_accounts.len(), 2, "account 0 by input, account 1 by output");
 
         managed_wallet
-            .bip44_managed_account_at_index_mut(1)
+            .bip44_managed_account_at_index_mut(ChildIndex::new_const(1))
             .expect("managed account 1")
             .transactions_mut()
             .remove(&txid);
 
         assert!(
             managed_wallet
-                .bip44_managed_account_at_index(0)
+                .bip44_managed_account_at_index(ChildIndex::ZERO)
                 .expect("managed account 0")
                 .utxos
                 .is_empty(),
@@ -1698,14 +1750,14 @@ mod tests {
         );
         assert!(
             managed_wallet
-                .bip44_managed_account_at_index(0)
+                .bip44_managed_account_at_index(ChildIndex::ZERO)
                 .expect("managed account 0")
                 .has_transaction(&txid),
             "account 0 still holds the record"
         );
         assert!(
             !managed_wallet
-                .bip44_managed_account_at_index(1)
+                .bip44_managed_account_at_index(ChildIndex::new_const(1))
                 .expect("managed account 1")
                 .has_transaction(&txid),
             "account 1 does not"
@@ -1735,7 +1787,7 @@ mod tests {
         wallet
             .add_account(
                 AccountType::Standard {
-                    index: 1,
+                    index: ChildIndex::new_const(1),
                     standard_account_type: StandardAccountType::BIP44Account,
                 },
                 None,
@@ -1748,11 +1800,11 @@ mod tests {
         let xpub0 = wallet
             .accounts
             .standard_bip44_accounts
-            .get(&0)
+            .get(&ChildIndex::ZERO)
             .expect("Should have BIP44 account 0")
             .account_xpub;
         let address0 = managed_wallet
-            .bip44_managed_account_at_index_mut(0)
+            .bip44_managed_account_at_index_mut(ChildIndex::ZERO)
             .expect("Should have managed account 0")
             .next_receive_address(Some(&xpub0))
             .expect("Should generate address for account 0");
@@ -1760,11 +1812,11 @@ mod tests {
         let xpub1 = wallet
             .accounts
             .standard_bip44_accounts
-            .get(&1)
+            .get(&ChildIndex::new_const(1))
             .expect("Should have BIP44 account 1")
             .account_xpub;
         let address1 = managed_wallet
-            .bip44_managed_account_at_index_mut(1)
+            .bip44_managed_account_at_index_mut(ChildIndex::new_const(1))
             .expect("Should have managed account 1")
             .next_receive_address(Some(&xpub1))
             .expect("Should generate address for account 1");
@@ -1790,7 +1842,7 @@ mod tests {
         // there. Account 0 keeps the record so wallet-level `is_new` will be
         // `false` when the IS lock arrives, exercising the backfill branch.
         let account1 = managed_wallet
-            .bip44_managed_account_at_index_mut(1)
+            .bip44_managed_account_at_index_mut(ChildIndex::new_const(1))
             .expect("Should have managed account 1");
         account1.transactions_mut().remove(&txid);
         account1.utxos.clear();
@@ -1819,7 +1871,7 @@ mod tests {
         // Both accounts should now hold the record with IS context and IS-locked UTXOs.
         for account_index in 0..=1 {
             let account = managed_wallet
-                .bip44_managed_account_at_index(account_index)
+                .bip44_managed_account_at_index(ChildIndex::new_const(account_index))
                 .expect("Should have account");
             let record = account
                 .transactions()
@@ -2360,7 +2412,7 @@ mod tests {
         wallet
             .add_account(
                 AccountType::CoinJoin {
-                    index: 0,
+                    index: ChildIndex::ZERO,
                 },
                 None,
             )
@@ -2369,8 +2421,12 @@ mod tests {
         let mut managed_wallet =
             ManagedWalletInfo::from_wallet_with_name(&wallet, "Test".to_string(), 0);
 
-        let xpub =
-            wallet.accounts.coinjoin_accounts.get(&0).expect("coinjoin account").account_xpub;
+        let xpub = wallet
+            .accounts
+            .coinjoin_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("coinjoin account")
+            .account_xpub;
 
         let managed_account =
             managed_wallet.first_coinjoin_managed_account_mut().expect("managed coinjoin");
@@ -2875,7 +2931,7 @@ mod tests {
             .wallet
             .accounts
             .standard_bip32_accounts
-            .get(&0)
+            .get(&ChildIndex::ZERO)
             .expect("BIP32 account")
             .account_xpub;
         let bip32_address = ctx
@@ -3581,7 +3637,7 @@ mod tests {
             .wallet
             .accounts
             .standard_bip32_accounts
-            .get(&0)
+            .get(&ChildIndex::ZERO)
             .expect("default options create BIP32 account 0")
             .account_xpub;
         let bip32_change = ctx
@@ -4080,7 +4136,7 @@ mod tests {
             .wallet
             .accounts
             .standard_bip32_accounts
-            .get(&0)
+            .get(&ChildIndex::ZERO)
             .expect("BIP32 account")
             .account_xpub;
         let bip32_address = ctx
@@ -4267,14 +4323,15 @@ mod tests {
         use crate::wallet::managed_wallet_info::managed_account_operations::ManagedAccountOperations;
         let mut ctx = TestWalletContext::new_random();
         let account_type = AccountType::Standard {
-            index: 1,
+            index: ChildIndex::new_const(1),
             standard_account_type: StandardAccountType::BIP44Account,
         };
         ctx.wallet.add_account(account_type, None).unwrap();
-        let xpub = ctx.wallet.accounts.standard_bip44_accounts[&1].account_xpub;
+        let xpub =
+            ctx.wallet.accounts.standard_bip44_accounts[&ChildIndex::new_const(1)].account_xpub;
         let mut preview =
             ManagedWalletInfo::from_wallet_with_name(&ctx.wallet, "preview".into(), 0);
-        let account = preview.bip44_managed_account_at_index_mut(1).unwrap();
+        let account = preview.bip44_managed_account_at_index_mut(ChildIndex::new_const(1)).unwrap();
         let crate::ManagedAccountType::Standard {
             external_addresses,
             ..
@@ -4309,11 +4366,14 @@ mod tests {
         });
         assert!(!ctx
             .managed_wallet
-            .bip44_managed_account_at_index(1)
+            .bip44_managed_account_at_index(ChildIndex::new_const(1))
             .unwrap()
             .contains_address(&addresses[30]));
         ctx.check_transaction(&spender, TransactionContext::Mempool).await;
-        let account = ctx.managed_wallet.bip44_managed_account_at_index_mut(1).unwrap();
+        let account = ctx
+            .managed_wallet
+            .bip44_managed_account_at_index_mut(ChildIndex::new_const(1))
+            .unwrap();
         assert!(account.contains_address(&addresses[30]));
         let original = account.transactions_mut().get_mut(&spender.txid()).unwrap();
         assert_eq!(original.net_amount, 45_000);
@@ -4345,8 +4405,11 @@ mod tests {
         assert_eq!(corrected.output_details[1].role, OutputRole::Received);
         assert_eq!(corrected.fee, Some(5_000));
         assert_eq!(corrected.label, "retained child");
-        let stored = &ctx.managed_wallet.bip44_managed_account_at_index(1).unwrap().transactions()
-            [&spender.txid()];
+        let stored = &ctx
+            .managed_wallet
+            .bip44_managed_account_at_index(ChildIndex::new_const(1))
+            .unwrap()
+            .transactions()[&spender.txid()];
         assert_eq!(stored.net_amount, corrected.net_amount);
         assert_eq!(stored.direction, corrected.direction);
         assert_eq!(stored.context, corrected.context);
@@ -4355,7 +4418,7 @@ mod tests {
         assert_eq!(corrected.context, TransactionContext::Mempool);
         assert!(!ctx
             .managed_wallet
-            .bip44_managed_account_at_index(1)
+            .bip44_managed_account_at_index(ChildIndex::new_const(1))
             .unwrap()
             .utxos
             .contains_key(&outpoint));
@@ -4365,7 +4428,7 @@ mod tests {
     /// derived from its xpub, past the window the wallet itself watches.
     fn bip44_receive_addresses(ctx: &TestWalletContext, count: u32) -> Vec<Address> {
         ctx.wallet
-            .get_bip44_account(0)
+            .get_bip44_account(ChildIndex::ZERO)
             .expect("Should have BIP44 account")
             .derive_receive_addresses(0, count)
             .expect("Should derive")
@@ -4488,7 +4551,7 @@ mod tests {
         let gap = DEFAULT_INTERNAL_GAP_LIMIT as usize;
         let change = ctx
             .wallet
-            .get_bip44_account(0)
+            .get_bip44_account(ChildIndex::ZERO)
             .expect("Should have BIP44 account")
             .derive_change_addresses(0, gap as u32 + 2)
             .expect("Should derive");
@@ -4513,7 +4576,8 @@ mod tests {
         for block in [None, Some(in_block(100, 4)), Some(in_chain_locked_block(100, 4))] {
             let mut ctx = TestWalletContext::new_random();
             let addresses = bip44_receive_addresses(&ctx, 3 * gap as u32 + 2);
-            let bip32_xpub = ctx.wallet.accounts.standard_bip32_accounts[&0].account_xpub;
+            let bip32_xpub =
+                ctx.wallet.accounts.standard_bip32_accounts[&ChildIndex::ZERO].account_xpub;
             let bip32_address = ctx
                 .managed_wallet
                 .first_bip32_managed_account_mut()
@@ -4571,7 +4635,8 @@ mod tests {
         let mut ctx = TestWalletContext::new_random();
         let gap = DEFAULT_EXTERNAL_GAP_LIMIT as usize;
         let addresses = bip44_receive_addresses(&ctx, 2 * gap as u32 + 1);
-        let bip32_xpub = ctx.wallet.accounts.standard_bip32_accounts[&0].account_xpub;
+        let bip32_xpub =
+            ctx.wallet.accounts.standard_bip32_accounts[&ChildIndex::ZERO].account_xpub;
         let bip32_address = ctx
             .managed_wallet
             .first_bip32_managed_account_mut()
@@ -5020,7 +5085,7 @@ mod tests {
     async fn test_coinjoin_internal_output_keeps_its_role_across_a_late_input_and_a_rescan() {
         let mut ctx = TestWalletContext::new_random();
         let gap = DEFAULT_COINJOIN_GAP_LIMIT;
-        let account = &ctx.wallet.accounts.coinjoin_accounts[&0];
+        let account = &ctx.wallet.accounts.coinjoin_accounts[&ChildIndex::ZERO];
         let external = account.derive_receive_addresses(0, 2).unwrap();
         let internal = account.derive_change_addresses(0, 2 * gap).unwrap();
         let (near, far) = (&internal[gap as usize - 1], &internal[2 * gap as usize - 1]);
@@ -5047,5 +5112,105 @@ mod tests {
         let roles =
             |r: &TransactionRecord| r.output_details.iter().map(|d| d.role).collect::<Vec<_>>();
         assert_eq!(roles(&coinjoin(&ctx).transactions()[&spend.txid()]), roles(&corrected));
+    }
+
+    /// Outputs adding up past `MAX_MONEY` make a transaction invalid, so the
+    /// wallet records nothing for it.
+    #[tokio::test]
+    async fn test_outputs_beyond_max_money_are_refused() {
+        for (values, accepted) in [
+            (&[MAX_MONEY][..], true),
+            (&[MAX_MONEY + 1][..], false),
+            (&[MAX_MONEY, MAX_MONEY][..], false),
+            (&[u64::MAX, 1][..], false),
+        ] {
+            for context in [TransactionContext::Mempool, in_block(100, 1)] {
+                let mut ctx = TestWalletContext::new_random();
+                let mut tx = paying(1, &[&ctx.receive_address], 0);
+                tx.output = values
+                    .iter()
+                    .map(|&value| TxOut {
+                        value,
+                        script_pubkey: ctx.receive_address.script_pubkey(),
+                    })
+                    .collect();
+                let result = ctx.check_transaction(&tx, context).await;
+                assert_eq!(result.is_relevant, accepted, "{values:?}");
+                assert_eq!(ctx.bip44_account().transactions().contains_key(&tx.txid()), accepted);
+                assert_eq!(ctx.bip44_account().utxos.is_empty(), !accepted);
+            }
+        }
+    }
+
+    /// Spending coins worth more than `MAX_MONEY` makes a transaction
+    /// invalid, so the wallet keeps the coins and records nothing for it.
+    #[tokio::test]
+    async fn test_spending_coins_beyond_max_money_is_refused() {
+        let mut ctx = TestWalletContext::new_random();
+        let addresses = bip44_receive_addresses(&ctx, 2);
+        let first = paying(1, &[&addresses[0]], MAX_MONEY);
+        let second = paying(2, &[&addresses[1]], MAX_MONEY);
+        ctx.check_transaction(&first, in_block(100, 1)).await;
+        ctx.check_transaction(&second, in_block(100, 1)).await;
+
+        let foreign = TestWalletContext::new_random().receive_address;
+        let mut spend = paying(3, &[&foreign], 1_000);
+        spend.input[0].previous_output = OutPoint::new(first.txid(), 0);
+        let mut input = spend.input[0].clone();
+        input.previous_output = OutPoint::new(second.txid(), 0);
+        spend.input.push(input);
+        let result = ctx.check_transaction(&spend, in_block(101, 2)).await;
+
+        assert!(!result.is_relevant);
+        assert!(!ctx.bip44_account().transactions().contains_key(&spend.txid()));
+        assert_eq!(ctx.bip44_account().utxos.len(), 2);
+        assert_eq!(ctx.managed_wallet.balance.total(), 2 * MAX_MONEY);
+    }
+
+    /// A coin that two accounts track counts once per account toward
+    /// `MAX_MONEY`, so spending it is accepted.
+    #[tokio::test]
+    async fn test_spending_a_coin_two_accounts_track_is_accepted() {
+        let mut ctx = TestWalletContext::new_random();
+        let second = AccountType::Standard {
+            index: ChildIndex::new_const(1),
+            standard_account_type: StandardAccountType::BIP44Account,
+        };
+        ctx.managed_wallet.add_managed_account_from_xpub(second, ctx.xpub).unwrap();
+        let funding = paying(1, &[&ctx.receive_address], MAX_MONEY / 2 + 1);
+        let funded = ctx.check_transaction(&funding, in_block(100, 1)).await;
+        assert_eq!(funded.affected_accounts.len(), 2);
+
+        let foreign = TestWalletContext::new_random().receive_address;
+        let mut spend = paying(2, &[&foreign], 1_000);
+        spend.input[0].previous_output = OutPoint::new(funding.txid(), 0);
+        let result = ctx.check_transaction(&spend, in_block(101, 2)).await;
+
+        assert_eq!(result.affected_accounts.len(), 2);
+        assert!(ctx.bip44_account().utxos.is_empty());
+    }
+
+    /// A funding transaction arriving after its spender adds no input that
+    /// would take the spender's inputs past `MAX_MONEY`.
+    #[tokio::test]
+    async fn test_late_input_beyond_max_money_is_not_attributed() {
+        let mut ctx = TestWalletContext::new_random();
+        let addresses = bip44_receive_addresses(&ctx, 2);
+        let early = paying(1, &[&addresses[0]], MAX_MONEY);
+        let late = paying(2, &[&addresses[1]], MAX_MONEY);
+        ctx.check_transaction(&early, in_block(100, 1)).await;
+
+        let foreign = TestWalletContext::new_random().receive_address;
+        let mut spend = paying(3, &[&foreign], 1_000);
+        spend.input[0].previous_output = OutPoint::new(early.txid(), 0);
+        let mut input = spend.input[0].clone();
+        input.previous_output = OutPoint::new(late.txid(), 0);
+        spend.input.push(input);
+        ctx.check_transaction(&spend, in_block(101, 2)).await;
+        ctx.check_transaction(&late, in_block(102, 3)).await;
+
+        let record = ctx.transaction(&spend.txid());
+        assert_eq!(record.input_details.len(), 1);
+        assert_eq!(record.net_amount, -(MAX_MONEY as i64));
     }
 }

@@ -5,6 +5,7 @@
 
 use crate::managed_account::reservation::{ReservationSet, ReservationToken};
 use crate::managed_account::ManagedCoreFundsAccount;
+use crate::signer::SignerMethod;
 use crate::wallet::managed_wallet_info::coin_selection::{
     CoinSelector, SelectionStrategy, CHANGE_OUTPUT_SIZE, TX_INPUT_SIZE, TX_OUTPUT_SIZE,
 };
@@ -33,6 +34,8 @@ pub const MAX_STANDARD_ASSET_LOCK_SIZE: usize = 20_480;
 /// Public so callers can reject an over-long payload before handing over a builder
 /// `add_op_return` would consume.
 pub const MAX_STANDARD_OP_RETURN_BYTES: usize = 80;
+/// Most OP_RETURN outputs Dash Core relays in one transaction (`multi-op-return`).
+const MAX_STANDARD_OP_RETURN_OUTPUTS: usize = 1;
 
 /// Calculate varint size for a given number
 fn varint_size(n: usize) -> usize {
@@ -171,7 +174,7 @@ impl TransactionBuilder {
     /// A change address already set by [`set_change_address`](Self::set_change_address)
     /// wins: the funding account is only asked for one when the builder has none.
     pub fn add_funding(self, funds_acc: &mut ManagedCoreFundsAccount, acc: &Account) -> Self {
-        self.fund_from(funds_acc, acc, true)
+        self.fund_from(funds_acc, acc, |_| true)
     }
 
     /// Take on the account's reservation bookkeeping and change address without
@@ -195,14 +198,43 @@ impl TransactionBuilder {
         funds_acc: &mut ManagedCoreFundsAccount,
         acc: &Account,
     ) -> Self {
-        self.fund_from(funds_acc, acc, false)
+        self.fund_from(funds_acc, acc, |_| false)
+    }
+
+    /// Like [`Self::add_funding`], but offer only `outpoints` as candidates, read from the
+    /// account at call time. Call it once per funding account. An outpoint the account does
+    /// not hold, or holds locked, is an error; one another build has reserved is skipped.
+    pub fn add_funding_outpoints(
+        self,
+        funds_acc: &mut ManagedCoreFundsAccount,
+        acc: &Account,
+        outpoints: impl IntoIterator<Item = OutPoint>,
+    ) -> Result<Self, BuilderError> {
+        let mut wanted = HashSet::new();
+        for outpoint in outpoints {
+            match funds_acc.utxos.get(&outpoint) {
+                None => {
+                    return Err(BuilderError::InvalidData(format!(
+                        "outpoint {outpoint} is not in the funding account"
+                    )))
+                }
+                Some(utxo) if utxo.is_locked => {
+                    return Err(BuilderError::InvalidData(format!(
+                        "outpoint {outpoint} is locked in the funding account"
+                    )))
+                }
+                Some(_) => {}
+            }
+            wanted.insert(outpoint);
+        }
+        Ok(self.fund_from(funds_acc, acc, |outpoint| wanted.contains(outpoint)))
     }
 
     fn fund_from(
         mut self,
         funds_acc: &mut ManagedCoreFundsAccount,
         acc: &Account,
-        contribute_candidates: bool,
+        offers: impl Fn(&OutPoint) -> bool,
     ) -> Self {
         let reserved = funds_acc.reservations().reserved(self.current_height);
         // An outpoint the builder already holds — seeded by `add_inputs`, or
@@ -235,7 +267,7 @@ impl TransactionBuilder {
             if present.contains(&utxo.outpoint) {
                 continue;
             }
-            if contribute_candidates {
+            if offers(&utxo.outpoint) {
                 candidates.push(utxo.clone());
             }
         }
@@ -487,6 +519,9 @@ impl TransactionBuilder {
                 | BuilderError::CoinSelection(_)
                 | BuilderError::TooManyInputs {
                     ..
+                }
+                | BuilderError::TransactionTooLarge {
+                    ..
                 }),
             ) => {
                 if let Some(Ok((_, inputs))) = trial.map(Self::prepare) {
@@ -550,12 +585,24 @@ impl TransactionBuilder {
 
     /// Select inputs and build the unsigned transaction, without reserving them.
     fn prepare(mut self) -> Result<(Transaction, Vec<Utxo>), BuilderError> {
+        let op_return_outputs =
+            self.outputs.iter().filter(|out| out.script_pubkey.is_op_return()).count();
         if let Some(TransactionPayload::AssetLockPayloadType(p)) = &self.special_payload {
             if p.credit_outputs.is_empty() {
                 return Err(BuilderError::NoOutputs);
             }
+            // The burn output replaces the caller's outputs, so a memo would be dropped.
+            if op_return_outputs > 0 {
+                return Err(BuilderError::OpReturnOnAssetLock);
+            }
         } else if self.outputs.is_empty() && self.special_payload.is_none() {
             return Err(BuilderError::NoOutputs);
+        }
+        if op_return_outputs > MAX_STANDARD_OP_RETURN_OUTPUTS {
+            return Err(BuilderError::TooManyOpReturnOutputs {
+                count: op_return_outputs,
+                max: MAX_STANDARD_OP_RETURN_OUTPUTS,
+            });
         }
 
         // A drain (`All`) never emits change; drop the change address before sizing so the fee
@@ -563,6 +610,14 @@ impl TransactionBuilder {
         if self.selection_strategy == SelectionStrategy::All {
             self.change_addr = None;
             self.change_to_first_input = false;
+        }
+
+        // Anyone can spend a P2MR output until post-quantum outputs activate, and `dash-params`
+        // has no deployment for them yet.
+        let pays_p2mr = self.outputs.iter().any(|out| out.script_pubkey.is_p2mr())
+            || self.change_addr.as_ref().is_some_and(|addr| addr.script_pubkey().is_p2mr());
+        if pays_p2mr {
+            return Err(BuilderError::P2mrOutputsNotActive);
         }
 
         // For AssetLock the on-chain spend equals the OP_RETURN burn, which
@@ -750,7 +805,12 @@ impl TransactionBuilder {
                             .into(),
                     ));
                 }
-                first_input.address.script_pubkey()
+                let script_pubkey = first_input.address.script_pubkey();
+                // Only now is the input that takes the change known.
+                if script_pubkey.is_p2mr() {
+                    return Err(BuilderError::P2mrOutputsNotActive);
+                }
+                script_pubkey
             } else {
                 let Some(change_addr) = self.change_addr else {
                     return Err(BuilderError::NoChangeAddress);
@@ -1099,6 +1159,7 @@ impl TransactionSigner for Wallet {
 #[async_trait::async_trait]
 impl<S: Signer> TransactionSigner for S {
     async fn approve_inputs(&self, tx: &Transaction, inputs: &[Utxo]) -> Result<(), BuilderError> {
+        require_digest_signing(self)?;
         Signer::approve_inputs(self, tx, inputs)
             .await
             .map_err(|e| BuilderError::SigningFailed(e.to_string()))
@@ -1109,16 +1170,22 @@ impl<S: Signer> TransactionSigner for S {
         sighash: LegacySighash,
         path: DerivationPath,
     ) -> Result<(EcdsaSignature, EcdsaPublicKey), BuilderError> {
-        if !self.supports(crate::signer::SignerMethod::Digest) {
-            return Err(BuilderError::SigningFailed(format!(
-                "signer does not support required method {:?}",
-                crate::signer::SignerMethod::Digest
-            )));
-        }
+        require_digest_signing(self)?;
         self.sign_ecdsa(&path, *sighash.as_byte_array())
             .await
             .map_err(|e| BuilderError::SigningFailed(e.to_string()))
     }
+}
+
+/// Refuses a signer that can't sign sighashes, before it is asked to approve or sign anything.
+fn require_digest_signing<S: Signer>(signer: &S) -> Result<(), BuilderError> {
+    if signer.supports(SignerMethod::Digest) {
+        return Ok(());
+    }
+    Err(BuilderError::SigningFailed(format!(
+        "signer does not support required method {:?}",
+        SignerMethod::Digest
+    )))
 }
 
 /// Errors that can occur during transaction building
@@ -1168,6 +1235,16 @@ pub enum BuilderError {
     FundsAwaitingFinality {
         waiting: u64,
     },
+    /// More OP_RETURN outputs than Dash Core relays in one transaction.
+    TooManyOpReturnOutputs {
+        count: usize,
+        max: usize,
+    },
+    /// The caller added an OP_RETURN output to an asset lock. Its burn is the only OP_RETURN
+    /// output an asset lock may carry.
+    OpReturnOnAssetLock,
+    /// A recipient or the change would be paid to a P2MR address, which no network accepts yet.
+    P2mrOutputsNotActive,
 }
 
 impl fmt::Display for BuilderError {
@@ -1211,6 +1288,18 @@ impl fmt::Display for BuilderError {
             } => {
                 write!(f, "Funds awaiting finality: {waiting} duffs of coins not final yet")
             }
+            Self::TooManyOpReturnOutputs {
+                count,
+                max,
+            } => {
+                write!(f, "Too many OP_RETURN outputs to relay: {count} (max {max})")
+            }
+            Self::OpReturnOnAssetLock => {
+                write!(f, "An asset lock cannot carry an OP_RETURN output besides its burn")
+            }
+            Self::P2mrOutputsNotActive => {
+                write!(f, "Post-quantum outputs are not active on this chain")
+            }
         }
     }
 }
@@ -1221,15 +1310,17 @@ impl std::error::Error for BuilderError {}
 mod tests {
     use super::*;
     use crate::managed_account::managed_account_trait::ManagedAccountTrait;
-    use crate::signer::SignerMethod;
+    use crate::signer::TransactionCategory;
     use crate::test_utils::TestWalletContext;
+    use crate::ChildIndex;
     use crate::Network;
     use dashcore::blockdata::transaction::special_transaction::asset_lock::AssetLockPayload;
     use dashcore::bls_sig_utils::BLSSignature;
     use dashcore::consensus::serialize;
-    use dashcore::{OutPoint, Txid};
+    use dashcore::{OutPoint, ScriptMerkleRoot, Txid};
     use dashcore_hashes::sha256d;
     use std::sync::Mutex;
+    use test_case::test_case;
 
     fn op_return_script(data: &[u8]) -> ScriptBuf {
         let push_bytes = <&PushBytes>::try_from(data).expect("test OP_RETURN bytes");
@@ -1749,6 +1840,24 @@ mod tests {
     }
 
     #[test]
+    fn test_change_to_first_input_rejects_p2mr_input() {
+        let p2mr = Address::p2mr(ScriptMerkleRoot::from_byte_array([1; 32]), Network::Testnet);
+        let mut input = Utxo::dummy(0x01, 100_000, 100, false, true);
+        input.address = p2mr.clone();
+        input.txout.script_pubkey = p2mr.script_pubkey();
+
+        let result = TransactionBuilder::new()
+            .set_current_height(200)
+            .set_selection_strategy(SelectionStrategy::SmallestFirst)
+            .add_inputs([input])
+            .add_output(&Address::dummy(Network::Testnet, 42), 50_000)
+            .change_to_first_input()
+            .build_unsigned_reserved();
+
+        assert_eq!(result.map(|_| ()), Err(BuilderError::P2mrOutputsNotActive));
+    }
+
+    #[test]
     fn test_change_to_first_input_rejects_configured_network_mismatch() {
         let mainnet_address = Address::dummy(Network::Mainnet, 1);
         let mut input = Utxo::dummy(0x01, 100_000, 100, false, true);
@@ -2033,8 +2142,13 @@ mod tests {
     #[test]
     fn set_funding_skips_reserved_utxos() {
         let ctx = TestWalletContext::new_random();
-        let account =
-            ctx.wallet.accounts.standard_bip44_accounts.get(&0).expect("BIP44 account").clone();
+        let account = ctx
+            .wallet
+            .accounts
+            .standard_bip44_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("BIP44 account")
+            .clone();
 
         let mut funds = ManagedCoreFundsAccount::dummy_bip44();
         let reserved = Utxo::dummy(0x01, 100_000, 100, false, true);
@@ -2066,8 +2180,13 @@ mod tests {
     #[test]
     fn reservation_only_funding_contributes_no_candidates() {
         let ctx = TestWalletContext::new_random();
-        let account =
-            ctx.wallet.accounts.standard_bip44_accounts.get(&0).expect("BIP44 account").clone();
+        let account = ctx
+            .wallet
+            .accounts
+            .standard_bip44_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("BIP44 account")
+            .clone();
 
         let mut funds = ManagedCoreFundsAccount::dummy_bip44();
         let seeded = Utxo::dummy(0x01, 500_000, 100, false, true);
@@ -2096,10 +2215,137 @@ mod tests {
     }
 
     #[test]
+    fn funding_outpoints_offers_only_those_coins_as_the_account_holds_them() {
+        let ctx = TestWalletContext::new_random();
+        let account = ctx
+            .wallet
+            .accounts
+            .standard_bip44_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("BIP44 account")
+            .clone();
+
+        let mut funds = ManagedCoreFundsAccount::dummy_bip44();
+        let chosen = Utxo::dummy(0x01, 500_000, 100, false, false);
+        let other = Utxo::dummy(0x02, 500_000, 100, false, true);
+        funds.utxos.insert(chosen.outpoint, chosen.clone());
+        funds.utxos.insert(other.outpoint, other.clone());
+
+        // The caller picks the coin before its InstantSend lock arrives.
+        let build = |funds: &mut ManagedCoreFundsAccount, outpoints: &[OutPoint]| {
+            TransactionBuilder::new()
+                .set_current_height(200)
+                .set_selection_strategy(SelectionStrategy::All)
+                .require_final_inputs()
+                .add_funding_outpoints(funds, &account, outpoints.iter().copied())
+                .expect("the account holds the outpoint")
+                .add_output(&ctx.receive_address, 100_000)
+                .build_unsigned_reserved()
+        };
+        let waiting = build(&mut funds, &[chosen.outpoint]);
+        assert!(
+            matches!(
+                waiting,
+                Err(BuilderError::FundsAwaitingFinality {
+                    waiting: 500_000
+                })
+            ),
+            "expected the chosen coin to await finality, got {waiting:?}"
+        );
+
+        assert!(funds.mark_utxos_instant_send(&chosen.outpoint.txid));
+        let (tx, _fee, _token) = build(&mut funds, &[chosen.outpoint]).expect("build");
+        let prevouts: Vec<OutPoint> = tx.input.iter().map(|i| i.previous_output).collect();
+        assert_eq!(prevouts, vec![chosen.outpoint]);
+        assert!(funds.reservations().reserved(200).contains(&chosen.outpoint));
+
+        // Now reserved by that build, the chosen coin is skipped rather than refused.
+        let (tx, _fee, _token) =
+            build(&mut funds, &[chosen.outpoint, other.outpoint]).expect("build");
+        let prevouts: Vec<OutPoint> = tx.input.iter().map(|i| i.previous_output).collect();
+        assert_eq!(prevouts, vec![other.outpoint]);
+    }
+
+    #[test]
+    fn funding_outpoints_refuses_an_outpoint_the_account_does_not_hold() {
+        let ctx = TestWalletContext::new_random();
+        let account = ctx
+            .wallet
+            .accounts
+            .standard_bip44_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("BIP44 account")
+            .clone();
+
+        let mut funds = ManagedCoreFundsAccount::dummy_bip44();
+        let owned = Utxo::dummy(0x01, 500_000, 100, false, true);
+        funds.utxos.insert(owned.outpoint, owned.clone());
+        let missing = Utxo::dummy(0x02, 500_000, 100, false, true).outpoint;
+
+        let result = TransactionBuilder::new().add_funding_outpoints(
+            &mut funds,
+            &account,
+            [owned.outpoint, missing],
+        );
+        assert!(matches!(result, Err(BuilderError::InvalidData(msg)) if msg.contains("not in")));
+    }
+
+    #[test]
+    fn funding_outpoints_takes_each_accounts_own_choice() {
+        let ctx = TestWalletContext::new_random();
+        let account = ctx
+            .wallet
+            .accounts
+            .standard_bip44_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("BIP44 account")
+            .clone();
+
+        let mut first = ManagedCoreFundsAccount::dummy_bip44();
+        let mut second = ManagedCoreFundsAccount::dummy_bip44();
+        let [first_chosen, first_other, second_chosen, second_other] =
+            [0x01, 0x02, 0x03, 0x04].map(|id| Utxo::dummy(id, 500_000, 100, false, true));
+        for utxo in [&first_chosen, &first_other] {
+            first.utxos.insert(utxo.outpoint, utxo.clone());
+        }
+        for utxo in [&second_chosen, &second_other] {
+            second.utxos.insert(utxo.outpoint, utxo.clone());
+        }
+
+        let (tx, _fee, _token) = TransactionBuilder::new()
+            .set_current_height(200)
+            .set_selection_strategy(SelectionStrategy::All)
+            .add_funding_outpoints(&mut first, &account, [first_chosen.outpoint])
+            .expect("first account")
+            .add_funding_outpoints(&mut second, &account, [second_chosen.outpoint])
+            .expect("second account")
+            .add_output(&ctx.receive_address, 100_000)
+            .build_unsigned_reserved()
+            .expect("build");
+
+        let mut prevouts: Vec<OutPoint> = tx.input.iter().map(|i| i.previous_output).collect();
+        prevouts.sort();
+        let mut expected = vec![first_chosen.outpoint, second_chosen.outpoint];
+        expected.sort();
+        assert_eq!(prevouts, expected);
+        assert_eq!(
+            first.reservations().reserved(200),
+            HashSet::from([first_chosen.outpoint]),
+            "each account reserves only the coin it contributed"
+        );
+        assert_eq!(second.reservations().reserved(200), HashSet::from([second_chosen.outpoint]));
+    }
+
+    #[test]
     fn plain_funding_also_drops_a_seeded_input_the_account_has_reserved() {
         let ctx = TestWalletContext::new_random();
-        let account =
-            ctx.wallet.accounts.standard_bip44_accounts.get(&0).expect("BIP44 account").clone();
+        let account = ctx
+            .wallet
+            .accounts
+            .standard_bip44_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("BIP44 account")
+            .clone();
 
         let mut funds = ManagedCoreFundsAccount::dummy_bip44();
         let free = Utxo::dummy(0x01, 500_000, 100, false, true);
@@ -2130,8 +2376,13 @@ mod tests {
     #[test]
     fn reservation_only_funding_drops_a_seeded_input_it_has_reserved() {
         let ctx = TestWalletContext::new_random();
-        let account =
-            ctx.wallet.accounts.standard_bip44_accounts.get(&0).expect("BIP44 account").clone();
+        let account = ctx
+            .wallet
+            .accounts
+            .standard_bip44_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("BIP44 account")
+            .clone();
 
         // Both orders: seeding before the funding call and after it — the
         // second is what a call-order-sensitive check would miss, since
@@ -2181,8 +2432,13 @@ mod tests {
     #[test]
     fn reservation_only_funding_lets_a_chunked_drain_clear_the_input_cap() {
         let ctx = TestWalletContext::new_random();
-        let account =
-            ctx.wallet.accounts.standard_bip44_accounts.get(&0).expect("BIP44 account").clone();
+        let account = ctx
+            .wallet
+            .accounts
+            .standard_bip44_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("BIP44 account")
+            .clone();
 
         // An account above MAX_STANDARD_TX_INPUTS, like a heavily mixed
         // CoinJoin account: 589 UTXOs was the figure from ticket 32081.
@@ -2236,8 +2492,13 @@ mod tests {
     #[test]
     fn add_funding_does_not_duplicate_a_pre_seeded_input() {
         let ctx = TestWalletContext::new_random();
-        let account =
-            ctx.wallet.accounts.standard_bip44_accounts.get(&0).expect("BIP44 account").clone();
+        let account = ctx
+            .wallet
+            .accounts
+            .standard_bip44_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("BIP44 account")
+            .clone();
 
         let mut funds = ManagedCoreFundsAccount::dummy_bip44();
         let seeded = Utxo::dummy(0x01, 500_000, 100, false, true);
@@ -2283,8 +2544,13 @@ mod tests {
     #[tokio::test]
     async fn build_signed_releases_reservation_on_signing_failure() {
         let ctx = TestWalletContext::new_random();
-        let account =
-            ctx.wallet.accounts.standard_bip44_accounts.get(&0).expect("BIP44 account").clone();
+        let account = ctx
+            .wallet
+            .accounts
+            .standard_bip44_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("BIP44 account")
+            .clone();
 
         let mut funds = ManagedCoreFundsAccount::dummy_bip44();
         let utxo = Utxo::dummy(0x01, 1_000_000, 100, false, true);
@@ -2311,8 +2577,13 @@ mod tests {
     #[test]
     fn build_unsigned_reserves_selected_inputs() {
         let ctx = TestWalletContext::new_random();
-        let account =
-            ctx.wallet.accounts.standard_bip44_accounts.get(&0).expect("BIP44 account").clone();
+        let account = ctx
+            .wallet
+            .accounts
+            .standard_bip44_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("BIP44 account")
+            .clone();
 
         let mut funds = ManagedCoreFundsAccount::dummy_bip44();
         let utxo = Utxo::dummy(0x01, 1_000_000, 100, false, true);
@@ -2520,6 +2791,61 @@ mod tests {
         }
     }
 
+    #[test_case(SelectionStrategy::All, false, 2 => BuilderError::TooManyOpReturnOutputs { count: 2, max: MAX_STANDARD_OP_RETURN_OUTPUTS }; "drain with two memos")]
+    #[test_case(SelectionStrategy::SmallestFirst, false, 2 => BuilderError::TooManyOpReturnOutputs { count: 2, max: MAX_STANDARD_OP_RETURN_OUTPUTS }; "send with two memos")]
+    #[test_case(SelectionStrategy::All, true, 1 => BuilderError::OpReturnOnAssetLock; "asset lock drain with a memo")]
+    #[test_case(SelectionStrategy::SmallestFirst, true, 1 => BuilderError::OpReturnOnAssetLock; "asset lock with a memo")]
+    fn test_unrelayable_op_return_build_refused_before_coin_selection(
+        strategy: SelectionStrategy,
+        asset_lock: bool,
+        memos: u8,
+    ) -> BuilderError {
+        // No inputs, so coin selection would fail: the expected error proves the guard runs first.
+        let mut builder =
+            TransactionBuilder::new().set_current_height(200).set_selection_strategy(strategy);
+        if asset_lock {
+            builder = builder.set_special_payload(TransactionPayload::AssetLockPayloadType(
+                AssetLockPayload {
+                    version: 1,
+                    credit_outputs: vec![TxOut {
+                        value: 100_000,
+                        script_pubkey: Address::dummy(Network::Testnet, 14).script_pubkey(),
+                    }],
+                },
+            ));
+        } else {
+            builder = builder.add_output(&Address::dummy(Network::Testnet, 0), 500_000);
+        }
+        for memo in 0..memos {
+            builder = builder.add_op_return(&[memo]).expect("memo within the ceiling");
+        }
+
+        builder.build_unsigned_reserved().expect_err("unrelayable build")
+    }
+
+    #[test_case(true, false; "recipient")]
+    #[test_case(false, true; "change address")]
+    fn test_p2mr_build_refused_before_coin_selection(p2mr_recipient: bool, p2mr_change: bool) {
+        let p2mr = Address::p2mr(ScriptMerkleRoot::from_byte_array([1; 32]), Network::Testnet);
+        let p2pkh = Address::dummy(Network::Testnet, 0);
+        let pick = |is_p2mr| {
+            if is_p2mr {
+                &p2mr
+            } else {
+                &p2pkh
+            }
+        };
+
+        // No inputs, so coin selection would fail: the expected error proves the guard runs first.
+        let result = TransactionBuilder::new()
+            .set_current_height(200)
+            .add_output(pick(p2mr_recipient), 500_000)
+            .set_change_address(pick(p2mr_change).clone())
+            .build_unsigned_reserved();
+
+        assert_eq!(result.map(|_| ()), Err(BuilderError::P2mrOutputsNotActive));
+    }
+
     /// Placeholder ProUpServTx payload with every selection-dependent field
     /// zeroed, as a finalizer-seam caller would construct it before selection.
     fn pro_up_serv_placeholder(script_payout: ScriptBuf) -> TransactionPayload {
@@ -2545,8 +2871,13 @@ mod tests {
         use dashcore::bls_sig_utils::BLSSignature;
 
         let ctx = TestWalletContext::new_random();
-        let account =
-            ctx.wallet.accounts.standard_bip44_accounts.get(&0).expect("BIP44 account").clone();
+        let account = ctx
+            .wallet
+            .accounts
+            .standard_bip44_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("BIP44 account")
+            .clone();
 
         let mut funds = ManagedCoreFundsAccount::dummy_bip44();
         let a = Utxo::dummy(0x01, 600_000, 100, false, true);
@@ -2606,8 +2937,13 @@ mod tests {
     #[tokio::test]
     async fn payload_finalizer_error_releases_reservation() {
         let ctx = TestWalletContext::new_random();
-        let account =
-            ctx.wallet.accounts.standard_bip44_accounts.get(&0).expect("BIP44 account").clone();
+        let account = ctx
+            .wallet
+            .accounts
+            .standard_bip44_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("BIP44 account")
+            .clone();
 
         let mut funds = ManagedCoreFundsAccount::dummy_bip44();
         let utxo = Utxo::dummy(0x01, 1_000_000, 100, false, true);
@@ -2638,8 +2974,13 @@ mod tests {
         use dashcore::bls_sig_utils::BLSSignature;
 
         let ctx = TestWalletContext::new_random();
-        let account =
-            ctx.wallet.accounts.standard_bip44_accounts.get(&0).expect("BIP44 account").clone();
+        let account = ctx
+            .wallet
+            .accounts
+            .standard_bip44_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("BIP44 account")
+            .clone();
 
         let mut funds = ManagedCoreFundsAccount::dummy_bip44();
         let utxo = Utxo::dummy(0x01, 1_000_000, 100, false, true);
@@ -2672,8 +3013,13 @@ mod tests {
     #[tokio::test]
     async fn payload_finalizer_rejects_a_payload_that_outgrew_its_placeholder() {
         let ctx = TestWalletContext::new_random();
-        let account =
-            ctx.wallet.accounts.standard_bip44_accounts.get(&0).expect("BIP44 account").clone();
+        let account = ctx
+            .wallet
+            .accounts
+            .standard_bip44_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("BIP44 account")
+            .clone();
 
         let mut funds = ManagedCoreFundsAccount::dummy_bip44();
         let utxo = Utxo::dummy(0x01, 1_000_000, 100, false, true);
@@ -2701,8 +3047,13 @@ mod tests {
     #[tokio::test]
     async fn payload_finalizer_requires_a_placeholder_payload() {
         let ctx = TestWalletContext::new_random();
-        let account =
-            ctx.wallet.accounts.standard_bip44_accounts.get(&0).expect("BIP44 account").clone();
+        let account = ctx
+            .wallet
+            .accounts
+            .standard_bip44_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("BIP44 account")
+            .clone();
 
         let mut funds = ManagedCoreFundsAccount::dummy_bip44();
         let utxo = Utxo::dummy(0x01, 1_000_000, 100, false, true);
@@ -2735,8 +3086,13 @@ mod tests {
         use dashcore::bls_sig_utils::BLSSignature;
 
         let ctx = TestWalletContext::new_random();
-        let account =
-            ctx.wallet.accounts.standard_bip44_accounts.get(&0).expect("BIP44 account").clone();
+        let account = ctx
+            .wallet
+            .accounts
+            .standard_bip44_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("BIP44 account")
+            .clone();
 
         let mut funds = ManagedCoreFundsAccount::dummy_bip44();
         let utxo = Utxo::dummy(0x01, 1_000_000, 100, false, true);
@@ -2781,6 +3137,7 @@ mod tests {
     struct ApprovalProbe<'a> {
         wallet: &'a Wallet,
         refuse: bool,
+        methods: &'static [SignerMethod],
         log: Mutex<Vec<ProbeCall>>,
     }
 
@@ -2798,6 +3155,7 @@ mod tests {
             Self {
                 wallet,
                 refuse,
+                methods: &[SignerMethod::Digest],
                 log: Default::default(),
             }
         }
@@ -2808,7 +3166,7 @@ mod tests {
         type Error = String;
 
         fn supported_methods(&self) -> &[SignerMethod] {
-            &[SignerMethod::Digest]
+            self.methods
         }
 
         async fn sign_ecdsa(
@@ -2847,8 +3205,13 @@ mod tests {
     #[tokio::test]
     async fn approve_inputs_sees_the_selected_inputs_and_the_finalized_transaction() {
         let ctx = TestWalletContext::new_random();
-        let account =
-            ctx.wallet.accounts.standard_bip44_accounts.get(&0).expect("BIP44 account").clone();
+        let account = ctx
+            .wallet
+            .accounts
+            .standard_bip44_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("BIP44 account")
+            .clone();
 
         let mut funds = ManagedCoreFundsAccount::dummy_bip44();
         for id in [0x03, 0x01, 0x02] {
@@ -2920,8 +3283,13 @@ mod tests {
     #[tokio::test]
     async fn refused_inputs_sign_nothing_and_release_the_reservation() {
         let ctx = TestWalletContext::new_random();
-        let account =
-            ctx.wallet.accounts.standard_bip44_accounts.get(&0).expect("BIP44 account").clone();
+        let account = ctx
+            .wallet
+            .accounts
+            .standard_bip44_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("BIP44 account")
+            .clone();
 
         let mut funds = ManagedCoreFundsAccount::dummy_bip44();
         let utxo = Utxo::dummy(0x01, 1_000_000, 100, false, true);
@@ -2960,5 +3328,40 @@ mod tests {
             .await
             .expect("the released coin funds the next build");
         assert_eq!(tx.input[0].previous_output, utxo.outpoint);
+    }
+
+    #[tokio::test]
+    async fn a_signer_without_sighash_signing_is_refused_before_approval() {
+        let ctx = TestWalletContext::new_random();
+        let account = ctx
+            .wallet
+            .accounts
+            .standard_bip44_accounts
+            .get(&ChildIndex::ZERO)
+            .expect("BIP44 account")
+            .clone();
+
+        let mut funds = ManagedCoreFundsAccount::dummy_bip44();
+        let utxo = Utxo::dummy(0x01, 1_000_000, 100, false, true);
+        funds.utxos.insert(utxo.outpoint, utxo.clone());
+
+        let mut probe = ApprovalProbe::new(&ctx.wallet, false);
+        probe.methods = &[SignerMethod::Transaction(TransactionCategory::Classical)];
+        let result = TransactionBuilder::new()
+            .set_current_height(200)
+            .set_fee_rate(FeeRate::normal())
+            .add_funding(&mut funds, &account)
+            .set_change_address(Address::dummy(Network::Testnet, 1))
+            .add_output(&Address::dummy(Network::Testnet, 0), 500_000)
+            .build_signed_reserved(&probe, |_addr| Some(DerivationPath::master()))
+            .await;
+
+        assert!(
+            matches!(&result, Err(BuilderError::SigningFailed(msg)) if msg.contains("does not support")),
+            "expected the unsupported signer to be refused, got {result:?}"
+        );
+        let log = probe.log.into_inner().unwrap();
+        assert!(log.is_empty(), "the signer must not be asked to approve or sign, got {log:?}");
+        assert!(funds.reservations().reserved(200).is_empty(), "the refusal releases the inputs");
     }
 }

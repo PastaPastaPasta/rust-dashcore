@@ -80,7 +80,8 @@ pub mod types;
 pub use client::config::MempoolStrategy;
 pub use client::{ClientConfig, DashSpvClient, DevnetConfig, EventHandler};
 pub use error::{
-    LoggingError, LoggingResult, NetworkError, SpvError, StorageError, SyncError, ValidationError,
+    LoggingError, LoggingResult, MasternodeListNotCurrentError, NetworkError, SpvError,
+    StorageError, SyncError,
 };
 #[cfg(feature = "logging")]
 pub use logging::{init_console_logging, init_logging, LogFileConfig, LoggingConfig, LoggingGuard};
@@ -93,6 +94,10 @@ pub use sync::{
 };
 pub use tracing::level_filters::LevelFilter;
 pub use types::{FilterMatch, ValidationMode};
+pub use validation::{
+    InstantLockStructureValidationError, InstantLockStructureValidator, InstantLockValidationError,
+    InstantLockValidator, Validator,
+};
 
 // Re-export commonly used dashcore types
 pub use dashcore::{Address, BlockHash, Network, OutPoint, QuorumHash, ScriptBuf};

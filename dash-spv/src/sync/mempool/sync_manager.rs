@@ -228,6 +228,7 @@ mod tests {
     use dashcore::network::message_blockdata::Inventory;
     use dashcore::Amount;
     use dashcore::{Address, Network, Transaction, Txid};
+    use key_wallet::ChildIndex;
     use key_wallet_manager::test_utils::{MockWallet, MOCK_WALLET_ID};
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
@@ -418,7 +419,6 @@ mod tests {
         }
 
         let event = SyncEvent::BlockProcessed {
-            scan: Some(0),
             block_hash: dashcore::BlockHash::all_zeros(),
             height: 1001,
             wallets: BTreeSet::new(),
@@ -490,14 +490,14 @@ mod tests {
 
         let mut ctx = TestWalletContext::new_random();
         let account_type = AccountType::Standard {
-            index: 1,
+            index: ChildIndex::new_const(1),
             standard_account_type: StandardAccountType::BIP44Account,
         };
         ctx.wallet.add_account(account_type, None).unwrap();
         let mut preview =
             ManagedWalletInfo::from_wallet_with_name(&ctx.wallet, "preview".into(), 0);
         let address = preview
-            .bip44_managed_account_at_index_mut(1)
+            .bip44_managed_account_at_index_mut(ChildIndex::new_const(1))
             .unwrap()
             .next_receive_address(None)
             .unwrap();
@@ -584,7 +584,7 @@ mod tests {
             let account = wallet
                 .get_wallet_info(&wallet_id)
                 .unwrap()
-                .bip44_managed_account_at_index(1)
+                .bip44_managed_account_at_index(ChildIndex::new_const(1))
                 .unwrap();
             assert_eq!(account.transactions()[&spender.txid()].net_amount, -10_000);
             assert!(!account.utxos.contains_key(&outpoint));
@@ -640,7 +640,7 @@ mod tests {
                     let account = wallet
                         .get_wallet_info(&wallet_id)
                         .unwrap()
-                        .bip44_managed_account_at_index(index)
+                        .bip44_managed_account_at_index(ChildIndex::new_const(index))
                         .unwrap();
                     let record = &account.transactions()[&tx.txid()];
                     if confirmed {
@@ -811,7 +811,6 @@ mod tests {
         // BlockProcessed does not eagerly rebuild — the tick handles it via
         // the monitor hash check. Verify no FilterLoad is sent from the event handler.
         let event = SyncEvent::BlockProcessed {
-            scan: Some(0),
             block_hash: dashcore::BlockHash::all_zeros(),
             height: 1001,
             wallets: BTreeSet::new(),
@@ -841,7 +840,6 @@ mod tests {
 
         // BlockProcessed with no confirmed txids and no new addresses
         let event = SyncEvent::BlockProcessed {
-            scan: Some(0),
             block_hash: dashcore::BlockHash::all_zeros(),
             height: 1001,
             wallets: BTreeSet::new(),
@@ -1115,7 +1113,7 @@ mod tests {
             hash,
             BroadcastConfig::default(),
         )
-        .with_activation_during_sync(true);
+        .with_activation_during_sync(true, true);
         (manager, network, network_mock)
     }
 
@@ -1391,7 +1389,7 @@ mod tests {
     async fn test_wallet_behind_at_first_completion_is_looked_at_after_its_scan(during_sync: bool) {
         let (manager, network, network_mock) =
             during_sync_manager(MempoolStrategy::FetchAll, MockWallet::new());
-        let mut manager = manager.with_activation_during_sync(during_sync);
+        let mut manager = manager.with_activation_during_sync(during_sync, true);
         let peer = test_socket_address(1);
         manager.handle_network_event(&NetworkEvent::PeerConnected(peer), &network).await.unwrap();
         manager.wallet.write().await.update_wallet_synced_height(&MOCK_WALLET_ID, 500);
@@ -1463,5 +1461,27 @@ mod tests {
         network_mock.clear_sent().await;
         manager.tick(&network).await.unwrap();
         assert!(network_mock.sent_to_messages().await.is_empty(), "the reload took the new hash");
+    }
+
+    #[tokio::test]
+    async fn test_bloom_reload_does_not_wait_when_filters_are_off() {
+        let mut wallet = MockWallet::new();
+        wallet.set_addresses(vec![Address::dummy(Network::Testnet, 1)]);
+        let (manager, network, network_mock) =
+            during_sync_manager(MempoolStrategy::BloomFilter, wallet);
+        let mut manager = manager.with_activation_during_sync(true, false);
+        let peer = test_socket_address(1);
+        manager.handle_network_event(&NetworkEvent::PeerConnected(peer), &network).await.unwrap();
+        network_mock.clear_sent().await;
+
+        manager.wallet.write().await.set_addresses(vec![
+            Address::dummy(Network::Testnet, 1),
+            Address::dummy(Network::Testnet, 2),
+        ]);
+        manager.tick(&network).await.unwrap();
+        let sent = network_mock.sent_to_messages().await;
+        assert!(sent
+            .iter()
+            .any(|(p, msg)| *p == peer && matches!(msg, NetworkMessage::FilterLoad(_))));
     }
 }

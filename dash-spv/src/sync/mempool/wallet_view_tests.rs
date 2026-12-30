@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use dashcore::bls_sig_utils::BLSSignature;
 use dashcore::ephemerealdata::instant_lock::InstantLock;
+use dashcore::hash_types::CycleHash;
 use dashcore::network::message::NetworkMessage;
 use dashcore::network::message_blockdata::Inventory;
 use dashcore::{
@@ -74,7 +75,7 @@ impl Harness {
             monitor_hash,
             BroadcastConfig::default(),
         )
-        .with_activation_during_sync(true);
+        .with_activation_during_sync(true, true);
         let peer = test_socket_address(1);
         manager.handle_peer_connected(peer);
         manager.activate_peer(peer, &network).await.unwrap();
@@ -1193,7 +1194,6 @@ async fn a_locked_spend_fetched_before_its_abandoned_parent_comes_back_is_credit
             .process_block_for_wallets(&block, block.block_hash(), 970, &BTreeSet::from([a]))
             .await;
         let event = SyncEvent::BlockProcessed {
-            scan: Some(0),
             block_hash: block.block_hash(),
             height: 970,
             wallets: BTreeSet::from([a]),
@@ -1398,7 +1398,6 @@ async fn a_locked_spend_paying_another_wallet_keeps_the_abandoned_change_spent(b
             .process_block_for_wallets(&block, block.block_hash(), 970, &BTreeSet::from([a]))
             .await;
         let event = SyncEvent::BlockProcessed {
-            scan: Some(0),
             block_hash: block.block_hash(),
             height: 970,
             wallets: BTreeSet::from([a]),
@@ -1470,7 +1469,6 @@ async fn restoring_a_dismissed_transaction_passes_a_kept_locked_spend_of_its_cha
             .await;
         assert!(shows(&*h.wallets.read().await), "C is not passed again yet");
         let event = SyncEvent::BlockProcessed {
-            scan: Some(0),
             block_hash: block.block_hash(),
             height: 970,
             wallets: scope,
@@ -1607,7 +1605,6 @@ async fn a_locked_spend_is_kept_for_another_wallet_only_while_that_wallet_needs_
         .process_block_for_wallets(&block, block.block_hash(), 975, &scope)
         .await;
     let event = SyncEvent::BlockProcessed {
-        scan: Some(0),
         block_hash: block.block_hash(),
         height: 975,
         wallets: scope,
@@ -1654,7 +1651,6 @@ async fn a_locked_spend_kept_for_another_wallet_is_let_go_once_replayed() {
         .process_block_for_wallets(&block, block.block_hash(), 970, &scope)
         .await;
     let event = SyncEvent::BlockProcessed {
-        scan: Some(0),
         block_hash: block.block_hash(),
         height: 970,
         wallets: scope,
@@ -1986,6 +1982,7 @@ async fn relay_quorum_pending_lock(h: &mut Harness, tx: &Transaction) -> usize {
     let mut instant_send =
         InstantSendManager::<MockHeaderStorage>::new(Arc::new(RwLock::new(engine)));
     let lock = InstantLock {
+        cyclehash: CycleHash::from_byte_array([1; 32]),
         signature: BLSSignature::from([1; 96]),
         ..lock_for(tx)
     };
@@ -1999,6 +1996,7 @@ async fn relay_quorum_pending_lock(h: &mut Harness, tx: &Transaction) -> usize {
 
 /// A lock on the claim, or on its child, that waits for its quorum reaches the wallet as nothing,
 /// so the claim is dropped with the child once its funding shows the owner never signed it.
+#[cfg(feature = "signed-pending-spends")]
 #[test_case::test_case(false; "lock on the claim")]
 #[test_case::test_case(true; "lock on the child")]
 #[tokio::test]
@@ -2023,6 +2021,7 @@ async fn a_quorum_pending_lock_does_not_keep_an_unsigned_claim(lock_child: bool)
 
 /// Once the lock on the claim or on its child verifies, the network accepted the claim, so it
 /// stays when its funding arrives.
+#[cfg(feature = "signed-pending-spends")]
 #[test_case::test_case(false; "lock on the claim")]
 #[test_case::test_case(true; "lock on the child")]
 #[tokio::test]

@@ -1,8 +1,9 @@
-//! A conflict sweep credits again a coin only the removed loser spent, as it
-//! was, and once; a coin the winner spends, or another recorded spend
-//! still takes, stays spent.
+//! A conflict sweep credits again a coin only the removed loser spent. A coin
+//! another recorded spend still takes, or whose funding is gone, stays out.
 
 use dashcore::blockdata::script::ScriptBuf;
+#[cfg(not(feature = "keep-finalized-transactions"))]
+use dashcore::ephemerealdata::chain_lock::ChainLock;
 use dashcore::ephemerealdata::instant_lock::InstantLock;
 use dashcore::{Address, BlockHash, OutPoint, Transaction, TxIn, TxOut};
 
@@ -10,6 +11,7 @@ use crate::managed_account::managed_account_trait::ManagedAccountTrait;
 use crate::test_utils::TestWalletContext;
 use crate::transaction_checking::{BlockInfo, TransactionContext};
 use crate::wallet::managed_wallet_info::wallet_info_interface::WalletInfoInterface;
+use crate::ChildIndex;
 
 const A: u64 = 500_000;
 const B: u64 = 400_000;
@@ -45,8 +47,8 @@ fn spend(inputs: &[OutPoint], value: u64) -> Transaction {
     }
 }
 
-/// A wallet whose receive address a mined funding transaction pays twice,
-/// A and B, and that funding.
+/// A wallet whose receive address a mined funding transaction pays twice, A and B, and that
+/// funding.
 async fn funded() -> (TestWalletContext, Transaction, OutPoint, OutPoint) {
     let mut ctx = TestWalletContext::new_random();
     let funding = Transaction::dummy(&ctx.receive_address, 0..2, &[A, B]);
@@ -54,36 +56,6 @@ async fn funded() -> (TestWalletContext, Transaction, OutPoint, OutPoint) {
     assert_eq!(ctx.managed_wallet.balance.confirmed(), A + B);
     let (a, b) = (OutPoint::new(funding.txid(), 0), OutPoint::new(funding.txid(), 1));
     (ctx, funding, a, b)
-}
-
-#[tokio::test]
-async fn a_locked_loser_beaten_by_a_chain_locked_winner_gives_back_only_its_other_coin() {
-    let (mut ctx, funding, a, b) = funded().await;
-    let loser = spend(&[a, b], A + B - 1_000);
-    let lock = InstantLock {
-        txid: loser.txid(),
-        inputs: vec![a, b],
-        ..InstantLock::default()
-    };
-    ctx.check_transaction(&loser, TransactionContext::InstantSend(lock)).await;
-    assert_eq!(ctx.managed_wallet.balance.total(), 0);
-
-    let winner = spend(&[a], A - 1_000);
-    let result = ctx
-        .check_transaction(&winner, TransactionContext::InChainLockedBlock(block_info(101)))
-        .await;
-    assert_eq!(result.swept_transactions, vec![loser.txid()]);
-    assert_eq!(result.released_outpoints, vec![b]);
-    let account = ctx.bip44_account();
-    assert!(!account.utxos.contains_key(&a), "the winner spends A");
-    let restored = account.utxos.get(&b).expect("only the loser spent B");
-    assert!(restored.is_confirmed);
-    assert_eq!(restored.txout.value, B);
-    assert_eq!(ctx.managed_wallet.balance.total(), B);
-
-    ctx.check_transaction(&funding, TransactionContext::InBlock(block_info(100))).await;
-    assert!(!ctx.bip44_account().utxos.contains_key(&a), "a rescan does not bring A back");
-    assert_eq!(ctx.managed_wallet.balance.total(), B, "B is counted once");
 }
 
 #[tokio::test]
@@ -127,8 +99,13 @@ fn change_address(ctx: &mut TestWalletContext) -> Address {
 #[tokio::test]
 async fn a_coin_whose_funding_the_same_sweep_removed_is_not_credited() {
     let (mut ctx, funding, a, b) = funded().await;
-    let coinjoin_xpub =
-        ctx.wallet.accounts.coinjoin_accounts.get(&0).expect("CoinJoin").account_xpub;
+    let coinjoin_xpub = ctx
+        .wallet
+        .accounts
+        .coinjoin_accounts
+        .get(&ChildIndex::ZERO)
+        .expect("CoinJoin")
+        .account_xpub;
     let coinjoin_address = ctx
         .managed_wallet
         .first_coinjoin_managed_account_mut()
@@ -209,71 +186,29 @@ async fn a_coin_whose_funding_a_fork_dropped_is_not_credited_when_its_spend_lose
     assert_eq!(ctx.managed_wallet.balance.total(), 0);
 }
 
-/// L, abandoned, spends A and B, and another device's E spends B. L comes back locked, beating E,
-/// then a ChainLocked W beats L on A: B is reported released although E spends it, until E is
-/// mined. A known gap.
-#[tokio::test]
-async fn known_gap_a_coin_another_device_spent_shows_again_when_the_abandoned_payment_loses() {
-    let (mut ctx, funding, a, b) = funded().await;
-    let loser = ctx.signed(spend(&[a, b], A + B - 1_000), &[&funding]).await;
-    ctx.check_transaction(&loser, TransactionContext::Mempool).await;
-    ctx.managed_wallet.abandon_transaction(loser.txid());
-    ctx.check_transaction(&funding, TransactionContext::InBlock(block_info(100))).await;
-    assert_eq!(ctx.managed_wallet.balance.total(), A + B, "the abandon frees A and B");
-    let other_device = ctx.signed(spend(&[b], B - 1_000), &[&funding]).await;
-    ctx.check_transaction(&other_device, TransactionContext::Mempool).await;
-    assert!(!ctx.bip44_account().utxos.contains_key(&b), "E spends B");
-
-    let lock = InstantLock {
-        txid: loser.txid(),
-        inputs: vec![a, b],
-        ..InstantLock::default()
-    };
-    ctx.check_transaction(&loser, TransactionContext::InstantSend(lock)).await;
-    assert!(!ctx.bip44_account().transactions().contains_key(&other_device.txid()));
-    let winner = spend(&[a], A - 1_000);
-    let result = ctx
-        .check_transaction(&winner, TransactionContext::InChainLockedBlock(block_info(101)))
-        .await;
-    assert_eq!(result.swept_transactions, vec![loser.txid()]);
-    assert_eq!(result.released_outpoints, vec![b], "known gap: B is handed back while E spends it");
-    assert!(
-        !ctx.bip44_account().utxos.contains_key(&b),
-        "L took B as no coin, so none is credited"
-    );
-
-    ctx.check_transaction(&other_device, TransactionContext::InBlock(block_info(102))).await;
-    assert!(!ctx.bip44_account().utxos.contains_key(&b), "E is in a block");
-    assert_eq!(ctx.managed_wallet.balance.total(), 0);
-}
-
-/// F's lock arrives after L took F:1. When W beats L, F:1 is credited as locked, as F is now.
-#[tokio::test]
-async fn a_coin_given_back_takes_its_fundings_lock_as_it_is_now() {
+/// A wallet whose receive address an unconfirmed funding F pays twice, A and B, with a pending
+/// L spending both. Returns F and the two coins.
+async fn pending_spend_of_an_unconfirmed_funding(
+) -> (TestWalletContext, Transaction, OutPoint, OutPoint) {
     let mut ctx = TestWalletContext::new_random();
     let funding = Transaction::dummy(&ctx.receive_address, 0..2, &[A, B]);
     ctx.check_transaction(&funding, TransactionContext::Mempool).await;
     let (a, b) = (OutPoint::new(funding.txid(), 0), OutPoint::new(funding.txid(), 1));
-    let loser = ctx.signed(spend(&[a, b], A + B - 1_000), &[&funding]).await;
-    ctx.check_transaction(&loser, TransactionContext::Mempool).await;
-    let funding_lock = InstantLock {
-        txid: funding.txid(),
-        inputs: funding.input.iter().map(|input| input.previous_output).collect(),
-        ..InstantLock::default()
-    };
-    ctx.check_transaction(&funding, TransactionContext::InstantSend(funding_lock)).await;
+    let pending = ctx.signed(spend(&[a, b], A + B - 1_000), &[&funding]).await;
+    ctx.check_transaction(&pending, TransactionContext::Mempool).await;
+    (ctx, funding, a, b)
+}
 
-    let winner = spend(&[a], A - 1_000);
-    let winner_lock = InstantLock {
+/// Beats the pending spend of `coin` with an InstantSend-locked spend of it.
+async fn beat_with_a_locked_spend(ctx: &mut TestWalletContext, coin: OutPoint) {
+    let winner = spend(&[coin], A - 1_000);
+    let lock = InstantLock {
         txid: winner.txid(),
-        inputs: vec![a],
+        inputs: vec![coin],
         ..InstantLock::default()
     };
-    let result = ctx.check_transaction(&winner, TransactionContext::InstantSend(winner_lock)).await;
-    assert_eq!(result.swept_transactions, vec![loser.txid()]);
-    let restored = ctx.bip44_account().utxos.get(&b).expect("only the loser spent B");
-    assert!(restored.is_instantlocked, "F is locked now");
-    assert!(!restored.is_confirmed);
+    let result = ctx.check_transaction(&winner, TransactionContext::InstantSend(lock)).await;
+    assert_eq!(result.swept_transactions.len(), 1);
 }
 
 /// A ChainLocked spend beats an InstantSend-locked one, also when that is the only transaction
@@ -294,4 +229,68 @@ async fn a_chain_locked_spend_beats_the_only_unconfirmed_one_with_a_lock() {
     let result = ctx.check_transaction(&winner, block).await;
     assert_eq!(result.swept_transactions, vec![loser.txid()]);
     assert!(ctx.bip44_account().utxos.contains_key(&b), "only the loser spent B");
+}
+
+/// F's lock arrives after L took F:1. When W beats L, F:1 is credited as locked, as F is now.
+#[tokio::test]
+async fn a_coin_given_back_takes_its_fundings_lock_as_it_is_now() {
+    let (mut ctx, funding, a, b) = pending_spend_of_an_unconfirmed_funding().await;
+    let funding_lock = InstantLock {
+        txid: funding.txid(),
+        inputs: funding.input.iter().map(|input| input.previous_output).collect(),
+        ..InstantLock::default()
+    };
+    ctx.check_transaction(&funding, TransactionContext::InstantSend(funding_lock)).await;
+
+    beat_with_a_locked_spend(&mut ctx, a).await;
+    let restored = ctx.bip44_account().utxos.get(&b).expect("only the loser spent B");
+    assert!(restored.is_instantlocked, "F is locked now");
+    assert!(!restored.is_confirmed);
+}
+
+/// F is neither locked nor mined when W beats L, so F:1 may never exist and is not credited.
+/// It is once F is mined.
+#[tokio::test]
+async fn a_coin_of_an_unsettled_funding_waits_for_the_funding() {
+    let (mut ctx, funding, a, b) = pending_spend_of_an_unconfirmed_funding().await;
+
+    beat_with_a_locked_spend(&mut ctx, a).await;
+    assert!(!ctx.bip44_account().utxos.contains_key(&b), "F is not settled");
+
+    ctx.check_transaction(&funding, TransactionContext::InBlock(block_info(100))).await;
+    let restored = ctx.bip44_account().utxos.get(&b).expect("F is mined");
+    assert!(restored.is_confirmed);
+}
+
+/// Two pending spends take F:2. F is mined and ChainLocked, which leaves a newer copy of the
+/// coin under one of them, and then both lose. The coin comes back at F's height whichever
+/// spend held which copy.
+#[cfg(not(feature = "keep-finalized-transactions"))]
+#[tokio::test]
+async fn a_coin_two_losers_spent_comes_back_at_its_fundings_height() {
+    let mut ctx = TestWalletContext::new_random();
+    let funding = Transaction::dummy(&ctx.receive_address, 0..3, &[A, A, B]);
+    ctx.check_transaction(&funding, TransactionContext::Mempool).await;
+    let [x, y, shared] = [0, 1, 2].map(|vout| OutPoint::new(funding.txid(), vout));
+    let (one, other) = (spend(&[x, shared], A), spend(&[y, shared], A + 1));
+    // The copy mined later is held under the lower txid, so the higher one takes the coin.
+    let (first, second) = if one.txid() > other.txid() {
+        (one, other)
+    } else {
+        (other, one)
+    };
+    ctx.check_transaction(&first, TransactionContext::Mempool).await;
+    ctx.check_transaction(&second, TransactionContext::Mempool).await;
+    assert!(ctx.bip44_account().transactions().contains_key(&second.txid()));
+
+    ctx.check_transaction(&funding, TransactionContext::InBlock(block_info(100))).await;
+    ctx.managed_wallet.apply_chain_lock(ChainLock::dummy(100));
+    let winner = spend(&[x, y], 2 * A - 1_000);
+    let result = ctx
+        .check_transaction(&winner, TransactionContext::InChainLockedBlock(block_info(101)))
+        .await;
+    assert_eq!(result.swept_transactions.len(), 2);
+    let restored = ctx.bip44_account().utxos.get(&shared).expect("only the losers spent it");
+    assert!(restored.is_confirmed);
+    assert_eq!(restored.height, 100);
 }

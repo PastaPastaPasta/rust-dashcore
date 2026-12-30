@@ -120,6 +120,7 @@ path = "src/lib.rs"
 
 [features]
 cli = ["logging", "dep:clap", "tokio/rt-multi-thread", "tokio/signal"]
+signed-pending-spends = ["key-wallet-manager/signed-pending-spends"]
 logging = ["dep:time", "dep:tracing-appender", "dep:tracing-subscriber"]
 test-utils = [
     "logging",

@@ -45,6 +45,7 @@ pub(super) trait Persistable:
 
 impl Persistable for Vec<u8> {
     const ITEMS_PER_SEGMENT: u32 = 2_000;
+    const CONTIGUOUS: bool = true;
 
     fn sentinel() -> &'static Self {
         static SENTINEL: Vec<u8> = Vec::new();
@@ -355,20 +356,6 @@ impl<I: Persistable> SegmentCache<I> {
         Ok(Some(item).filter(|item| item != I::sentinel()))
     }
 
-    /// Make the adjoining segment durable before creating an earlier file. A restart
-    /// infers continuous coverage from the first and last files alone.
-    pub(super) async fn persist_before_prepend(&mut self, height: u32) -> StorageResult<()> {
-        if let Some(start) = self.start_height {
-            let id = Self::height_to_segment_id(start);
-            if Self::height_to_segment_id(height) < id {
-                if let Some(segment) = self.segments.get_mut(&id) {
-                    segment.persist(&self.segments_dir).await?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub async fn store_items_at_height(
         &mut self,
         items: &[I],
@@ -379,30 +366,40 @@ impl<I: Persistable> SegmentCache<I> {
             return Ok(());
         }
 
-        let mut height = start_height;
-
         tracing::trace!(
             "SegmentsCache: storing {} items starting at height {}",
             items.len(),
-            height,
+            start_height,
         );
 
-        for item in items {
+        // The items below the lowest stored one go in last and downwards, from that one.
+        let below = self.start_height.map_or(0, |start| start.saturating_sub(start_height));
+        let below = items.len().min(below as usize);
+
+        for index in (below..items.len()).chain((0..below).rev()) {
+            let height = start_height + index as u32;
             let segment_id = Self::height_to_segment_id(height);
             let offset = Self::height_to_offset(height);
 
+            // Filling downwards enters a new segment here. The one above is saved first, so that
+            // no save leaves a gap on disk.
+            if index < below && offset == I::ITEMS_PER_SEGMENT - 1 {
+                if let Some(above) = self.segments.get_mut(&(segment_id + 1)) {
+                    above.persist(&self.segments_dir).await?;
+                }
+            }
+
             // Update segment
             let segment = self.get_segment_mut(&segment_id).await?;
-            segment.insert(item.clone(), offset);
-
-            height += 1;
+            segment.insert(items[index].clone(), offset);
         }
 
         // Update cached tip height and start height
         // if needed
+        let last_height = start_height + items.len() as u32 - 1;
         self.tip_height = match self.tip_height {
-            Some(current) => Some(current.max(height - 1)),
-            None => Some(height - 1),
+            Some(current) => Some(current.max(last_height)),
+            None => Some(last_height),
         };
 
         self.start_height = match self.start_height {
@@ -679,11 +676,8 @@ impl<I: Persistable> Segment<I> {
 
         let offset = offset as usize;
 
-        // If, at any moment, we allow the Segment to replace non
-        // sentinel items, feel free to remove this debug assert.
-        // This a bug prevention mechanism based on the assumption that
-        // we are not storing an already valid and stored item.
-        debug_assert!(self.items[offset] == *I::sentinel());
+        // A batch whose save failed is stored again, so the same item is fine.
+        debug_assert!(self.items[offset] == *I::sentinel() || self.items[offset] == item);
 
         self.items[offset] = item;
 

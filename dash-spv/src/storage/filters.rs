@@ -88,9 +88,7 @@ impl PersistentStorage for PersistentFilterStorage {
 #[async_trait]
 impl FilterStorage for PersistentFilterStorage {
     async fn store_filter(&mut self, height: u32, filter: &[u8]) -> StorageResult<()> {
-        let mut filters = self.filters.write().await;
-        filters.persist_before_prepend(height).await?;
-        filters.store_items_at_height(&[filter.to_vec()], height).await
+        self.filters.write().await.store_items_at_height(&[filter.to_vec()], height).await
     }
 
     async fn load_filters(&self, range: Range<u32>) -> StorageResult<Vec<Vec<u8>>> {

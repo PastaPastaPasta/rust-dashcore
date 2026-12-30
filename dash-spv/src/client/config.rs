@@ -2,10 +2,9 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
 use std::time::Duration;
 
+use dashcore::network::constants::NetworkExt;
 use dashcore::Network;
 // Serialization removed due to complex Address types
 
@@ -49,9 +48,6 @@ pub struct ClientConfig {
 
     /// Whether to enable filter syncing.
     pub enable_filters: bool,
-
-    /// Preserve cached filters when a scan needs earlier history. Read at each scan start.
-    pub retain_filters: Arc<AtomicBool>,
 
     /// Whether to enable masternode syncing.
     pub enable_masternodes: bool,
@@ -124,7 +120,6 @@ impl Default for ClientConfig {
             storage_path: PathBuf::from("./dash-spv-storage"),
             validation_mode: ValidationMode::Full,
             enable_filters: true,
-            retain_filters: Arc::default(),
             enable_masternodes: true,
             max_peers: 3,
             user_agent: concat!("/dash-spv:", env!("CARGO_PKG_VERSION"), "/").to_string(),
@@ -263,6 +258,12 @@ impl ClientConfig {
     pub fn with_start_height(mut self, height: u32) -> Self {
         self.start_from_height = Some(height);
         self
+    }
+
+    /// Returns the height no wallet scan goes below, whatever a wallet's birth height:
+    /// `start_from_height`, or else the network's HD wallet sync floor.
+    pub fn sync_floor(&self) -> u32 {
+        self.start_from_height.unwrap_or_else(|| self.network.hd_wallet_sync_floor())
     }
 
     /// Disable the periodic receive-address reservation sweep.

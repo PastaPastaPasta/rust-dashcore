@@ -1,14 +1,18 @@
-use crate::error::{SyncError, SyncResult};
+use crate::error::SyncResult;
 use crate::network::{InboundMessage, MessageType, NetworkManager, RequestKey};
 use crate::storage::{BlockHeaderStorage, FilterHeaderStorage, FilterStorage};
+use crate::sync::filters::util::get_prev_filter_header;
 use crate::sync::sync_manager::ensure_not_started;
 use crate::sync::{
     FiltersManager, ManagerIdentifier, SyncEvent, SyncManager, SyncManagerProgress, SyncState,
 };
+use crate::validation::{FilterValidationInput, FilterValidator, Validator};
 use async_trait::async_trait;
+use dashcore::bip158::BlockFilter;
 use dashcore::network::message::NetworkMessage;
 use key_wallet_manager::WalletInterface;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+use std::mem;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -119,26 +123,51 @@ impl<
             return Ok(vec![]);
         };
 
+        // Ends the reply to a batch requested before the last rescan.
+        if self.filter_pipeline.finish_draining(&cfilter.block_hash) {
+            network.release_request(RequestKey::CFilters(cfilter.block_hash)).await;
+        }
+
         // Find height for this filter
         let height =
             self.filter_pipeline.resolve_height(&cfilter.block_hash, &self.header_storage).await;
         if !matches!(height, Ok(Some(_))) {
             // This may be the last filter of its batch, which the pipeline will never see.
             network.release_request(RequestKey::CFilters(cfilter.block_hash)).await;
+            self.filter_pipeline.forget_stop(&cfilter.block_hash);
         }
 
         let Some(h) = height? else {
             tracing::warn!(
                 block_hash = %cfilter.block_hash,
                 peer = %peer,
-                "Received CFilter for unknown block hash, rejecting as invalid"
+                "Received CFilter for unknown block hash, dropping it"
             );
-            // TODO: should we penalize the peer a bit?
-            return Err(SyncError::Validation(format!(
-                "CFilter references unknown block hash {}",
-                cfilter.block_hash
-            )));
+            return Ok(vec![]);
         };
+
+        // A filter that does not hash to its stored header can only come from its sender.
+        let filter_header_storage = self.filter_header_storage.read().await;
+        let Some(expected_header) = filter_header_storage.get_filter_header(h).await? else {
+            // No batch wants a filter above the stored filter headers.
+            return Ok(vec![]);
+        };
+        let prev_filter_header = get_prev_filter_header(&*filter_header_storage, h).await?;
+        drop(filter_header_storage);
+        let input = FilterValidationInput {
+            height: h,
+            filter: &BlockFilter::new(&cfilter.filter),
+            prev_filter_header,
+            expected_header,
+        };
+        if let Err(e) = FilterValidator::new().validate(input) {
+            tracing::warn!("Invalid filter from {}: {}", peer, e);
+            network.ban_peer(peer).await;
+            // This may be the last filter of its batch, which then is requested again.
+            network.release_request(RequestKey::CFilters(cfilter.block_hash)).await;
+            self.filter_pipeline.forget_stop(&cfilter.block_hash);
+            return Ok(vec![]);
+        }
 
         // Buffer filter in pipeline
         let request_over =
@@ -153,7 +182,7 @@ impl<
         // No `send_pending` here: re-declaring per `cfilter` would re-scan every
         // wanted batch on the hot path; the tick picks up newly-available batches.
 
-        Ok(self.store_and_match_batches(network).await?)
+        Ok(self.store_and_match_batches().await?)
     }
 
     async fn handle_sync_event(
@@ -177,28 +206,16 @@ impl<
 
             // React to BlockProcessed events from the BlocksManager
             SyncEvent::BlockProcessed {
-                scan,
                 block_hash,
                 height,
                 wallets,
                 new_scripts,
                 ..
             } => {
-                // A block applied for a scan before this one ends no wait, as it can have been
-                // applied without the scripts this scan was started for.
-                let none = BTreeSet::new();
-                let wallets = if *scan == Some(self.scan) {
-                    wallets
-                } else {
-                    &none
-                };
                 // Record per-wallet processing so a future scan can give a
                 // late-added wallet its own pass at this block via the
                 // `tracker.track` residual.
-                let pass = self.tracker.record_processed(*height, *block_hash, wallets);
-
-                // Check if this block is part of our tracked blocks
-                let tracked = self.tracker.finish_in_flight(block_hash, wallets);
+                let (pass, tracked) = self.tracker.report_pass(*height, *block_hash, wallets);
                 if let Some((_, batch_start)) = tracked {
                     if let Some(batch) = self.active_batches.get_mut(&batch_start) {
                         batch.decrement_pending_blocks();
@@ -231,6 +248,7 @@ impl<
         // wallets are not re-scanned from scratch.
         if matches!(self.state(), SyncState::Syncing | SyncState::Synced | SyncState::WaitForEvents)
         {
+            let was_restarting = mem::take(&mut self.is_restarting);
             let committed = self.progress.committed_height();
             let wallet_read = self.wallet.read().await;
             let behind = wallet_read.wallets_behind(committed);
@@ -249,13 +267,29 @@ impl<
                 // that reports 0 yet needs nothing below the floor, wiping the in-flight
                 // filter batches before any can complete.
                 if restart_at <= committed {
+                    // A late report for a block of this scan would end a wait of the next one.
+                    if self.tracker.has_in_flight() {
+                        if !was_restarting {
+                            tracing::info!(
+                                "Restarting the scan at {} once the requested blocks are applied",
+                                restart_at
+                            );
+                            // These batches must certify no wallet: one that is removed and added
+                            // again during the wait lacks the blocks that were applied before.
+                            for batch in self.active_batches.values_mut() {
+                                batch.set_scanned_wallets(BTreeMap::new());
+                            }
+                        }
+                        self.is_restarting = true;
+                        return Ok(vec![]);
+                    }
                     tracing::info!(
                         "Wallet synced_height {} fell below filter committed_height {}, restarting scan at {}",
                         stale_min_synced,
                         committed,
                         restart_at
                     );
-                    self.reset_for_rescan(network).await;
+                    self.reset_for_rescan();
                     self.progress.update_committed_height(stale_min_synced);
                     return self.start_download(network).await;
                 }
@@ -281,7 +315,7 @@ impl<
         let mut events = self.rescan_next_deferred().await?;
 
         // Store completed batches and do speculative matching
-        events.extend(self.store_and_match_batches(network).await?);
+        events.extend(self.store_and_match_batches().await?);
 
         // Try to process blocks in current batch
         events.extend(self.try_process_batch().await?);

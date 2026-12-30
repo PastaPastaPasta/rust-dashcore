@@ -184,10 +184,22 @@ impl BlockMatchTracker {
         pass
     }
 
+    /// Records the pass of the block for `wallets`, and returns its number with the block's
+    /// `(height, batch_start)` once no wallet waits for it.
+    pub(super) fn report_pass(
+        &mut self,
+        height: u32,
+        hash: BlockHash,
+        wallets: &BTreeSet<WalletId>,
+    ) -> (u64, Option<(u32, u32)>) {
+        let pass = self.record_processed(height, hash, wallets);
+        (pass, self.finish_in_flight(&hash, wallets))
+    }
+
     /// Marks the pass of the in-flight block `hash` for `wallets` as reported.
     /// Returns its `(height, batch_start)` and stops tracking it once no
-    /// requested wallet is still waiting. A pass for only some of them, such as
-    /// a re-application, leaves the block in flight for the others.
+    /// requested wallet is still waiting. A pass for only some of them leaves
+    /// the block in flight for the others.
     pub(super) fn finish_in_flight(
         &mut self,
         hash: &BlockHash,
@@ -232,6 +244,11 @@ impl BlockMatchTracker {
     /// True when there is no in-flight or processed-record state.
     pub(super) fn is_empty(&self) -> bool {
         self.blocks_remaining.is_empty() && self.processed_blocks_per_wallet.is_empty()
+    }
+
+    /// Whether a requested block has not been reported yet.
+    pub(super) fn has_in_flight(&self) -> bool {
+        !self.blocks_remaining.is_empty()
     }
 
     /// Drop all in-flight and processed-record state.
@@ -337,7 +354,7 @@ mod tests {
         );
 
         // A block queued for A and B stays in flight until both have reported.
-        // A pass for A alone, such as a re-application, leaves it waiting for B.
+        // A pass for A alone leaves it waiting for B.
         let both = BTreeSet::from([wallet_a, wallet_b]);
         let other = hash_n(1);
         tracker.track(&FilterMatchKey::new(200, other), 0, both.clone());
