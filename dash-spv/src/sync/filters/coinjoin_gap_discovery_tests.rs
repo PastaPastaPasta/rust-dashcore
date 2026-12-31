@@ -40,8 +40,8 @@
 //! 10. [`a_wallet_added_again_is_scanned_anew`] — a scan of a wallet that was
 //!     removed does not count for the same wallet added again.
 //! 11. [`a_pool_widened_mid_commit_does_not_certify_the_batch`] and
-//!    [`a_payment_to_a_pool_widened_mid_commit_is_found_on_the_next_pass`] — a
-//!    `set_gap_limit` between a commit's reconcile and its write lock holds the batch.
+//!     [`a_payment_to_a_pool_widened_mid_commit_is_found_on_the_next_pass`] — a
+//!     `set_gap_limit` between a commit's reconcile and its write lock holds the batch.
 //!
 //! Each test drives the manager the way the production event loop does:
 //! `try_process_batch` → `BlocksNeeded` → blocks manager →
