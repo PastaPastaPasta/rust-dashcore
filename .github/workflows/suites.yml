@@ -160,6 +160,14 @@ jobs:
           echo "v24=$v24" >> "$GITHUB_OUTPUT"
           [ "$RUNNER_OS-$RUNNER_ARCH" != Linux-ARM64 ] || grep -m1 '^Features' /proc/cpuinfo
 
+      # A head based on dashpay's own dev: dev ignores Cargo.lock. check-ignore fails for a tracked file, so a head that tracks one keeps it.
+      - name: Resolve a lock file
+        run: |
+          if [ ! -e Cargo.lock ] && git check-ignore -q Cargo.lock; then
+            cargo generate-lockfile
+            echo "::notice::this head tracks no Cargo.lock: resolved one now, $(shasum -a 256 Cargo.lock | cut -c1-16)"
+          fi
+
       - name: Restore the dependency closure
         id: restore
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
