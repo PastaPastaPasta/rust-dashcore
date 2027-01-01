@@ -1,0 +1,193 @@
+//! The superblock back ends `ConnectBlock` and the block template read (Core's `m_superblocks`):
+//! one published trigger view pinned per `ConnectBlock` or template, read by `IsValid`,
+//! `IsSuperblockTriggered` and `GetSuperblockPayments`, with the sentinel updates written back to
+//! the live triggers.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use dash_dml::MnList;
+use dash_governance::manager::TriggerView;
+use dash_governance::superblocks::Objects;
+use dash_governance::tally::ObjectState;
+use dash_governance::trigger::is_valid_block_height;
+use dash_primitives::TxOut;
+use dashd_chainstate::chain::Fatal;
+use dashd_chainstate::connect::{SuperblockSource, SuperblockTemplate, TemplateGovernance};
+
+use crate::exec::GovExec;
+use crate::handle::GovernanceHandle;
+
+/// What one `ConnectBlock` or template reads: the view published when it began and its copies of
+/// the trigger states its sentinel updates changed.
+struct Pin {
+    view: Arc<TriggerView>,
+    updated: BTreeMap<[u8; 32], ObjectState>,
+}
+
+/// The view's trigger states under this block's copies, copied on first change.
+struct Overlay<'a> {
+    base: &'a BTreeMap<[u8; 32], ObjectState>,
+    own: &'a mut BTreeMap<[u8; 32], ObjectState>,
+}
+
+impl Objects for Overlay<'_> {
+    fn state(&self, hash: &[u8; 32]) -> Option<&ObjectState> {
+        self.own.get(hash).or_else(|| self.base.get(hash))
+    }
+
+    fn state_mut(&mut self, hash: &[u8; 32]) -> Option<&mut ObjectState> {
+        if !self.own.contains_key(hash) {
+            self.own.insert(*hash, self.base.get(hash)?.clone());
+        }
+        self.own.get_mut(hash)
+    }
+}
+
+/// [`SuperblockSource`] over the governance handle.
+pub struct GovernanceBackend<E> {
+    handle: Arc<GovernanceHandle<E>>,
+    pin: Option<Pin>,
+}
+
+impl<E: GovExec + 'static> GovernanceBackend<E> {
+    pub fn new(handle: Arc<GovernanceHandle<E>>) -> Self {
+        Self {
+            handle,
+            pin: None,
+        }
+    }
+
+    /// The generation of the view the current `ConnectBlock` pinned.
+    pub fn pinned_generation(&self) -> Option<u64> {
+        self.pin.as_ref().map(|p| p.view.generation)
+    }
+
+    fn pin(&mut self) -> &mut Pin {
+        self.pin.get_or_insert_with(|| Pin {
+            view: self.handle.published(),
+            updated: BTreeMap::new(),
+        })
+    }
+}
+
+impl<E: GovExec + 'static> SuperblockSource for GovernanceBackend<E> {
+    fn begin_block(&mut self) {
+        self.pin = None;
+        self.pin();
+    }
+
+    // Core: governance/superblock.h v24.0.2:135
+    fn gov_valid(&mut self) -> bool {
+        self.pin().view.is_loaded
+    }
+
+    /// `AtTip`'s query over this block's copies of the triggers at `h`, which it updates. In the
+    /// same call the live triggers it updated are written back and republished. A block that
+    /// fails later keeps the write-back, and so does a dry run, as Core's update of the shared
+    /// object stands. Without the governance data or a best superblock the height is not triggered.
+    // Core: v24.1.0-rc.3 governance/superblock.cpp:521-580
+    fn sb_triggered(&mut self, list: &MnList, h: u32) -> bool {
+        let handle = Arc::clone(&self.handle);
+        self.pin().triggered(&handle, list, h)
+    }
+
+    // Core: v24.1.0-rc.3 governance/superblock.cpp:499-519, :582-598
+    fn sb_payments(&mut self, list: &MnList, h: u32) -> Option<Vec<TxOut>> {
+        let handle = Arc::clone(&self.handle);
+        self.pin().payments(&handle, list, h)
+    }
+}
+
+impl Pin {
+    fn triggered<E: GovExec + 'static>(
+        &mut self,
+        handle: &GovernanceHandle<E>,
+        list: &MnList,
+        h: u32,
+    ) -> bool {
+        if !self.view.is_loaded {
+            return false;
+        }
+        let params = handle.params();
+        let Ok(height) = i32::try_from(h) else {
+            return false;
+        };
+        if !is_valid_block_height(height, params) {
+            return false;
+        }
+        let now = handle.env().clock().now;
+        let view = &self.view;
+        let mut objects = Overlay {
+            base: &view.objects,
+            own: &mut self.updated,
+        };
+        let triggered = view.superblocks.is_triggered(list, height, &mut objects, now, params);
+        let mut touched = Vec::new();
+        for (hash, sb) in view.superblocks.iter() {
+            let Some(state) = self.updated.get(hash).filter(|_| sb.height == height) else {
+                continue;
+            };
+            touched.push(*hash);
+            if state.cached_funding {
+                break;
+            }
+        }
+        if !touched.is_empty() {
+            handle.write_back_sentinels(view, &self.updated, &touched, list, now);
+        }
+        let objects = Overlay {
+            base: &view.objects,
+            own: &mut self.updated,
+        };
+        triggered && view.superblocks.best(list, height, &objects, params).is_some()
+    }
+
+    fn payments<E: GovExec + 'static>(
+        &mut self,
+        handle: &GovernanceHandle<E>,
+        list: &MnList,
+        h: u32,
+    ) -> Option<Vec<TxOut>> {
+        let height = i32::try_from(h).ok()?;
+        let objects = Overlay {
+            base: &self.view.objects,
+            own: &mut self.updated,
+        };
+        self.view.superblocks.payments(list, height, &objects, handle.params())
+    }
+}
+
+/// [`TemplateGovernance`] over the governance handle, `None` with governance disabled. Each call
+/// pins the published view and asks what `ConnectBlock` asks, the
+/// sentinel write-back included.
+pub struct TemplateBackend<E>(Option<Arc<GovernanceHandle<E>>>);
+
+impl<E> TemplateBackend<E> {
+    pub fn new(handle: Arc<GovernanceHandle<E>>) -> Self {
+        Self(Some(handle))
+    }
+
+    /// Core's empty trigger map: nothing is triggered.
+    pub fn disabled() -> Self {
+        Self(None)
+    }
+}
+
+impl<E: GovExec + 'static> TemplateGovernance for TemplateBackend<E> {
+    // Core: src/masternode/payments.cpp:445-475
+    fn superblock_for_template(&self, h: u32, list: &MnList) -> Result<SuperblockTemplate, Fatal> {
+        let Some(handle) = &self.0 else {
+            return Ok(SuperblockTemplate::NotTriggered);
+        };
+        let mut pin = Pin {
+            view: handle.published(),
+            updated: BTreeMap::new(),
+        };
+        Ok(if pin.triggered(handle, list, h) {
+            SuperblockTemplate::Triggered(pin.payments(handle, list, h).unwrap_or_default())
+        } else {
+            SuperblockTemplate::NotTriggered
+        })
+    }
+}
