@@ -1,0 +1,189 @@
+{
+ "provenance": {
+  "dashd": "Dash Core version v24.1.0-rc.3",
+  "fixture_sha256": "ff9b14880b9ee520f5e351244bdc4c5f718b33118a54a038c6527734f81c57bb",
+  "pin": "v24.1",
+  "source": "contrib/node/lq3a-captures capture_lq3_rotation.py (LQ3A_SCHEME=basic, --nocleanup), node0 restarted alone"
+ },
+ "quorums": [
+  {
+   "base_height": 144,
+   "members": [
+    "33a186c0c2e70ede05774b428b7e8997dde714f56349f87c598fa130e3ce5732",
+    "de87eda3adc6cc6e2561439fe8d217b9d819cc6db9eafeeff7e3d55095117fc9",
+    "a6ee22131e3ea8deeb3ea74043d43ccebc3d64fdcb35faa4bbc7c8974ce2b6b4",
+    "b0c9bf80894ab27207c875ac4e8a7f50c0af2fa99560790fc315c9743ef5d091"
+   ],
+   "mined_height": 155,
+   "quorum_hash": "3f802eb98f17b273e72749ad14dba7290b6fab62d1787c5289177b42438ed3b5",
+   "quorum_index": 0,
+   "type": 100
+  },
+  {
+   "base_height": 168,
+   "members": [
+    "99fbd151115ed6657cbe3e4bae4aea2a416e4154d790eb16b7a5108aefad527d",
+    "199945f69fe349397bd3571ede9ec36d6c6b8446dd271f3f062ed6ea56e5bfd6",
+    "b0c9bf80894ab27207c875ac4e8a7f50c0af2fa99560790fc315c9743ef5d091",
+    "a6ee22131e3ea8deeb3ea74043d43ccebc3d64fdcb35faa4bbc7c8974ce2b6b4"
+   ],
+   "mined_height": 179,
+   "quorum_hash": "4774c328c8e855b18c435a2da1bc9f01259b841f2b75b67f620161e336594f29",
+   "quorum_index": 0,
+   "type": 100
+  },
+  {
+   "base_height": 264,
+   "members": [
+    "305e93a57ba7556178b92b5a0bc28d085016bec2a8ebbf3f99eb77fd5b5d23e3",
+    "199945f69fe349397bd3571ede9ec36d6c6b8446dd271f3f062ed6ea56e5bfd6",
+    "b0c9bf80894ab27207c875ac4e8a7f50c0af2fa99560790fc315c9743ef5d091",
+    "9c3ee1940d5f73ea036363d02811f37b2d15d8f9cc7f2b4c34f68a2c446592df"
+   ],
+   "mined_height": 275,
+   "quorum_hash": "1d4b26314e684044b79d97b730db2f11147e161709ab3b8a992579d2c6024383",
+   "quorum_index": 0,
+   "type": 100
+  },
+  {
+   "base_height": 264,
+   "members": [
+    "a6ee22131e3ea8deeb3ea74043d43ccebc3d64fdcb35faa4bbc7c8974ce2b6b4",
+    "9c3ee1940d5f73ea036363d02811f37b2d15d8f9cc7f2b4c34f68a2c446592df",
+    "99fbd151115ed6657cbe3e4bae4aea2a416e4154d790eb16b7a5108aefad527d",
+    "de87eda3adc6cc6e2561439fe8d217b9d819cc6db9eafeeff7e3d55095117fc9"
+   ],
+   "mined_height": 276,
+   "quorum_hash": "1d4b26314e684044b79d97b730db2f11147e161709ab3b8a992579d2c6024383",
+   "quorum_index": 0,
+   "type": 103
+  },
+  {
+   "base_height": 265,
+   "members": [
+    "199945f69fe349397bd3571ede9ec36d6c6b8446dd271f3f062ed6ea56e5bfd6",
+    "33a186c0c2e70ede05774b428b7e8997dde714f56349f87c598fa130e3ce5732",
+    "305e93a57ba7556178b92b5a0bc28d085016bec2a8ebbf3f99eb77fd5b5d23e3",
+    "b0c9bf80894ab27207c875ac4e8a7f50c0af2fa99560790fc315c9743ef5d091"
+   ],
+   "mined_height": 276,
+   "quorum_hash": "1e6f8e7c3f5a777703f62347d9c3f4ee21da8bec3b11696b9937bf8089cd36f6",
+   "quorum_index": 1,
+   "type": 103
+  },
+  {
+   "base_height": 288,
+   "members": [
+    "a6ee22131e3ea8deeb3ea74043d43ccebc3d64fdcb35faa4bbc7c8974ce2b6b4",
+    "305e93a57ba7556178b92b5a0bc28d085016bec2a8ebbf3f99eb77fd5b5d23e3",
+    "33a186c0c2e70ede05774b428b7e8997dde714f56349f87c598fa130e3ce5732",
+    "99fbd151115ed6657cbe3e4bae4aea2a416e4154d790eb16b7a5108aefad527d"
+   ],
+   "mined_height": 299,
+   "quorum_hash": "60fba39a1e15685d5f043f15eeaf5646c365a4ae04ad46a9f9639f8960038625",
+   "quorum_index": 0,
+   "type": 100
+  },
+  {
+   "base_height": 288,
+   "members": [
+    "9c3ee1940d5f73ea036363d02811f37b2d15d8f9cc7f2b4c34f68a2c446592df",
+    "99fbd151115ed6657cbe3e4bae4aea2a416e4154d790eb16b7a5108aefad527d",
+    "de87eda3adc6cc6e2561439fe8d217b9d819cc6db9eafeeff7e3d55095117fc9",
+    "199945f69fe349397bd3571ede9ec36d6c6b8446dd271f3f062ed6ea56e5bfd6"
+   ],
+   "mined_height": 300,
+   "quorum_hash": "60fba39a1e15685d5f043f15eeaf5646c365a4ae04ad46a9f9639f8960038625",
+   "quorum_index": 0,
+   "type": 103
+  },
+  {
+   "base_height": 289,
+   "members": [
+    "33a186c0c2e70ede05774b428b7e8997dde714f56349f87c598fa130e3ce5732",
+    "305e93a57ba7556178b92b5a0bc28d085016bec2a8ebbf3f99eb77fd5b5d23e3",
+    "b0c9bf80894ab27207c875ac4e8a7f50c0af2fa99560790fc315c9743ef5d091",
+    "a6ee22131e3ea8deeb3ea74043d43ccebc3d64fdcb35faa4bbc7c8974ce2b6b4"
+   ],
+   "mined_height": 300,
+   "quorum_hash": "6f5bb13a2c626a27c980f6b45eac0f796be69a2f53f34a02d5a8c30e655ce7db",
+   "quorum_index": 1,
+   "type": 103
+  }
+ ],
+ "rotation_snapshots": [
+  {
+   "cycle_height": 192,
+   "snapshot": "0000000008e800",
+   "type": 103
+  },
+  {
+   "cycle_height": 216,
+   "snapshot": "0000000008db00",
+   "type": 103
+  },
+  {
+   "cycle_height": 240,
+   "snapshot": "00000000087e00",
+   "type": 103
+  },
+  {
+   "cycle_height": 264,
+   "snapshot": "0000000008d700",
+   "type": 103
+  }
+ ],
+ "scans": [
+  {
+   "bases": [
+    "60fba39a1e15685d5f043f15eeaf5646c365a4ae04ad46a9f9639f8960038625"
+   ],
+   "count": 1,
+   "type": 100
+  },
+  {
+   "bases": [
+    "60fba39a1e15685d5f043f15eeaf5646c365a4ae04ad46a9f9639f8960038625"
+   ],
+   "count": 1,
+   "type": 103
+  },
+  {
+   "bases": [
+    "60fba39a1e15685d5f043f15eeaf5646c365a4ae04ad46a9f9639f8960038625",
+    "1d4b26314e684044b79d97b730db2f11147e161709ab3b8a992579d2c6024383"
+   ],
+   "count": 2,
+   "type": 100
+  },
+  {
+   "bases": [
+    "60fba39a1e15685d5f043f15eeaf5646c365a4ae04ad46a9f9639f8960038625",
+    "6f5bb13a2c626a27c980f6b45eac0f796be69a2f53f34a02d5a8c30e655ce7db"
+   ],
+   "count": 2,
+   "type": 103
+  },
+  {
+   "bases": [
+    "60fba39a1e15685d5f043f15eeaf5646c365a4ae04ad46a9f9639f8960038625",
+    "1d4b26314e684044b79d97b730db2f11147e161709ab3b8a992579d2c6024383",
+    "4774c328c8e855b18c435a2da1bc9f01259b841f2b75b67f620161e336594f29",
+    "3f802eb98f17b273e72749ad14dba7290b6fab62d1787c5289177b42438ed3b5"
+   ],
+   "count": 4,
+   "type": 100
+  },
+  {
+   "bases": [
+    "60fba39a1e15685d5f043f15eeaf5646c365a4ae04ad46a9f9639f8960038625",
+    "6f5bb13a2c626a27c980f6b45eac0f796be69a2f53f34a02d5a8c30e655ce7db",
+    "1d4b26314e684044b79d97b730db2f11147e161709ab3b8a992579d2c6024383",
+    "1e6f8e7c3f5a777703f62347d9c3f4ee21da8bec3b11696b9937bf8089cd36f6"
+   ],
+   "count": 4,
+   "type": 103
+  }
+ ],
+ "tip": 311
+}
