@@ -1,0 +1,4 @@
+# The gcc that compiles libsecp256k1 in the release build, one for each target (x86_64 Linux hosts): kernel.org's
+# builds without a C library. The checksums are those of sha256sums.asc beside them.
+56ee41da01c4aae80885565d440a65b8b75aa8502f198b5be6499d9ac060e0fc  https://mirrors.edge.kernel.org/pub/tools/crosstool/files/bin/x86_64/15.3.0/x86_64-gcc-15.3.0-nolibc-aarch64-linux.tar.xz
+5ea89c781dca1c78b96d54d076f5aaf477c3a16cfbeb93838517d2eec14496e8  https://mirrors.edge.kernel.org/pub/tools/crosstool/files/bin/x86_64/15.3.0/x86_64-gcc-15.3.0-nolibc-x86_64-linux.tar.xz
